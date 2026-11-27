@@ -910,8 +910,15 @@ static const char *gamecontrolname[num_gamecontrols] =
 	"screenshot",
 	"startmovie",
 	"startlossless",
-	"voicepushtotalk"
+	"voicepushtotalk", // [ZE]: Comma for the fork controls below.
+	"camtoggle" // [ZE]: Camera View, saved in profiles under "zecontrols".
 };
+
+// [ZE]: Expose control names to the profile serializer.
+const char *G_GameControlName(INT32 gc)
+{
+	return (gc >= 0 && gc < num_gamecontrols) ? gamecontrolname[gc] : NULL;
+}
 
 #define NUMKEYNAMES (sizeof (keynames)/sizeof (keyname_t))
 
@@ -1165,7 +1172,8 @@ void G_SaveKeySetting(FILE *f, INT32 (*fromcontrolsa)[MAXINPUTMAPPING], INT32 (*
 	INT32 i, j;
 
 	// TODO: would be nice to get rid of this code duplication
-	for (i = 1; i < num_gamecontrols; i++)
+	// [ZE]: Save fork bindings only in profiles.
+	for (i = 1; i < num_vanilla_gamecontrols; i++)
 	{
 		fprintf(f, "setcontrol \"%s\" \"%s\"", gamecontrolname[i], G_KeynumToString(fromcontrolsa[i][0]));
 
@@ -1183,7 +1191,8 @@ void G_SaveKeySetting(FILE *f, INT32 (*fromcontrolsa)[MAXINPUTMAPPING], INT32 (*
 		}
 	}
 
-	for (i = 1; i < num_gamecontrols; i++)
+	// [ZE]: Save fork bindings only in profiles.
+	for (i = 1; i < num_vanilla_gamecontrols; i++)
 	{
 		fprintf(f, "setcontrol2 \"%s\" \"%s\"", gamecontrolname[i],
 			G_KeynumToString(fromcontrolsb[i][0]));
@@ -1202,7 +1211,8 @@ void G_SaveKeySetting(FILE *f, INT32 (*fromcontrolsa)[MAXINPUTMAPPING], INT32 (*
 		}
 	}
 
-	for (i = 1; i < num_gamecontrols; i++)
+	// [ZE]: Save fork bindings only in profiles.
+	for (i = 1; i < num_vanilla_gamecontrols; i++)
 	{
 		fprintf(f, "setcontrol3 \"%s\" \"%s\"", gamecontrolname[i],
 			G_KeynumToString(fromcontrolsc[i][0]));
@@ -1221,7 +1231,8 @@ void G_SaveKeySetting(FILE *f, INT32 (*fromcontrolsa)[MAXINPUTMAPPING], INT32 (*
 		}
 	}
 
-	for (i = 1; i < num_gamecontrols; i++)
+	// [ZE]: Save fork bindings only in profiles.
+	for (i = 1; i < num_vanilla_gamecontrols; i++)
 	{
 		fprintf(f, "setcontrol4 \"%s\" \"%s\"", gamecontrolname[i],
 			G_KeynumToString(fromcontrolsd[i][0]));

@@ -81,6 +81,10 @@ menuitem_t OPTIONS_ProfileControls[] = {
 	{IT_CONTROL, "SHOW RANKINGS", "Display the current rankings mid-game.",
 		NULL, {.routine = M_ProfileSetControl}, gc_rankings, 0},
 
+	// [ZE]: Bind the local Camera View toggle.
+	{IT_CONTROL, "CAMERA VIEW", "Switch between 1st and 3rd person.",
+		NULL, {.routine = M_ProfileSetControl}, gc_camtoggle, 0},
+
 	{IT_CONTROL, "OPEN CHAT", "Opens full keyboard chatting for online games.",
 		NULL, {.routine = M_ProfileSetControl}, gc_talk, 0},
 

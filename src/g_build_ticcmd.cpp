@@ -37,6 +37,7 @@
 #include "p_local.h"
 #include "p_mobj.h"
 #include "p_tick.h"
+#include "r_main.h" // [ZE]: Local chase camera settings.
 #include "tables.h"
 #include "m_random.h" // monkey input
 
@@ -68,6 +69,9 @@ INT32 G_BasicDeadZoneCalculation(INT32 magnitude, fixed_t deadZone)
 	return (adjustedMagnitude * JOYAXISRANGE) / (JOYAXISRANGE - jdeadzone);
 }
 
+// [ZE]: Track the held Camera View binding separately for each local input slot.
+static bool camtoggle_held[MAXSPLITSCREENPLAYERS];
+
 class TiccmdBuilder
 {
 	struct JoyStickVector2
@@ -82,6 +86,7 @@ class TiccmdBuilder
 	UINT8 viewnum = G_PartyPosition(g_localplayers[forplayer()]);
 	UINT8 pid = swap_ssplayer() - 1;
 	JoyStickVector2 joystickvector;
+	bool camtoggle_pressed; // [ZE]: Rising edge of the Camera View binding.
 
 	UINT8 forplayer() const { return ssplayer - 1; }
 	player_t* player() const { return &players[g_localplayers[forplayer()]]; }
@@ -247,6 +252,16 @@ class TiccmdBuilder
 		if (M_MenuButtonPressed(pid, MBT_C))
 		{
 			P_ToggleDemoCamera(forplayer());
+		}
+	}
+
+	// [ZE]: Apply the Camera View binding to the view driven by this input slot.
+	void camera_toggle_input()
+	{
+		if (camtoggle_pressed)
+		{
+			consvar_t& chasecam = cv_chasecam[forplayer()];
+			CV_SetValue(&chasecam, chasecam.value ? 0 : 1);
 		}
 	}
 
@@ -417,6 +432,11 @@ public:
 	explicit TiccmdBuilder(ticcmd_t* cmd_, INT32 realtics_, UINT8 ssplayer_) :
 		cmd(cmd_), realtics(realtics_), ssplayer(ssplayer_)
 	{
+		// [ZE]: Sample before early returns so suppressed input still updates the held state.
+		const bool down = G_PlayerInputDown(pid, gc_camtoggle, 0);
+		camtoggle_pressed = down && !camtoggle_held[pid];
+		camtoggle_held[pid] = down;
+
 		auto regular_input = [this]
 		{
 			analog_input();
@@ -431,6 +451,7 @@ public:
 
 			if (!typing_input() && !director_input())
 			{
+				camera_toggle_input(); // [ZE]: Camera View input in demos, freecam, and spectator mode.
 				regular_input();
 
 				if (freecam())
@@ -458,6 +479,10 @@ public:
 		// a race, so the director controls have higher
 		// priority.
 		bool overlay = typing_input() || director_input();
+
+		// [ZE]: Allow Camera View input after a bot takes over at the finish.
+		if (!overlay)
+			camera_toggle_input();
 
 		if (K_PlayerUsesBotMovement(player()))
 		{

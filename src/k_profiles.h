@@ -79,6 +79,8 @@ struct ProfileJson
 	ProfileRecordsJson records;
 	ProfilePreferencesJson preferences;
 	Vector<Vector<int32_t>> controls = {};
+	// [ZE]: Fork bindings live outside the upstream controls list.
+	HashMap<String, Vector<int32_t>> zecontrols = {};
 
 	SRB2_JSON_DEFINE_TYPE_INTRUSIVE_WITH_DEFAULT(
 		ProfileJson,
@@ -93,7 +95,9 @@ struct ProfileJson
 		followercolorname,
 		records,
 		preferences,
-		controls
+		// [ZE]: Keep the upstream controls field and save fork bindings separately.
+		controls,
+		zecontrols
 	)
 };
 

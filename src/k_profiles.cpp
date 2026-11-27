@@ -315,7 +315,8 @@ void PR_SaveProfiles(void)
 		jsonprof.preferences.rumble = cprof->rumble;
 		jsonprof.preferences.fov = cprof->fov;
 
-		for (size_t j = 0; j < num_gamecontrols; j++)
+		// [ZE]: Preserve the upstream controls list length and order.
+		for (size_t j = 0; j < num_vanilla_gamecontrols; j++)
 		{
 			srb2::Vector<int32_t> mappings;
 			for (size_t k = 0; k < MAXINPUTMAPPING; k++)
@@ -323,6 +324,16 @@ void PR_SaveProfiles(void)
 				mappings.push_back(cprof->controls[j][k]);
 			}
 			jsonprof.controls.emplace_back(std::move(mappings));
+		}
+
+		// [ZE]: Save fork mappings by name, including unbound controls.
+		for (INT32 j = num_vanilla_gamecontrols; j < num_gamecontrols; j++)
+		{
+			auto& mappings = jsonprof.zecontrols[G_GameControlName(j)];
+			for (size_t k = 0; k < MAXINPUTMAPPING; k++)
+			{
+				mappings.push_back(cprof->controls[j][k]);
+			}
 		}
 
 		ng.profiles.emplace_back(std::move(jsonprof));
@@ -506,7 +517,8 @@ void PR_LoadProfiles(void)
 
 		try
 		{
-			for (size_t j = 0; j < num_gamecontrols; j++)
+			// [ZE]: Only the upstream controls have positions in the list.
+			for (size_t j = 0; j < num_vanilla_gamecontrols; j++)
 			{
 				if (jsprof.controls.size() <= j)
 				{
@@ -526,6 +538,19 @@ void PR_LoadProfiles(void)
 						continue;
 					}
 					newprof->controls[j][k] = mappings.at(k);
+				}
+			}
+
+			// [ZE]: Read fork controls by name, using defaults for missing bindings.
+			for (INT32 j = num_vanilla_gamecontrols; j < num_gamecontrols; j++)
+			{
+				const auto binding = jsprof.zecontrols.find(G_GameControlName(j));
+				for (size_t k = 0; k < MAXINPUTMAPPING; k++)
+				{
+					if (binding == jsprof.zecontrols.end())
+						newprof->controls[j][k] = gamecontroldefault[j][k];
+					else
+						newprof->controls[j][k] = k < binding->second.size() ? binding->second.at(k) : 0;
 				}
 			}
 		}

@@ -116,6 +116,10 @@ typedef enum
 	gc_startlossless,
 	gc_voicepushtotalk,
 
+	// [ZE]: Keep fork controls after this marker. k_profiles.cpp saves them by name under "zecontrols".
+	num_vanilla_gamecontrols,
+	gc_camtoggle = num_vanilla_gamecontrols,
+
 	num_gamecontrols,
 
 	// alias gameplay controls
@@ -232,6 +236,9 @@ void Command_Setcontrol4_f(void);
 void G_DefineDefaultControls(void);
 INT32 G_GetControlScheme(INT32 (*fromcontrols)[MAXINPUTMAPPING], const INT32 *gclist, INT32 gclen);
 void G_ApplyControlScheme(UINT8 splitplayer, INT32 (*fromcontrols)[MAXINPUTMAPPING]);
+// [ZE]: Name used to save fork profile bindings.
+const char *G_GameControlName(INT32 gc);
+
 void G_SaveKeySetting(FILE *f, INT32 (*fromcontrolsa)[MAXINPUTMAPPING], INT32 (*fromcontrolsb)[MAXINPUTMAPPING], INT32 (*fromcontrolsc)[MAXINPUTMAPPING], INT32 (*fromcontrolsd)[MAXINPUTMAPPING]);
 INT32 G_CheckDoubleUsage(INT32 keynum, INT32 playernum, boolean modify);
 
