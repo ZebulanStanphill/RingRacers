@@ -3,10 +3,11 @@
 > [!IMPORTANT]
 > This is an **unofficial fork** of [Dr. Robotnik's Ring Racers](https://github.com/KartKrewDev/RingRacers) v2.4. Kart Krew Dev neither made nor supports this fork. Report bugs [here](https://github.com/ZebulanStanphill/RingRacers/issues), not to them.
 
-This fork does two things the official game doesn't:
+This fork does three things the official game doesn't:
 
 - It runs on Xbox One and Xbox Series consoles in Dev Mode.
 - It has a new hardware renderer, VibeRant, which looks much closer to the Software renderer than the official hardware renderer, Legacy GL, does. It runs on Direct3D 12 on Xbox and Windows (VibeRant D3D) and on Vulkan on Linux and Windows (VibeRant Vulkan).
+- It makes first person a proper way to play. The official game's first-person view is hidden behind a console command; here it's a menu setting, a button can switch to it mid-race, and Look Back works in it.
 
 The game itself plays the same. Replays, ghosts, and online play with people on the official game work as usual. The one thing that can't be promised is content that is itself broken, such as a custom map with invalid data or a mod that crashes the official game: what happens there depends on chance in the official game too.
 
@@ -42,6 +43,19 @@ On Xbox, VibeRant D3D is the default renderer, and on the Xbox One X it runs fas
 Windows desktop builds have both, with VibeRant D3D as the default. Those have only been tested under Wine, not on a real Windows PC.
 
 **VibeRant Metal** is the same renderer again on Apple's Metal, for Macs, and the default renderer of a macOS build. It is native Metal, not Vulkan translated to it. It has run on two real Macs, a Mac mini with an M4 Pro and an Intel MacBook Pro with Iris Plus graphics, and on GitHub's macOS test machines, whose graphics are virtual. On each it played replays under Metal's own error checking (on all 213 tracks, and on 89 of them on the Intel Mac) and drew the same picture as VibeRant Vulkan, about one pixel in a thousand apart. Besides those automated tests, I've played it by hand on the MacBook Pro, which has a Retina screen. If Metal can't be started on a Mac, the game says so and uses Software. (If Metal starts and only its window can't be made, which hasn't happened anywhere it ran, the game stops with an error instead, and starting it with `-software` gets around that.)
+
+### First person
+
+The official game has a first-person view, but it can only be turned on from the console, it forgets the setting when you quit, and parts of it don't work. In this fork:
+
+- **Camera Position** (Options → Video) picks **3rd Person** or **1st Person** for each local player, and remembers it.
+- **Camera View** switches between the two mid-race. It's a control you bind yourself, under Options → Profile Setup → your profile → Controls (the Guest profile can't be edited). The official game can still load your profiles; if it saves them, it drops this one binding.
+- **Look Back** turns the view to face behind the kart, as it does in third person.
+- The view tilts with the slope under the kart, so it doesn't stare into the ground on the way up a steep hill.
+- After the finish line, the view keeps turning with the kart while the game steers it.
+- Going back to the title screen in first person no longer crashes the game.
+
+Only your own view changes, so online play and replays work as usual.
 
 ### On Xbox
 
