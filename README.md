@@ -3,19 +3,25 @@
 > [!IMPORTANT]
 > This is an **unofficial fork** of [Dr. Robotnik's Ring Racers](https://github.com/KartKrewDev/RingRacers) v2.4. Kart Krew Dev neither made nor supports this fork. Report bugs [here](https://github.com/ZebulanStanphill/RingRacers/issues), not to them.
 
-This fork does three things the official game doesn't:
+It is called "Zebulan Edition" because I thought something like "Ring Racers Plus" might be too pretentious in light of the possibility of many forks being produced in the future as a result of the proliferation of agentic coding.
 
-- It runs on Xbox One and Xbox Series consoles in Dev Mode.
-- It has a new hardware renderer, VibeRant, which looks much closer to the Software renderer than the official hardware renderer, Legacy GL, does. It runs on Direct3D 12 on Xbox and Windows (VibeRant D3D) and on Vulkan on Linux and Windows (VibeRant Vulkan).
-- It makes first person a proper way to play. The official game's first-person view is hidden behind a console command; here it's a menu setting, a button can switch to it mid-race, and Look Back works in it.
+This fork adds several things compared to the official game:
 
-The game itself plays the same. Replays, ghosts, and online play with people on the official game work as usual. The one thing that can't be promised is content that is itself broken, such as a custom map with invalid data or a mod that crashes the official game: what happens there depends on chance in the official game too.
+- Xbox One and Xbox Series support (via UWP; requires Dev Mode to be activated on said consoles)
+- A new hardware renderer named VibeRant, featuring far higher parity with vanilla's Software renderer than the official Legacy GL renderer… in fact, in a few places it looks even better than Software. Different graphics APIs are available depending on the platform:
+   - VibeRant D3D (Xbox & Windows) uses Direct3D 12
+   - VibRant Vulkan (Linux & Windows) uses Vulkan
+   - VibeRant Metal (macOS) uses Metal
+- Better screen scaling.
+- First-person is now a proper way to play. The official game's first-person view is hidden behind a console command; here it's a menu setting, a button can switch perspectives mid-race, tilts as you'd expect with slopes, and Look Back works in it.
+
+Besides that, the game itself plays the same. Replays, ghosts, and online play with people on the official game work as usual. The one thing that can't be promised to behave the same is content that is itself broken, such as a custom map with invalid data or a mod that crashes the official game: what happens there depends on chance in the official game too.
 
 I've only tested the Xbox port on an Xbox One X. It should run better on Xbox Series X|S, and it may run on an original Xbox One with lowered graphics settings, but I don't have those consoles to try. If you have one of these consoles and can test the game, let me know how it runs!
 
 The Xbox port builds on the [older one by worleydl](https://github.com/worleydl/ringracers-uwp) and goes further beyond, with an aim of providing as seamless an experience as possible.
 
-Coding agents were used heavily in the development of this fork. I have thoroughly playtested it to iron out various bugs and corner cases. (Shout out to Green Hills Zone, which seemed to be a nexus of such issues, for whatever reason.) I intend to actively maintain this fork and keep it up-to-date with future releases of the vanilla game.
+Coding agents were used heavily in the development of this fork. I have thoroughly playtested it to iron out various bugs and corner cases. (Shout out to Green Hills Zone, which seemed to be a nexus of such issues, for whatever reason; and also to Joypolis Zone, which made performance A/B testing quite fun.) I intend to actively maintain this fork and keep it up-to-date with future releases of the vanilla game.
 
 ## What's different from the official game
 
@@ -44,7 +50,7 @@ Windows desktop builds have both, with VibeRant D3D as the default. Those have o
 
 **VibeRant Metal** is the same renderer again on Apple's Metal, for Macs, and the default renderer of a macOS build. It is native Metal, not Vulkan translated to it. It has run on two real Macs, a Mac mini with an M4 Pro and an Intel MacBook Pro with Iris Plus graphics, and on GitHub's macOS test machines, whose graphics are virtual. On each it played replays under Metal's own error checking (on all 213 tracks, and on 89 of them on the Intel Mac) and drew the same picture as VibeRant Vulkan, about one pixel in a thousand apart. Besides those automated tests, I've played it by hand on the MacBook Pro, which has a Retina screen. If Metal can't be started on a Mac, the game says so and uses Software. (If Metal starts and only its window can't be made, which hasn't happened anywhere it ran, the game stops with an error instead, and starting it with `-software` gets around that.)
 
-### First person
+### First-person
 
 The official game has a first-person view, but it can only be turned on from the console, it forgets the setting when you quit, and parts of it don't work. In this fork:
 
