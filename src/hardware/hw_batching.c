@@ -15,6 +15,10 @@
 #include "hw_batching.h"
 // [ZE]: Include the hardware driver interface, for the run-time driver checks below.
 #include "hw_driver.h"
+// [ZE]: The driver thread's batch functions, for handing the batch stage to it.
+#ifdef HAVE_VIBERANT
+#include "r_viberant/r_viberant.h"
+#endif
 #include "../i_system.h"
 
 // The texture for the next polygon given to HWR_ProcessPolygon.
@@ -33,14 +37,63 @@ int finalVertexArrayAllocSize = 65536;
 // not gonna use this for now, just sort by color and change state when it changes
 // later maybe when using vertex attributes if it's needed
 
-PolygonArrayEntry* polygonArray = NULL;// contains the polygon data from DrawPolygon, waiting to be processed
+// [ZE]: Two families of arrays, so that the batches of one view can be sorted and drawn (by the VibeRant driver
+// thread) while the game collects the next. HWR_StartBatching and HWR_ProcessPolygon write the collect family only.
+// HWR_RenderBatches swaps the two families, and the sort and the draw loop (HWR_SortCollectedBatches and
+// HWR_DrawSortedBatches) read the draw family only. The main thread touches the draw family and the scratch space
+// that goes with it only while no pass is handed to the driver thread, and the driver thread only inside a pass.
+PolygonArrayEntry* collectPolygonArray = NULL;// contains the polygon data from DrawPolygon, waiting to be processed
+int collectPolygonArraySize = 0;
+int collectPolygonArrayAllocSize = 65536;
+
+FOutVector* collectVertexArray = NULL;// contains unsorted vertices and texture coordinates from DrawPolygon
+int collectVertexArraySize = 0;
+int collectVertexArrayAllocSize = 65536;
+
+PolygonArrayEntry* polygonArray = NULL;// the polygons being sorted and drawn
 int polygonArraySize = 0;
 UINT32* polygonIndexArray = NULL;// contains sorting pointers for polygonArray
+int polygonIndexArrayAllocSize = 0;// [ZE]: sized where the sort needs it, like polygonSortKeys
 int polygonArrayAllocSize = 65536;
 
-FOutVector* unsortedVertexArray = NULL;// contains unsorted vertices and texture coordinates from DrawPolygon
+FOutVector* unsortedVertexArray = NULL;// the vertices and texture coordinates of those polygons
 int unsortedVertexArraySize = 0;
 int unsortedVertexArrayAllocSize = 65536;
+
+// [ZE]: The texture names of every polygon in polygonArray (GLMipmap_t.downloaded, 0 for no texture), read on the main
+// thread when the pass is prepared, so that the sort and a pass on the driver thread never read a GLMipmap_t.
+typedef struct
+{
+	UINT32 texture, brightmap;
+} PolygonTextureNames;
+static PolygonTextureNames *polygonNames = NULL;
+static int polygonNamesAllocSize = 0;
+
+// [ZE]: What the sort and the draw loop ask of the world, captured with the pass so that nothing they read can
+// change under the driver thread.
+static boolean batchShaders = false;
+#ifdef HAVE_VIBERANT
+static boolean batchVibeRant = false;
+#endif
+
+// [ZE]: The counts the draw loop computes. The main thread copies them to the statistics when the pass is done.
+static int batchNumVerts, batchNumCalls, batchNumShaders, batchNumTextures, batchNumPolyflags, batchNumColors;
+#ifdef HAVE_VIBERANT
+static boolean batchStatsPending = false;// a handed-off pass's counts have not been copied yet
+#endif
+
+// [ZE]: Reports a fatal error from the sort. On the driver thread it is handed to the main thread to raise.
+static void HWR_BatchFatal(const char *message)
+{
+#ifdef HAVE_VIBERANT
+	if (VibeRant_OnDriverThread())
+	{
+		VibeRant_BatchFatal(message);
+		return;
+	}
+#endif
+	I_Error("%s", message);
+}
 
 // Enables batching mode. HWR_ProcessPolygon will collect polygons instead of passing them directly to the rendering backend.
 // Call HWR_RenderBatches to render all the collected geometry.
@@ -50,12 +103,16 @@ void HWR_StartBatching(void)
 		I_Error("Repeat call to HWR_StartBatching without HWR_RenderBatches");
 
 	// init arrays if that has not been done yet
-	if (!finalVertexArray)
+	// [ZE]: The test is on a collect array, which only the main thread touches; finalVertexArray can be growing on the driver thread.
+	if (!collectPolygonArray)
 	{
 		finalVertexArray = malloc(finalVertexArrayAllocSize * sizeof(FOutVector));
 		finalVertexIndexArray = malloc(finalVertexArrayAllocSize * 3 * sizeof(UINT32));
+		// [ZE]: Both families of arrays. polygonIndexArray is allocated by the sort.
+		collectPolygonArray = malloc(collectPolygonArrayAllocSize * sizeof(PolygonArrayEntry));
+		collectVertexArray = malloc(collectVertexArrayAllocSize * sizeof(FOutVector));
+		// [ZE]: The draw family, allocated as upstream's arrays were.
 		polygonArray = malloc(polygonArrayAllocSize * sizeof(PolygonArrayEntry));
-		polygonIndexArray = malloc(polygonArrayAllocSize * sizeof(UINT32));
 		unsortedVertexArray = malloc(unsortedVertexArrayAllocSize * sizeof(FOutVector));
 	}
 
@@ -101,45 +158,45 @@ void HWR_ProcessPolygon(FSurfaceInfo *pSurf, FOutVector *pOutVerts, FUINT iNumPt
 	{
 		if (!pSurf)
 			I_Error("Got a null FSurfaceInfo in batching");// nulls should not come in the stuff that batching currently applies to
-		if (polygonArraySize == polygonArrayAllocSize)
+		// [ZE]: Upstream's polygonArray and unsortedVertexArray are the collect arrays here.
+		if (collectPolygonArraySize == collectPolygonArrayAllocSize)
 		{
 			PolygonArrayEntry* new_array;
 			// ran out of space, make new array double the size
-			polygonArrayAllocSize *= 2;
-			new_array = malloc(polygonArrayAllocSize * sizeof(PolygonArrayEntry));
-			memcpy(new_array, polygonArray, polygonArraySize * sizeof(PolygonArrayEntry));
-			free(polygonArray);
-			polygonArray = new_array;
-			// also need to redo the index array, dont need to copy it though
-			free(polygonIndexArray);
-			polygonIndexArray = malloc(polygonArrayAllocSize * sizeof(UINT32));
+			collectPolygonArrayAllocSize *= 2;
+			new_array = malloc(collectPolygonArrayAllocSize * sizeof(PolygonArrayEntry));
+			memcpy(new_array, collectPolygonArray, collectPolygonArraySize * sizeof(PolygonArrayEntry));
+			free(collectPolygonArray);
+			collectPolygonArray = new_array;
+			// [ZE]: Upstream also redid the index array here. It belongs to the sort now.
 		}
 
-		while (unsortedVertexArraySize + (int)iNumPts > unsortedVertexArrayAllocSize)
+		while (collectVertexArraySize + (int)iNumPts > collectVertexArrayAllocSize)
 		{
 			FOutVector* new_array;
-			// need more space for vertices in unsortedVertexArray
-			unsortedVertexArrayAllocSize *= 2;
-			new_array = malloc(unsortedVertexArrayAllocSize * sizeof(FOutVector));
-			memcpy(new_array, unsortedVertexArray, unsortedVertexArraySize * sizeof(FOutVector));
-			free(unsortedVertexArray);
-			unsortedVertexArray = new_array;
+			// [ZE]: need more space for vertices in collectVertexArray
+			collectVertexArrayAllocSize *= 2;
+			new_array = malloc(collectVertexArrayAllocSize * sizeof(FOutVector));
+			memcpy(new_array, collectVertexArray, collectVertexArraySize * sizeof(FOutVector));
+			free(collectVertexArray);
+			collectVertexArray = new_array;
 		}
 
-		// add the polygon data to the arrays
+		// [ZE]: add the polygon data to the collect arrays
 
-		polygonArray[polygonArraySize].surf = *pSurf;
-		polygonArray[polygonArraySize].vertsIndex = unsortedVertexArraySize;
-		polygonArray[polygonArraySize].numVerts = iNumPts;
-		polygonArray[polygonArraySize].polyFlags = PolyFlags;
-		polygonArray[polygonArraySize].brightmap = current_brightmap;
-		polygonArray[polygonArraySize].texture = current_texture;
-		polygonArray[polygonArraySize].shader = shader;
-		polygonArray[polygonArraySize].horizonSpecial = horizonSpecial;
-		polygonArraySize++;
+		collectPolygonArray[collectPolygonArraySize].surf = *pSurf;
+		collectPolygonArray[collectPolygonArraySize].vertsIndex = collectVertexArraySize;
+		collectPolygonArray[collectPolygonArraySize].numVerts = iNumPts;
+		collectPolygonArray[collectPolygonArraySize].polyFlags = PolyFlags;
+		collectPolygonArray[collectPolygonArraySize].brightmap = current_brightmap;
+		collectPolygonArray[collectPolygonArraySize].texture = current_texture;
+		collectPolygonArray[collectPolygonArraySize].shader = shader;
+		collectPolygonArray[collectPolygonArraySize].horizonSpecial = horizonSpecial;
+		collectPolygonArraySize++;
 
-		memcpy(&unsortedVertexArray[unsortedVertexArraySize], pOutVerts, iNumPts * sizeof(FOutVector));
-		unsortedVertexArraySize += iNumPts;
+		// [ZE]: The vertices go to the collect array.
+		memcpy(&collectVertexArray[collectVertexArraySize], pOutVerts, iNumPts * sizeof(FOutVector));
+		collectVertexArraySize += iNumPts;
 	}
 	else
 	{
@@ -260,30 +317,41 @@ static int comparePolygonGroups(const void *p1, const void *p2)
 }
 
 // [ZE]: Grow all scratch arrays together. At most half the slots can be occupied.
-static void reservePolygonGroups(size_t tableSize)
+// Returns false after a fatal error on the driver thread, which raises it on the main thread; there it does not return.
+static boolean reservePolygonGroups(size_t tableSize)
 {
 	const size_t capacity = tableSize / 2;
 	if (tableSize <= polygonGroupTableCapacity)
-		return;
+		return true;
 	if (tableSize > SIZE_MAX / sizeof(*polygonGroupSlots) || capacity > SIZE_MAX / sizeof(*polygonSortGroups))
-		I_Error("Polygon sort scratch space is too large");
+	{
+		HWR_BatchFatal("Polygon sort scratch space is too large");
+		return false;
+	}
 
 	free(polygonGroupSlots);
 	free(polygonSortGroups);
 	free(polygonGroupOrder);
 	free(polygonGroupForIndex);
+	// [ZE]: The old arrays are gone, so no capacity is left should a failed allocation return.
+	polygonGroupTableCapacity = 0;
 	polygonGroupSlots = malloc(tableSize * sizeof(*polygonGroupSlots));
 	polygonSortGroups = malloc(capacity * sizeof(*polygonSortGroups));
 	polygonGroupOrder = malloc(capacity * sizeof(*polygonGroupOrder));
 	polygonGroupForIndex = malloc(capacity * sizeof(*polygonGroupForIndex));
 	if (!polygonGroupSlots || !polygonSortGroups || !polygonGroupOrder || !polygonGroupForIndex)
-		I_Error("Could not allocate polygon sort scratch space");
+	{
+		HWR_BatchFatal("Could not allocate polygon sort scratch space");
+		return false;
+	}
 	polygonGroupTableCapacity = tableSize;
+	return true;
 }
 
 // [ZE]: Group equal keys before sorting. Scatter polygons in submission order to
 // keep the original index tiebreak within each group.
-static void sortPolygonIndices(UINT32 *indices, UINT32 count)
+// [ZE]: Returns false, having sorted nothing, after a fatal error on the driver thread.
+static boolean sortPolygonIndices(UINT32 *indices, UINT32 count)
 {
 	size_t tableSize = 2;
 	size_t mask;
@@ -292,14 +360,18 @@ static void sortPolygonIndices(UINT32 *indices, UINT32 count)
 	UINT32 i;
 
 	if (!count)
-		return;
+		return true;
 	while (tableSize / 2 < count)
 	{
 		if (tableSize > SIZE_MAX / 2)
-			I_Error("Polygon sort table is too large");
+		{
+			HWR_BatchFatal("Polygon sort table is too large");
+			return false;
+		}
 		tableSize *= 2;
 	}
-	reservePolygonGroups(tableSize);
+	if (!reservePolygonGroups(tableSize))
+		return false;
 	mask = tableSize - 1;
 	// [ZE]: Clear only the slots used by this frame, even after a larger frame.
 	memset(polygonGroupSlots, 0xff, tableSize * sizeof(*polygonGroupSlots));
@@ -341,10 +413,12 @@ static void sortPolygonIndices(UINT32 *indices, UINT32 count)
 	// [ZE]: Each group's members occupy consecutive positions in ascending index order.
 	for (i = 0; i < count; i++)
 		indices[polygonSortGroups[polygonGroupForIndex[i]].count++] = i;
+	return true;
 }
 
 // [ZE]: Fills the sort key of every polygon. With shaders, the order is shader, texture,
 // brightmap, polyflags, colors and light; without, texture, polyflags and color.
+// [ZE]: The texture names come from polygonNames, which the main thread filled, so this never reads a GLMipmap_t.
 static void buildPolygonSortKeys(boolean shaders)
 {
 	int i;
@@ -372,14 +446,14 @@ static void buildPolygonSortKeys(boolean shaders)
 		if (poly->polyFlags & PF_BeforeSky)
 			key->shader = -2;
 		if (poly->texture)
-			key->texture = poly->texture->downloaded; // there should be a opengl texture name here, usable for comparisons
+			key->texture = polygonNames[i].texture; // there should be a opengl texture name here, usable for comparisons
 		key->polyFlags = poly->polyFlags;
 		key->polyColor = poly->surf.PolyColor.rgba;
 		if (!shaders)
 			continue;
 
 		if (poly->brightmap)
-			key->brightmap = poly->brightmap->downloaded;
+			key->brightmap = polygonNames[i].brightmap;
 		key->tintColor = poly->surf.TintColor.rgba;
 		key->fadeColor = poly->surf.FadeColor.rgba;
 		key->lightLevel = poly->surf.LightInfo.light_level;
@@ -404,9 +478,168 @@ static void HWR_SetBatchTextures(GLMipmap_t *texture, GLMipmap_t *brightmap)
 	}
 }
 
-// This function organizes the geometry collected by HWR_ProcessPolygon calls into batches and uses
-// the rendering backend to draw them.
-void HWR_RenderBatches(void)
+// [ZE]: The three kinds of driver calls the draw loop makes. The main thread's calls go through the hardware driver's
+// table, as upstream's did. The driver thread's go straight to the driver's implementations: see VibeRant_BatchSetShader.
+typedef struct
+{
+	void (*SetShader)(int shader);
+	// The names are those of the polygon that supplies the pair (GLMipmap_t.downloaded, 0 for none). The driver
+	// thread binds by name and never reads the GLMipmap_t.
+	void (*SetTextures)(GLMipmap_t *texture, GLMipmap_t *brightmap, UINT32 textureName, UINT32 brightmapName);
+	void (*DrawIndexedTriangles)(FSurfaceInfo *pSurf, FOutVector *pOutVerts, FUINT iNumPts, FBITFIELD PolyFlags, UINT32 *IndexArray);
+} hwr_batchcalls_t;
+
+// [ZE]: The main thread binds through HWR_SetBatchTextures, which uploads a texture that has no name yet.
+static void HWR_MainSetTextures(GLMipmap_t *texture, GLMipmap_t *brightmap, UINT32 textureName, UINT32 brightmapName)
+{
+	(void)textureName;
+	(void)brightmapName;
+	HWR_SetBatchTextures(texture, brightmap);
+}
+
+#ifdef HAVE_VIBERANT
+static void HWR_DriverSetShader(int shader)
+{
+	VibeRant_BatchSetShader(shader);
+}
+
+// [ZE]: What the queued VibeRant_SetTexture binds for a texture that has its name. A null texture binds the name 0.
+static void HWR_DriverSetTextures(GLMipmap_t *texture, GLMipmap_t *brightmap, UINT32 textureName, UINT32 brightmapName)
+{
+	(void)texture;
+	VibeRant_BatchBindTexture(textureName, false);
+	if (brightmap != NULL)
+		VibeRant_BatchBindTexture(brightmapName, true);
+}
+#endif
+
+// [ZE]: Fills polygonNames for every polygon of polygonArray, on the main thread, where nothing else reads or writes a
+// GLMipmap_t. Returns whether a polygon that is drawn with a texture or brightmap has one with no name yet, which the
+// first bind would upload (and a handed-off pass cannot).
+// A polygon with PF_NoTexture gets the names 0 and its pointers are not followed. Nothing uses its names (the sort
+// keeps such polygons in order without them, and the draw loop zeroes them), and upstream never followed its pointers
+// either: they are whatever HWR_SetCurrentTexture was given last, perhaps in an earlier frame or level, and that
+// texture can have been freed since.
+static boolean HWR_PrepareBatchNames(void)
+{
+	GLMipmap_t *lastTexture = NULL, *lastBrightmap = NULL;
+	PolygonTextureNames last = {0, 0};
+	boolean haveLast = false;
+	boolean needsUpload = false;
+	int i;
+	if (polygonNamesAllocSize < polygonArrayAllocSize)
+	{
+		free(polygonNames);
+		polygonNames = malloc(polygonArrayAllocSize * sizeof(PolygonTextureNames));
+		polygonNamesAllocSize = polygonArrayAllocSize;
+	}
+	for (i = 0; i < polygonArraySize; i++)
+	{
+		const PolygonArrayEntry *poly = &polygonArray[i];
+		PolygonTextureNames *names = &polygonNames[i];
+		if (poly->polyFlags & PF_NoTexture)
+		{
+			names->texture = names->brightmap = 0;
+			continue;
+		}
+		// The names of a pair that was just read are still its names.
+		if (!haveLast || poly->texture != lastTexture || poly->brightmap != lastBrightmap)
+		{
+			haveLast = true;
+			lastTexture = poly->texture;
+			lastBrightmap = poly->brightmap;
+			last.texture = poly->texture ? poly->texture->downloaded : 0;
+			last.brightmap = poly->brightmap ? poly->brightmap->downloaded : 0;
+		}
+		*names = last;
+		if ((poly->texture && !names->texture) || (poly->brightmap && !names->brightmap))
+			needsUpload = true;
+	}
+	return needsUpload;
+}
+
+#ifdef HAVE_VIBERANT
+// [ZE]: Leaves every texture and brightmap the pass binds with the TF_BRIGHTMAP flag that the draw loop would have
+// left it with, and returns whether the flag left behind would depend on the order of the loop: one GLMipmap_t that is a texture
+// in one polygon and a brightmap in another, or both in one. The loop sets the flag before each bind, so the last
+// bind decides, and without such a mipmap every bind of it writes the same value.
+// The flags are all rewritten by the loop (every polygon without PF_NoTexture has its pair bound at least once), so
+// a conflict, which draws on the main thread, is not affected by what is written here.
+static boolean HWR_BatchRolesConflict(void)
+{
+	GLMipmap_t *lastTexture = NULL, *lastBrightmap = NULL;
+	boolean haveLast = false;
+	int i;
+	for (i = 0; i < polygonArraySize; i++)
+	{
+		const PolygonArrayEntry *poly = &polygonArray[i];
+		if (poly->polyFlags & PF_NoTexture)
+			continue;
+		if (haveLast && poly->texture == lastTexture && poly->brightmap == lastBrightmap)
+			continue;
+		haveLast = true;
+		lastTexture = poly->texture;
+		lastBrightmap = poly->brightmap;
+		if (poly->texture)
+			poly->texture->flags &= ~TF_BRIGHTMAP;
+		if (poly->brightmap)
+			poly->brightmap->flags |= TF_BRIGHTMAP;
+	}
+	haveLast = false;
+	for (i = 0; i < polygonArraySize; i++)
+	{
+		const PolygonArrayEntry *poly = &polygonArray[i];
+		if (poly->polyFlags & PF_NoTexture)
+			continue;
+		if (haveLast && poly->texture == lastTexture && poly->brightmap == lastBrightmap)
+			continue;
+		haveLast = true;
+		lastTexture = poly->texture;
+		lastBrightmap = poly->brightmap;
+		if ((poly->texture && (poly->texture->flags & TF_BRIGHTMAP))
+			|| (poly->brightmap && !(poly->brightmap->flags & TF_BRIGHTMAP)))
+			return true;
+	}
+	return false;
+}
+#endif
+
+// [ZE]: Builds the sort keys of polygonArray and sorts polygonIndexArray by them. This and HWR_DrawSortedBatches
+// read no GLMipmap_t, and are all that a handed-off pass runs, on the driver thread.
+// Returns false, having sorted nothing, after a fatal error on the driver thread.
+static boolean HWR_SortCollectedBatches(void)
+{
+	// [ZE]: sort polygonIndexArray by the polygons' compact keys
+	if (polygonSortKeysAllocSize < polygonArrayAllocSize)
+	{
+		free(polygonSortKeys);
+		polygonSortKeys = malloc(polygonArrayAllocSize * sizeof(PolygonSortKey));
+		polygonSortKeysAllocSize = polygonArrayAllocSize;
+	}
+	// [ZE]: Upstream sized polygonIndexArray along with polygonArray, while polygons were collected.
+	if (polygonIndexArrayAllocSize < polygonArrayAllocSize)
+	{
+		free(polygonIndexArray);
+		polygonIndexArray = malloc(polygonArrayAllocSize * sizeof(UINT32));
+		polygonIndexArrayAllocSize = polygonArrayAllocSize;
+	}
+	buildPolygonSortKeys(batchShaders);
+	// [ZE]: Sort groups of equal keys, retaining submission order within each group.
+	return sortPolygonIndices(polygonIndexArray, polygonArraySize);
+	// sort order
+	// 1. shader
+	// 2. texture
+	// 3. brightmap
+	// 4. polyflags
+	// 5. colors + light level
+	// not sure about what order of the last 2 should be, or if it even matters
+}
+
+// This function draws the sorted geometry in batches, through the calls that it is given.
+// [ZE]: The body of what upstream's HWR_RenderBatches did after sorting. It writes its counts to the batchNum
+// variables, reads the shader setting and the driver as batchShaders and batchVibeRant, and takes the texture names
+// from polygonNames, so it touches nothing that the game changes while the driver thread runs it.
+static void HWR_DrawSortedBatches(const hwr_batchcalls_t *calls)
 {
 	int finalVertexWritePos = 0;// position in finalVertexArray
 	int finalIndexWritePos = 0;// position in finalVertexIndexArray
@@ -419,14 +652,16 @@ void HWR_RenderBatches(void)
 	GLMipmap_t *nextTexture = NULL;
 	GLMipmap_t *currentBrightmap = NULL;
 	GLMipmap_t *nextBrightmap = NULL;
+	// [ZE]: The names of those pairs, as of the polygons that supplied them
+	UINT32 currentTextureName;
+	UINT32 nextTextureName = 0;
+	UINT32 currentBrightmapName;
+	UINT32 nextBrightmapName = 0;
 	FBITFIELD currentPolyFlags = 0;
 	FBITFIELD nextPolyFlags = 0;
 	FSurfaceInfo currentSurfaceInfo;
 	FSurfaceInfo nextSurfaceInfo;
-	// [ZE]: The loop counter that filled polygonIndexArray went with that loop into sortPolygonIndices.
-
-	if (!currently_batching)
-		I_Error("HWR_RenderBatches called without starting batching");
+	// [ZE]: Upstream's checks and the sort that came before this are in HWR_RenderBatches and HWR_SortCollectedBatches.
 
 	nextSurfaceInfo.LightInfo.fade_end = 0;
 	nextSurfaceInfo.LightInfo.fade_start = 0;
@@ -435,41 +670,16 @@ void HWR_RenderBatches(void)
 	// [ZE]: Palette rendering's light table is part of the surface info too.
 	nextSurfaceInfo.LightTableId = 0;
 
-	currently_batching = false;// no longer collecting batches
-	if (!polygonArraySize)
-	{
-		ps_hw_numpolys = ps_hw_numcalls = ps_hw_numshaders = ps_hw_numtextures = ps_hw_numpolyflags = ps_hw_numcolors = 0;
-		return;// nothing to draw
-	}
-	// init stats vars
-	ps_hw_numpolys = polygonArraySize;
-	ps_hw_numcalls = ps_hw_numverts = 0;
-	ps_hw_numshaders = ps_hw_numtextures = ps_hw_numpolyflags = ps_hw_numcolors = 1;
-	// [ZE]: sort polygonIndexArray by the polygons' compact keys
-	ps_hw_batchsorttime = I_GetPreciseTime();
-	if (polygonSortKeysAllocSize < polygonArrayAllocSize)
-	{
-		free(polygonSortKeys);
-		polygonSortKeys = malloc(polygonArrayAllocSize * sizeof(PolygonSortKey));
-		polygonSortKeysAllocSize = polygonArrayAllocSize;
-	}
-	buildPolygonSortKeys(cv_glshaders.value && gl_shadersavailable);
-	// [ZE]: Sort groups of equal keys, retaining submission order within each group.
-	sortPolygonIndices(polygonIndexArray, polygonArraySize);
-	ps_hw_batchsorttime = I_GetPreciseTime() - ps_hw_batchsorttime;
-	// sort order
-	// 1. shader
-	// 2. texture
-	// 3. brightmap
-	// 4. polyflags
-	// 5. colors + light level
-	// not sure about what order of the last 2 should be, or if it even matters
-
-	ps_hw_batchdrawtime = I_GetPreciseTime();
+	// [ZE]: init stats vars, which are the batchNum variables here
+	batchNumCalls = batchNumVerts = 0;
+	batchNumShaders = batchNumTextures = batchNumPolyflags = batchNumColors = 1;
 
 	currentShader = polygonArray[polygonIndexArray[0]].shader;
 	currentTexture = polygonArray[polygonIndexArray[0]].texture;
 	currentBrightmap = polygonArray[polygonIndexArray[0]].brightmap;
+	// [ZE]: The names of the pair that the first polygon supplies
+	currentTextureName = polygonNames[polygonIndexArray[0]].texture;
+	currentBrightmapName = polygonNames[polygonIndexArray[0]].brightmap;
 	currentPolyFlags = polygonArray[polygonIndexArray[0]].polyFlags;
 	currentSurfaceInfo = polygonArray[polygonIndexArray[0]].surf;
 	// For now, will sort and track the colors. Vertex attributes could be used instead of uniforms
@@ -477,19 +687,22 @@ void HWR_RenderBatches(void)
 
 	// set state for first batch
 
-	if (cv_glshaders.value && gl_shadersavailable)
+	// [ZE]: The shader setting captured with the pass, and the calls through the table
+	if (batchShaders)
 	{
-		HWD.pfnSetShader(currentShader);
+		calls->SetShader(currentShader);
 	}
 
 	if (currentPolyFlags & PF_NoTexture)
 	{
+		// [ZE]: The names are zeroed with the pointers.
 		currentTexture = currentBrightmap = NULL;
+		currentTextureName = currentBrightmapName = 0;
 	}
 	else
 	{
 		// [ZE]: Bind the texture and brightmap, each with its own role.
-		HWR_SetBatchTextures(currentTexture, currentBrightmap);
+		calls->SetTextures(currentTexture, currentBrightmap, currentTextureName, currentBrightmapName);
 	}
 
 	while (1)// note: remember handling notexture polyflag as having texture number 0 (also in comparePolygons)
@@ -561,11 +774,19 @@ void HWR_RenderBatches(void)
 			nextShader = polygonArray[nextIndex].shader;
 			nextTexture = polygonArray[nextIndex].texture;
 			nextBrightmap = polygonArray[nextIndex].brightmap;
+			// [ZE]: The names of the next polygon's pair
+			nextTextureName = polygonNames[nextIndex].texture;
+			nextBrightmapName = polygonNames[nextIndex].brightmap;
 			nextPolyFlags = polygonArray[nextIndex].polyFlags;
 			nextSurfaceInfo = polygonArray[nextIndex].surf;
 			if (nextPolyFlags & PF_NoTexture)
+			{
+				// [ZE]: The names are zeroed with the pointers.
 				nextTexture = nextBrightmap = 0;
-			if (currentShader != nextShader && cv_glshaders.value && gl_shadersavailable)
+				nextTextureName = nextBrightmapName = 0;
+			}
+			// [ZE]: The shader setting captured with the pass
+			if (currentShader != nextShader && batchShaders)
 			{
 				changeState = true;
 				changeShader = true;
@@ -577,7 +798,7 @@ void HWR_RenderBatches(void)
 			}
 // [ZE]: Under VibeRant, a change in a roll sprite's flag or roll data starts a new state and surface info.
 #ifdef HAVE_VIBERANT
-			if (HWR_VibeRant() && (((currentPolyFlags ^ nextPolyFlags) & PF_RollSprite)
+			if (batchVibeRant && (((currentPolyFlags ^ nextPolyFlags) & PF_RollSprite)
 				|| ((currentPolyFlags & nextPolyFlags & PF_RollSprite)
 				&& memcmp(currentSurfaceInfo.roll, nextSurfaceInfo.roll, sizeof(currentSurfaceInfo.roll)))))
 				changeState = changeSurfaceInfo = true;
@@ -587,7 +808,8 @@ void HWR_RenderBatches(void)
 				changeState = true;
 				changePolyFlags = true;
 			}
-			if (cv_glshaders.value && gl_shadersavailable)
+			// [ZE]: The shader setting captured with the pass
+			if (batchShaders)
 			{
 				if (currentSurfaceInfo.PolyColor.rgba != nextSurfaceInfo.PolyColor.rgba ||
 					currentSurfaceInfo.TintColor.rgba != nextSurfaceInfo.TintColor.rgba ||
@@ -615,11 +837,11 @@ void HWR_RenderBatches(void)
 
 		if (changeState || stopFlag)
 		{
-			// execute draw call
-			HWD.pfnDrawIndexedTriangles(&currentSurfaceInfo, finalVertexArray, finalIndexWritePos, currentPolyFlags, finalVertexIndexArray);
-			// update stats
-			ps_hw_numcalls++;
-			ps_hw_numverts += finalIndexWritePos;
+			// [ZE]: execute draw call, through the table
+			calls->DrawIndexedTriangles(&currentSurfaceInfo, finalVertexArray, finalIndexWritePos, currentPolyFlags, finalVertexIndexArray);
+			// [ZE]: update stats, in the batchNum variables
+			batchNumCalls++;
+			batchNumVerts += finalIndexWritePos;
 			// reset write positions
 			finalVertexWritePos = 0;
 			finalIndexWritePos = 0;
@@ -632,44 +854,187 @@ void HWR_RenderBatches(void)
 		// change state according to change bools and next vars, update current vars and reset bools
 		if (changeShader)
 		{
-			HWD.pfnSetShader(nextShader);
+			// [ZE]: through the table
+			calls->SetShader(nextShader);
 			currentShader = nextShader;
 			changeShader = false;
 
-			ps_hw_numshaders++;
+			// [ZE]: the batchNum variables
+			batchNumShaders++;
 		}
 		if (changeTexture)
 		{
 			// texture should be already ready for use from calls to SetTexture during batch collection
 			// [ZE]: Bind the texture and brightmap, each with its own role.
-			HWR_SetBatchTextures(nextTexture, nextBrightmap);
+			calls->SetTextures(nextTexture, nextBrightmap, nextTextureName, nextBrightmapName);
 			// [ZE]: Upstream bound the brightmap here; HWR_SetBatchTextures does that now.
 			currentTexture = nextTexture;
 			currentBrightmap = nextBrightmap;
+			currentTextureName = nextTextureName;
+			currentBrightmapName = nextBrightmapName;
 
 			changeTexture = false;
-			ps_hw_numtextures++;
+			// [ZE]: the batchNum variables
+			batchNumTextures++;
 		}
 		if (changePolyFlags)
 		{
 			currentPolyFlags = nextPolyFlags;
 			changePolyFlags = false;
 
-			ps_hw_numpolyflags++;
+			// [ZE]: the batchNum variables
+			batchNumPolyflags++;
 		}
 		if (changeSurfaceInfo)
 		{
 			currentSurfaceInfo = nextSurfaceInfo;
 			changeSurfaceInfo = false;
 
-			ps_hw_numcolors++;
+			// [ZE]: the batchNum variables
+			batchNumColors++;
 		}
 		// and that should be it?
 	}
-	// reset the arrays (set sizes to 0)
+	// [ZE]: reset the arrays (set sizes to 0); upstream's HWR_RenderBatches ended here, and the draw time went to its caller
 	polygonArraySize = 0;
 	unsortedVertexArraySize = 0;
+}
 
+// [ZE]: The counts of the last pass drawn, as the performance statistics show them
+static void HWR_CopyBatchStats(void)
+{
+	ps_hw_numverts = batchNumVerts;
+	ps_hw_numcalls = batchNumCalls;
+	ps_hw_numshaders = batchNumShaders;
+	ps_hw_numtextures = batchNumTextures;
+	ps_hw_numpolyflags = batchNumPolyflags;
+	ps_hw_numcolors = batchNumColors;
+}
+
+#ifdef HAVE_VIBERANT
+// [ZE]: What the driver thread runs for a handed-off pass: the sort and the draw loop in one step
+static void HWR_RunBatchesOnDriverThread(void)
+{
+	hwr_batchcalls_t calls;
+	calls.SetShader = HWR_DriverSetShader;
+	calls.SetTextures = HWR_DriverSetTextures;
+	calls.DrawIndexedTriangles = VibeRant_BatchDrawIndexedTriangles;
+	if (HWR_SortCollectedBatches())
+		HWR_DrawSortedBatches(&calls);
+}
+#endif
+
+// [ZE]: Copies the counts of a handed-off pass to the statistics, once the driver thread has finished it. Call on the
+// main thread just before the statistics are read; until the pass is done they keep their previous values.
+void HWR_CollectBatchStats(void)
+{
+#ifdef HAVE_VIBERANT
+	if (batchStatsPending && VibeRant_BatchesDone())
+	{
+		batchStatsPending = false;
+		HWR_CopyBatchStats();
+	}
+#endif
+}
+
+// This function organizes the geometry collected by HWR_ProcessPolygon calls into batches and uses
+// the rendering backend to draw them.
+// [ZE]: Under VibeRant with the driver thread, the sorting and the drawing run on the driver thread, in order with
+// its other commands, when the pass binds only textures that are already uploaded and none of them is both a texture
+// and a brightmap in it (the flag such a texture is left with depends on the sorted order). Otherwise it draws here,
+// as upstream did.
+void HWR_RenderBatches(void)
+{
+	hwr_batchcalls_t calls;
+	boolean needsUpload;
+	precise_t start;
+
+	if (!currently_batching)
+		I_Error("HWR_RenderBatches called without starting batching");
+
+	currently_batching = false;// no longer collecting batches
+	if (!collectPolygonArraySize)
+	{
+		ps_hw_numpolys = ps_hw_numcalls = ps_hw_numshaders = ps_hw_numtextures = ps_hw_numpolyflags = ps_hw_numcolors = 0;
+#ifdef HAVE_VIBERANT
+		batchStatsPending = false;
+#endif
+		return;// nothing to draw
+	}
+
+	// [ZE]: The draw family belongs to the main thread again once the previous pass is done.
+#ifdef HAVE_VIBERANT
+	if (HWR_VibeRant())
+		VibeRant_WaitBatches();
+	batchStatsPending = false;
+#endif
+	{
+		PolygonArrayEntry *polygons = polygonArray;
+		int polygonsAllocSize = polygonArrayAllocSize;
+		FOutVector *vertices = unsortedVertexArray;
+		int verticesAllocSize = unsortedVertexArrayAllocSize;
+
+		polygonArray = collectPolygonArray;
+		polygonArraySize = collectPolygonArraySize;
+		polygonArrayAllocSize = collectPolygonArrayAllocSize;
+		unsortedVertexArray = collectVertexArray;
+		unsortedVertexArraySize = collectVertexArraySize;
+		unsortedVertexArrayAllocSize = collectVertexArrayAllocSize;
+
+		collectPolygonArray = polygons;
+		collectPolygonArraySize = 0;
+		collectPolygonArrayAllocSize = polygonsAllocSize;
+		collectVertexArray = vertices;
+		collectVertexArraySize = 0;
+		collectVertexArrayAllocSize = verticesAllocSize;
+	}
+
+	// init stats vars
+	ps_hw_numpolys = polygonArraySize;
+	batchShaders = cv_glshaders.value && gl_shadersavailable;
+#ifdef HAVE_VIBERANT
+	batchVibeRant = HWR_VibeRant();
+#endif
+
+	// [ZE]: Read the texture names while nothing else can change them.
+	start = I_GetPreciseTime();
+	needsUpload = HWR_PrepareBatchNames();
+
+#ifdef HAVE_VIBERANT
+	if (HWR_VibeRant() && VibeRant_CanRunBatches())
+	{
+		if (needsUpload)
+			VibeRant_NoteMainBatches(VIBERANT_MAINBATCH_UPLOAD);
+		else if (HWR_BatchRolesConflict())
+			VibeRant_NoteMainBatches(VIBERANT_MAINBATCH_BRIGHTMAP);
+		else
+		{
+			// [ZE]: With these walks, the main thread's share is the texture names and flags. The sort and the
+			// drawing, which the batch sort and render times used to hold, are the driver thread's.
+			ps_hw_batchsorttime = I_GetPreciseTime() - start;
+			ps_hw_batchdrawtime = I_GetPreciseTime();
+			if (VibeRant_RunBatches(HWR_RunBatchesOnDriverThread))
+			{
+				batchStatsPending = true;
+				ps_hw_batchdrawtime = I_GetPreciseTime() - ps_hw_batchdrawtime;
+				return;
+			}
+		}
+	}
+#else
+	(void)needsUpload;
+#endif
+
+	calls.SetShader = HWD.pfnSetShader;
+	calls.SetTextures = HWR_MainSetTextures;
+	calls.DrawIndexedTriangles = HWD.pfnDrawIndexedTriangles;
+	// [ZE]: On the main thread a fatal error in the sort does not return.
+	HWR_SortCollectedBatches();
+	ps_hw_batchsorttime = I_GetPreciseTime() - start;
+
+	ps_hw_batchdrawtime = I_GetPreciseTime();
+	HWR_DrawSortedBatches(&calls);
+	HWR_CopyBatchStats();
 	ps_hw_batchdrawtime = I_GetPreciseTime() - ps_hw_batchdrawtime;
 }
 

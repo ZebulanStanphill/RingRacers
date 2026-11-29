@@ -25,7 +25,15 @@ void I_Error(const char *, ...) { std::abort(); }
 static std::vector<int> Sort(const std::vector<PolygonArrayEntry> &polygons, bool shaders) {
     PolygonArrayEntry *savedArray = polygonArray; int savedSize = polygonArraySize;
     PolygonSortKey *savedKeys = polygonSortKeys; int savedKeysSize = polygonSortKeysAllocSize;
+    PolygonTextureNames *savedNames = polygonNames;
     std::vector<PolygonArrayEntry> copy = polygons;
+    // The names the main thread reads before a pass: the sort never reads a texture itself.
+    std::vector<PolygonTextureNames> names(copy.size());
+    for (size_t i = 0; i < copy.size(); i++) {
+        names[i].texture = copy[i].texture ? copy[i].texture->downloaded : 0;
+        names[i].brightmap = copy[i].brightmap ? copy[i].brightmap->downloaded : 0;
+    }
+    polygonNames = names.data();
     polygonArray = copy.data();
     polygonArraySize = (int)copy.size();
     std::vector<PolygonSortKey> keys(copy.size());
@@ -37,6 +45,7 @@ static std::vector<int> Sort(const std::vector<PolygonArrayEntry> &polygons, boo
     for (UINT32 index : indices) order.push_back((int)index);
     polygonArray = savedArray; polygonArraySize = savedSize;
     polygonSortKeys = savedKeys; polygonSortKeysAllocSize = savedKeysSize;
+    polygonNames = savedNames;
     return order;
 }
 static PolygonArrayEntry Entry(GLMipmap_t *texture = nullptr) {
@@ -277,8 +286,9 @@ int main() {
                 {5, &high, PF_Masked | PF_Decal, 3}, {6, &low, before, 3}};
             assert((render(scene, shaders) == Ids{6, 3, 2, 4, 1, 5}));
         }
-        free(finalVertexArray); free(finalVertexIndexArray); free(polygonArray);
-        free(polygonIndexArray); free(unsortedVertexArray); free(polygonSortKeys);
+        free(finalVertexArray); free(finalVertexIndexArray); free(polygonArray); free(collectPolygonArray);
+        free(polygonIndexArray); free(unsortedVertexArray); free(collectVertexArray); free(polygonSortKeys);
+        free(polygonNames);
     }
     puts("batch sort keys passed");
 }

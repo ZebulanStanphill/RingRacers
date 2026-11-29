@@ -73,11 +73,15 @@ constexpr const char *kSyncNames[] = {
 };
 static_assert(std::size(kSyncNames) == static_cast<size_t>(SyncReason::Count));
 
+// The reasons the main thread drew a batch pass itself (VIBERANT_MAINBATCH_*)
+constexpr const char *kMainBatchNames[] = {"texture upload", "texture also used as a brightmap"};
+
 struct ProducerStats
 {
 	std::array<UINT64, std::size(kSyncNames)> syncs{};
-	Duration syncWait{}, frameWait{}, worstFrameWait{}, spaceWait{};
-	UINT64 frames = 0, bytes = 0, peakBytes = 0, spaceWaits = 0, frameWaits = 0, wakes = 0;
+	std::array<UINT64, std::size(kMainBatchNames)> mainBatches{};
+	Duration syncWait{}, frameWait{}, worstFrameWait{}, spaceWait{}, batchWait{};
+	UINT64 frames = 0, bytes = 0, peakBytes = 0, spaceWaits = 0, frameWaits = 0, wakes = 0, batchPasses = 0, batchWaits = 0;
 };
 
 struct WorkerStats
@@ -308,6 +312,10 @@ size_t testCapacity = 0;
 int portalSupport = -1;
 bool sentShaders = false;
 INT32 shaderOption = 0;
+// The queue position after the batch pass queued last (0 for none, which is also what it is when the queue starts or
+// stops), and the effects setting that pass was queued with, which only the driver thread reads, inside the pass.
+UINT64 batchEnd = 0;
+bool batchReduce = false;
 
 void CheckFatal()
 {
@@ -355,6 +363,7 @@ void WaitForSpace(UINT64 end)
 #ifdef HAVE_VIBERANT_D3D
 void StartQueue()
 {
+	batchEnd = 0;
 	try
 	{
 		const size_t bytes = testCapacity ? testCapacity : kQueueBytes;
@@ -375,6 +384,7 @@ bool StopQueue(bool shutdown)
 		return true;
 	const auto deadline = shutdown ? Clock::now() + std::chrono::seconds(2) : Clock::time_point::max();
 	const bool drained = queue->WaitFor(queue->tail, deadline);
+	batchEnd = 0; // the queue has run every pass, or will not
 	if (!drained)
 	{
 		Core_Log("driver thread did not drain within 2 seconds; leaving graphics objects for process exit");
@@ -491,12 +501,28 @@ void LogQueuePerf(double seconds, const ProducerStats &sample)
 		if (wrote > 0)
 			used += std::min(static_cast<size_t>(wrote), sizeof reasons - used - 1);
 	}
-	I_OutputMsg("VibeRant perf: driver thread: on; per frame: worker busy %.2f ms (worst %.2f), main waited %.2f ms for the previous frame (worst %.2f) and %.2f ms for queue space; queue %.2f MB per frame (peak %.2f); frame waits %llu, space waits %llu; %.1f commands per frame found the worker asleep; syncs %.1f per second (%.2f ms waited)%s\n",
+	// The batch passes the hardware renderer sorts and draws on the driver thread, and those it drew on the main thread
+	UINT64 mainBatches = 0;
+	char mainReasons[256] = {};
+	size_t usedMain = 0;
+	for (size_t i = 0; i < sample.mainBatches.size(); ++i)
+	{
+		const auto count = sample.mainBatches[i];
+		if (!count)
+			continue;
+		mainBatches += count;
+		const int wrote = snprintf(mainReasons + usedMain, sizeof mainReasons - usedMain, "%s%s %llu",
+			usedMain ? ", " : ": ", kMainBatchNames[i], static_cast<unsigned long long>(count));
+		if (wrote > 0)
+			usedMain += std::min(static_cast<size_t>(wrote), sizeof mainReasons - usedMain - 1);
+	}
+	I_OutputMsg("VibeRant perf: driver thread: on; per frame: worker busy %.2f ms (worst %.2f), main waited %.2f ms for the previous frame (worst %.2f) and %.2f ms for queue space; queue %.2f MB per frame (peak %.2f); frame waits %llu, space waits %llu; %.1f commands per frame found the worker asleep; syncs %.1f per second (%.2f ms waited)%s; batch passes per frame: %.2f on the driver thread, %.2f on the main thread%s; batch waits %llu (%.2f ms)\n",
 		Milliseconds(work.busy) / frames, Milliseconds(work.worstFrameBusy), Milliseconds(sample.frameWait) / frames,
 		Milliseconds(sample.worstFrameWait), Milliseconds(sample.spaceWait) / frames, sample.bytes / (1048576.0 * frames),
 		sample.peakBytes / 1048576.0, static_cast<unsigned long long>(sample.frameWaits),
 		static_cast<unsigned long long>(sample.spaceWaits), sample.wakes / frames, syncs / seconds,
-		Milliseconds(sample.syncWait), reasons);
+		Milliseconds(sample.syncWait), reasons, sample.batchPasses / frames, mainBatches / frames, mainReasons,
+		static_cast<unsigned long long>(sample.batchWaits), Milliseconds(sample.batchWait));
 }
 
 } // namespace
@@ -676,6 +702,76 @@ void VibeRant_DrawIndexedTriangles(FSurfaceInfo *surface, FOutVector *vertices, 
 	}
 	Enqueue(Indexed{Optional(surface), count, flags, vertexCount, reduce}, static_cast<size_t>(bytes), RecordKind::Draw,
 		[=](std::byte *data) { CopyArray(CopyArray(data, vertices, vertexCount), indices, count); });
+}
+
+// The hardware renderer's batch stage (hw_batching.c) hands a pass to the driver thread as one record, which runs after
+// every earlier command and before every later one. The VibeRant_Batch* functions are what the driver thread executes
+// for the three commands the main thread would queue instead: a queued VibeRant_SetShader calls
+// impl::VibeRant_SetShader(shader, reduce); a queued VibeRant_SetTexture of a texture that has its name calls
+// impl::BindTextureName(name, brightmap), where the brightmap flag is the texture's TF_BRIGHTMAP; and a queued
+// VibeRant_DrawIndexedTriangles calls impl::VibeRant_DrawIndexedTriangles with a copy of the vertices through the
+// highest index, and the count of vertices it computed. The direct call passes 0 for that count and the driver computes
+// the same maximum; an empty batch ends in the driver's early return after counting the batch, either way.
+// reduce is cv_reducevfx as of the call that queued the pass, which the game cannot change while it draws a view.
+boolean VibeRant_CanRunBatches(void)
+{
+	return Queued();
+}
+
+boolean VibeRant_RunBatches(void (*run)(void))
+{
+	if (!Queued())
+		return false;
+	const bool reduce = cv_reducevfx.value != 0;
+	Enqueue([=] {
+		batchReduce = reduce;
+		run();
+	});
+	batchEnd = queue->tail;
+	++stats.batchPasses;
+	return true;
+}
+
+void VibeRant_WaitBatches(void)
+{
+	if (!queue || !batchEnd || queue->Done(batchEnd))
+		return;
+	const auto start = Clock::now();
+	queue->WaitFor(batchEnd);
+	stats.batchWait += Clock::now() - start;
+	++stats.batchWaits;
+	CheckFatal();
+}
+
+boolean VibeRant_BatchesDone(void)
+{
+	return !queue || !batchEnd || queue->Done(batchEnd);
+}
+
+void VibeRant_NoteMainBatches(INT32 reason)
+{
+	if (queue && reason >= 0 && static_cast<size_t>(reason) < stats.mainBatches.size())
+		++stats.mainBatches[static_cast<size_t>(reason)];
+}
+
+void VibeRant_BatchSetShader(int shader)
+{
+	impl::VibeRant_SetShader(shader, batchReduce);
+}
+
+void VibeRant_BatchBindTexture(UINT32 name, boolean brightmap)
+{
+	impl::BindTextureName(name, brightmap != 0);
+}
+
+void VibeRant_BatchDrawIndexedTriangles(FSurfaceInfo *surface, FOutVector *vertices, FUINT count, FBITFIELD flags, UINT32 *indices)
+{
+	impl::VibeRant_DrawIndexedTriangles(surface, vertices, count, flags, indices, 0, batchReduce);
+}
+
+void VibeRant_BatchFatal(const char *message)
+{
+	DriverFatal("%s", message);
 }
 
 void VibeRant_Draw2DLine(F2DCoord *v1, F2DCoord *v2, RGBA_t color)

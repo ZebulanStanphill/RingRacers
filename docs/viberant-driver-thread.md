@@ -40,6 +40,7 @@ directly.
 | `SetBlend`, `GClipRect`, `SetShader`, `UnSetShader`, `SetShaderInfo`, `MakeScreenTexture`, `MakeScreenFinalTexture`, `DrawScreenFinalTexture`, `PostImgRedraw` | Queued. The post-image shader samples per pixel, so it needs only the copied time and effect type. |
 | `SetPortalStencil`, `ResetPortalDepth`, `FillVoid`, `UseSpringMask`, `DrawPortalAperture`, `DrawSpringMask` | Queued, with copied aperture and mask vertices. An aperture reports accepted and a spring mask reports accepted for 3–32 corners. GPU failures can still prevent a draw. |
 | `PortalsSupported`, `CanRollSprite`, `TakeTextureFlushRequest` | Portal support synchronizes until the driver has preflighted the pipelines, then uses the cached answer. Roll eligibility reads shader validity, the shader option, and filters, all written synchronously. A clear atomic flush request returns immediately, and a pending request synchronizes. |
+| `RunBatches`, `WaitBatches`, `BatchesDone`, `CanRunBatches`, `NoteMainBatches`, and the `Batch` calls | The hardware renderer's batch stage. `RunBatches` queues one record that sorts and draws a view's collected polygons on the worker, which makes the `Batch` calls inside it. The others only read or count the main thread's own bookkeeping; `WaitBatches` waits for the record to run. See [The batch stage](#the-batch-stage). |
 | `FinishUpdate`, `LogPerf` | Queued with snapshots. Window work and effect source loading can make the frame synchronous. |
 | `Init`, `Surface`, `SelectBackend`, `ReleaseWindow`, `Shutdown`, `GetPresentTrace` | Synchronous. Release and shutdown stop the worker before touching the window. `Surface` keeps its nested startup calls on the main thread. |
 | `ReadRect`, `GetTextureUsed`, `CreateModelVBOs`, `CompileShaders`, `CleanShaders`, `LoadCustomShader`, `SetPalette`, `SetPaletteLookup`, `CreateLightTable`, `UpdateLightTable`, `ClearLightTables`, `ApplyFadeMap` | Synchronous. |
@@ -54,7 +55,8 @@ D3D presenters, the D3D paths in the device core, and the UWP perf call.
 
 | Game symbols | Access |
 | --- | --- |
-| `cv_reducevfx` | Copied into `DrawPolygon`, `DrawIndexedTriangles`, and `SetShader` for the water shader and refraction decisions. |
+| `cv_reducevfx` | Copied into `DrawPolygon`, `DrawIndexedTriangles`, `SetShader`, and `RunBatches` for the water shader and refraction decisions. |
+| `cv_glshaders`, `gl_shadersavailable`, `HWR_VibeRant()` | Read by the main thread when it prepares a batch pass, and kept with the pass as two booleans. The sort and the draw loop read those, not the globals. |
 | `leveltime`, `postimgtype`, `viewcontext` | The main thread selects the current view's post-image type and captures time and type in `PostImgRedraw`. |
 | `cv_scr_effect` | Captured for each frame and perf sample. Synchronous test readbacks use the current value. |
 | `hwr_roll_cpu`, `hwr_roll_geometry`, `hwr_roll_shader`, `HWR_UWPTakeLazyModelLoads` | Taken and reset on the main thread before it queues a perf sample. |
@@ -77,6 +79,53 @@ fallback flag is atomic because a worker present can change the next frame's
 layout. Model geometry stays allocated. Queued model draws read a model's
 original UVs, which never change, and not the adjusted copy the main thread
 rewrites. Render statistics are read and reset in command order.
+
+## The batch stage
+
+With batching on, the hardware renderer collects each view's polygons, and `HWR_RenderBatches` sorts them by shader,
+texture, brightmap, flags, colors, and light, gathers their vertices, and sends each batch to the driver. On an Xbox One
+X that was 9% of the 3D view on the main thread, about 0.8 ms per frame in 16-racer Joypolis races, while the driver
+thread was busy only 4 to 5 ms of a 24 ms frame. With the driver thread, the main thread now hands the collected
+polygons to the worker as one record (`VibeRant_RunBatches`), and the worker sorts them and makes the calls itself.
+The record runs after every earlier command and before every later one. Its calls are the ones the main thread would
+have queued, in the same order with the same arguments: `VibeRant_BatchSetShader` is what a queued `SetShader` runs,
+`VibeRant_BatchBindTexture` is what a queued `SetTexture` of a texture that has its name runs, and
+`VibeRant_BatchDrawIndexedTriangles` is what a queued `DrawIndexedTriangles` runs. The effects setting is read when the
+pass is handed off, which is the value the main thread would have copied into each call, since nothing changes it
+while the renderer draws a view.
+
+**One thread at a time.** The renderer keeps two sets of polygon and vertex arrays. The game collects into one while
+the other holds the polygons that a pass sorts and draws, and `HWR_RenderBatches` swaps them. The arrays being drawn, the
+texture names read for them, and the sort's scratch space belong to the worker while a pass runs, and to the main thread
+otherwise. `HWR_RenderBatches` therefore waits for the previous pass (`VibeRant_WaitBatches`) before it swaps, which in
+practice has finished long ago, since a whole walk of the level lies between two passes. At most one pass is queued at a
+time. The pass reads no `GLMipmap_t`: the main thread reads each polygon's texture and brightmap names (`downloaded`)
+into an array first, and the sort and the draw loop use those names and compare the texture pointers without
+dereferencing them. A polygon drawn without a texture (`PF_NoTexture`) gets no names, and its pointers are not
+followed, as before: they are whatever texture was selected last, which the game can have freed since.
+
+**When the main thread draws instead.** A pass is handed off only when it makes no upload and no synchronous call, so
+that its commands are the ones the main thread would have queued. There are two cases where it draws on the main thread,
+as before:
+
+- A texture or brightmap of a polygon that is drawn with a texture has no name yet, so binding it uploads it.
+- One `GLMipmap_t` is a texture in one polygon and a brightmap in another, or both in one. The driver picks the texture
+  unit from `TF_BRIGHTMAP`, which the draw loop writes before each bind, so each bind is right in any order, but the flag
+  such a mipmap is left with (which later binds outside the loop read) depends on the sorted order. Before
+  it hands a pass off, the main thread writes the flags that the loop would leave behind and checks that no mipmap has
+  both roles. If one has, the loop, which rewrites every flag, runs on the main thread as before.
+
+The perf line counts these passes by reason.
+
+**Statistics.** The performance statistics' batch sort time is the main thread's time to read the names and write the
+flags, and the batch render time is its time to queue the record, so with a handed-off pass they no longer hold the sort
+and the drawing; the worker's busy time does. The counts of the pass (vertices, draw calls, shaders, textures, polygon
+flags, and colors) are copied to the statistics by `HWR_CollectBatchStats`, which the statistics screen and the Xbox
+perf log call just before they read them. A pass that has not finished by then leaves the previous values for that
+frame.
+
+**Errors.** The sort's fatal errors (a table too large to allocate) are raised through the worker's error path, which
+the main thread raises as it does the worker's other errors, and the pass draws nothing.
 
 ## Present, pacing, and errors
 
@@ -102,8 +151,9 @@ for process teardown so shutdown cannot destroy resources under a stuck call.
 
 The `VibeRant perf: driver thread:` line reports worker command time, main
 thread waiting for the previous present and for queue space, bytes queued per
-frame, and drain counts and wait time by reason. Worker time includes waits in
-the present and excludes idle queue waits. On Xbox the sampling profiler
+frame, and drain counts and wait time by reason, and, at the end of the line, the batch passes per frame the worker drew, those the
+main thread drew with the count by reason, and the waits for a pass with their total time. Worker time includes the
+sorting and drawing of batch passes and waits in the present, and excludes idle queue waits. On Xbox the sampling profiler
 records the worker during play under **VibeRant D3D: driver thread**.
 `uwp/tools/profile-report.py` lists that phase separately from main-thread samples.
 

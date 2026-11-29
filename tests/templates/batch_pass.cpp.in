@@ -1,0 +1,499 @@
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <set>
+#include <string>
+#include <thread>
+#include <vector>
+#include "hardware/hw_glob.h"
+#include "hardware/hw_driver.h"
+#include "hardware/hw_batching.h"
+#include "hardware/r_viberant/r_viberant.h"
+#undef min
+#undef max
+// AddressSanitizer's poisoning, which makes a read of the stale textures below an error. Without it these do nothing.
+#if defined(__has_include) && __has_include(<sanitizer/asan_interface.h>)
+#include <sanitizer/asan_interface.h>
+#endif
+#ifndef ASAN_POISON_MEMORY_REGION
+#define ASAN_POISON_MEMORY_REGION(address, size) ((void)(address), (void)(size))
+#define ASAN_UNPOISON_MEMORY_REGION(address, size) ((void)(address), (void)(size))
+#endif
+
+// What the VibeRant driver thread changes in the hardware renderer's batch stage: HWR_RenderBatches hands the sorting and
+// drawing of a view's polygons to the driver thread, as one command, when it can. This test draws random polygon streams
+// through three implementations and requires the same driver calls, in the same order, with the same arguments:
+//   1. a frozen copy of the batching code from before the change (tests/fixtures/batch-pass-baseline.c),
+//   2. the production code with a driver that refuses passes (the main thread draws, as on OpenGL, Vulkan, and Metal), and
+//   3. the production code with a driver that takes them, which here runs each pass on a second std::thread and joins it
+//      when the production code waits for it.
+// The TF_BRIGHTMAP flag and the name of every texture must be the same after every pass too, and so must the statistics.
+// The test fails with a message and a nonzero exit status, never an abort, so no core dump is made.
+
+// Stand-ins for the rest of the engine; the batching code below is the production code.
+hwdriver_s hwdriver{};
+consvar_t cv_glshaders{};
+boolean gl_shadersavailable = true;
+int ps_hw_numpolys, ps_hw_numverts, ps_hw_numcalls, ps_hw_numshaders, ps_hw_numtextures, ps_hw_numpolyflags, ps_hw_numcolors;
+precise_t ps_hw_batchsorttime, ps_hw_batchdrawtime;
+precise_t I_GetPreciseTime() { return 0; }
+[[noreturn]] static void fail(const std::string &why)
+{
+    std::fprintf(stderr, "batch pass test failed: %s\n", why.c_str());
+    std::fflush(stderr);
+    std::_Exit(1);
+}
+void I_Error(const char *message, ...) { fail(std::string("I_Error: ") + message); }
+#define REQUIRE(condition, why) do { if (!(condition)) fail(why); } while (0)
+
+// The calls a pass makes, in order. A texture bind is (name, unit): the unit is the brightmap's, 1, or the texture's, 0.
+struct Event
+{
+    enum Kind { Shader, Bind, Draw } kind;
+    explicit Event(Kind k) : kind(k) {}
+    int a = 0, b = 0; // shader: a; bind: name and unit
+    FSurfaceInfo surface{};
+    FBITFIELD flags = 0;
+    FUINT count = 0;
+    std::vector<UINT32> indices;
+    std::vector<FOutVector> vertices; // the vertices that the indices use
+};
+static_assert(sizeof(FOutVector) == 5 * sizeof(float), "the vertices are compared bytewise");
+// Every field of the surface, since a copy of the structure need not copy its padding
+static bool same(const FSurfaceInfo &x, const FSurfaceInfo &y)
+{
+    return x.PolyFlags == y.PolyFlags && x.PolyColor.rgba == y.PolyColor.rgba && x.TintColor.rgba == y.TintColor.rgba
+        && x.FadeColor.rgba == y.FadeColor.rgba && x.LightInfo.light_level == y.LightInfo.light_level
+        && x.LightInfo.fade_start == y.LightInfo.fade_start && x.LightInfo.fade_end == y.LightInfo.fade_end
+        && x.LightInfo.directional == y.LightInfo.directional && x.LightTableId == y.LightTableId
+        && !std::memcmp(x.roll, y.roll, sizeof x.roll);
+}
+static bool same(const Event &x, const Event &y)
+{
+    return x.kind == y.kind && x.a == y.a && x.b == y.b && x.flags == y.flags && x.count == y.count
+        && same(x.surface, y.surface) && x.indices == y.indices
+        && x.vertices.size() == y.vertices.size()
+        && (x.vertices.empty() || !std::memcmp(x.vertices.data(), y.vertices.data(), x.vertices.size() * sizeof(FOutVector)));
+}
+static bool same(const std::vector<Event> &x, const std::vector<Event> &y)
+{
+    return x.size() == y.size() && std::equal(x.begin(), x.end(), y.begin(), [](const Event &p, const Event &q) { return same(p, q); });
+}
+
+struct Snapshot
+{
+    std::vector<UINT32> flags, names;
+    std::array<int, 7> stats{};
+    bool operator==(const Snapshot &o) const { return flags == o.flags && names == o.names && stats == o.stats; }
+};
+
+struct World
+{
+    std::vector<GLMipmap_t> mips;
+    std::vector<std::vector<Event>> passes; // the calls of each pass
+    std::vector<Snapshot> snapshots;        // after each pass
+    std::vector<Event> *current = nullptr;  // where the main thread's calls go
+    UINT32 nextName = 1000;
+};
+static World *world;
+// A texture and a brightmap that only polygons with PF_NoTexture carry, as leftovers of HWR_SetCurrentTexture. The game
+// can have freed such a texture by the time the pass is drawn, and the code before the change never followed those
+// pointers. They are poisoned from the end of collecting until the next pass is collected, so under AddressSanitizer
+// (which the native tests are built with) a read of them by any of the three implementations fails the test.
+static GLMipmap_t staleMips[2];
+static thread_local bool onPassThread = false;
+static thread_local std::vector<Event> *passTarget = nullptr;
+static std::vector<Event> &target() { return onPassThread ? *passTarget : *world->current; }
+
+static void recordShader(int shader) { Event e(Event::Shader); e.a = shader; target().push_back(e); }
+static void recordBind(UINT32 name, int unit) { Event e(Event::Bind); e.a = (int)name; e.b = unit; target().push_back(e); }
+static void recordDraw(FSurfaceInfo *info, FOutVector *vertices, FUINT count, FBITFIELD flags, UINT32 *indices)
+{
+    Event e(Event::Draw);
+    e.surface = *info;
+    e.flags = flags;
+    e.count = count;
+    e.indices.assign(indices, indices + count);
+    UINT32 used = 0;
+    for (FUINT i = 0; i < count; i++) used = std::max(used, indices[i] + 1);
+    e.vertices.assign(vertices, vertices + used);
+    target().push_back(e);
+}
+
+// The hardware driver as the main thread calls it. A texture without a name is uploaded when it is bound, as the real
+// drivers do, and the unit it binds to is chosen by the flag that the batching code has written by then.
+static void mockSetShader(int shader) { REQUIRE(!onPassThread, "the hardware driver table was called on the pass thread"); recordShader(shader); }
+static void mockSetTexture(GLMipmap_t *texture)
+{
+    REQUIRE(!onPassThread, "the hardware driver table was called on the pass thread");
+    if (!texture) { recordBind(0, 0); return; }
+    if (!texture->downloaded) texture->downloaded = world->nextName++;
+    recordBind(texture->downloaded, (texture->flags & TF_BRIGHTMAP) ? 1 : 0);
+}
+static void mockDraw(FSurfaceInfo *info, FOutVector *vertices, FUINT count, FBITFIELD flags, UINT32 *indices)
+{
+    REQUIRE(!onPassThread, "the hardware driver table was called on the pass thread");
+    recordDraw(info, vertices, count, flags, indices);
+}
+
+// The driver thread's side. RunBatches runs the pass on a second thread, WaitBatches joins it, and the pass may only
+// call the VibeRant_Batch functions. With isolate set, the textures hold garbage for as long as the pass runs: a pass that
+// read a GLMipmap_t would then draw something else than the main thread's did.
+static bool accept = true, isolate = false;
+static std::thread passThread;
+static bool passOutstanding = false;
+static std::atomic<bool> passDone{true};
+static int handedOff = 0;
+static int noted[2];
+extern "C" {
+boolean VibeRant_OnDriverThread(void) { return onPassThread; }
+void VibeRant_BatchFatal(const char *message) { fail(std::string("a fatal error on the pass thread: ") + message); }
+void VibeRant_BatchSetShader(int shader) { REQUIRE(onPassThread, "VibeRant_BatchSetShader outside a pass"); recordShader(shader); }
+void VibeRant_BatchBindTexture(UINT32 name, boolean brightmap)
+{
+    REQUIRE(onPassThread, "VibeRant_BatchBindTexture outside a pass");
+    recordBind(name, brightmap ? 1 : 0);
+}
+void VibeRant_BatchDrawIndexedTriangles(FSurfaceInfo *surface, FOutVector *vertices, FUINT count, FBITFIELD flags, UINT32 *indices)
+{
+    REQUIRE(onPassThread, "VibeRant_BatchDrawIndexedTriangles outside a pass");
+    recordDraw(surface, vertices, count, flags, indices);
+}
+boolean VibeRant_CanRunBatches(void) { return accept; }
+boolean VibeRant_RunBatches(void (*run)(void))
+{
+    if (!accept) return false;
+    REQUIRE(!passOutstanding, "a pass was handed off while another was outstanding");
+    ++handedOff;
+    passOutstanding = true;
+    passDone = false;
+    std::vector<GLMipmap_t> saved;
+    if (isolate)
+    {
+        saved = world->mips;
+        for (size_t i = 0; i < world->mips.size(); i++)
+        {
+            world->mips[i].downloaded = 0xBAD00000u + (UINT32)i;
+            world->mips[i].flags = (UINT32)(i * 77 + 3);
+        }
+    }
+    std::vector<Event> *into = world->current;
+    passThread = std::thread([run, into] { onPassThread = true; passTarget = into; run(); onPassThread = false; passDone = true; });
+    if (isolate)
+    {
+        passThread.join();
+        passOutstanding = false;
+        world->mips = saved; // the same objects: assigning vectors of one size doesn't move them
+    }
+    return true;
+}
+void VibeRant_WaitBatches(void)
+{
+    if (!passOutstanding) return;
+    passThread.join();
+    passOutstanding = false;
+}
+boolean VibeRant_BatchesDone(void) { return !passOutstanding || passDone.load(); }
+void VibeRant_NoteMainBatches(INT32 reason) { REQUIRE(reason >= 0 && reason < 2, "a bad reason"); ++noted[reason]; }
+}
+
+// The code before the change, in its own namespace. It collects, sorts, and draws as it always did.
+namespace baseline
+{
+@@BASELINE@@
+}
+
+// The code under test
+@@BATCHING@@
+
+// The polygons of a pass: a texture and brightmap (indices of the world's mipmaps, or -1), state, and vertices
+struct PolygonSpec
+{
+    int texture, brightmap;
+    FBITFIELD flags;
+    int shader;
+    bool horizon;
+    int vertices;
+    FSurfaceInfo surface;
+    unsigned seed;
+    bool stale; // PF_NoTexture only: the pointers are the stale texture and brightmap
+};
+struct PassSpec
+{
+    std::vector<PolygonSpec> polygons;
+    std::vector<int> evict; // mipmaps that lose their names before the pass
+};
+
+static constexpr int kTextures = 6, kBrightmaps = 4, kMipmaps = 11; // the last is used both ways by the mixed passes
+static const FBITFIELD kFlags[] = {
+    PF_Masked, PF_Masked | PF_Decal, PF_Translucent, PF_NoTexture | PF_Invisible | PF_Occlude, PF_Masked | PF_BeforeSky,
+    PF_Masked | PF_RollSprite, PF_Translucent | PF_RollSprite, 0, PF_Masked | PF_ColorMapped, PF_NoTexture,
+};
+
+enum Kind { Plain, Mixed, Evicting, EvictedBrightmap, Count };
+
+static PassSpec makePass(std::mt19937 &rng, int size, Kind kind)
+{
+    const auto pick = [&](int n) { return (int)(rng() % (unsigned)n); };
+    PassSpec pass;
+    if (kind == Evicting) for (int i = 0; i < kMipmaps; i++) if (pick(3) == 0) pass.evict.push_back(i);
+    if (kind == EvictedBrightmap) pass.evict = {kTextures + pick(kBrightmaps)};
+    // A few states each, so that polygons share batches and the sort has groups to order
+    FSurfaceInfo colors[3]{};
+    for (int i = 0; i < 3; i++)
+    {
+        colors[i].PolyColor.rgba = (UINT32)(i * 0x01010101u);
+        colors[i].TintColor.rgba = (UINT32)(i & 1 ? 0xFF102030u : 0u);
+        colors[i].FadeColor.rgba = (UINT32)(i == 2 ? 0x80808080u : 0u);
+        colors[i].LightInfo.light_level = (FUINT)(i * 90);
+        colors[i].LightInfo.fade_start = (FUINT)(i * 5);
+        colors[i].LightInfo.fade_end = (FUINT)(i * 31);
+        colors[i].LightInfo.directional = i == 1;
+        colors[i].LightTableId = (UINT32)i;
+    }
+    int rolls[3][16]{};
+    for (int i = 1; i < 3; i++) for (int j = 0; j < 16; j++) rolls[i][j] = i * 1000 + j;
+    for (int n = 0; n < size; n++)
+    {
+        PolygonSpec p{};
+        const bool mixed = kind == Mixed;
+        // Textures from the first pool and brightmaps from the second, unless the pass mixes the roles
+        p.texture = pick(10) == 0 ? -1 : pick(mixed ? kMipmaps : kTextures);
+        p.brightmap = pick(3) == 0 ? -1 : (mixed ? pick(kMipmaps) : kTextures + pick(kBrightmaps));
+        p.flags = kFlags[pick((int)(sizeof kFlags / sizeof *kFlags))];
+        p.shader = pick(4);
+        p.horizon = pick(12) == 0;
+        p.vertices = pick(4) == 0 ? 2 + pick(7) : 3 + pick(2);
+        p.surface = colors[pick(3)];
+        p.surface.PolyFlags = p.flags;
+        if (p.flags & PF_RollSprite) std::memcpy(p.surface.roll, rolls[pick(3)], sizeof p.surface.roll);
+        p.seed = (unsigned)rng();
+        p.stale = (p.flags & PF_NoTexture) && pick(2) == 0;
+        pass.polygons.push_back(p);
+    }
+    return pass;
+}
+
+struct Implementation
+{
+    void (*start)();
+    void (*setTexture)(GLMipmap_t *);
+    void (*process)(FSurfaceInfo *, FOutVector *, FUINT, FBITFIELD, int, boolean);
+    void (*render)();
+    bool production; // the code under test: the baseline never hands a pass off
+};
+
+// Collects a pass as the renderer does, which is what leaves the roles in the flags
+static void collect(const Implementation &impl, const PassSpec &pass)
+{
+    ASAN_UNPOISON_MEMORY_REGION(staleMips, sizeof staleMips);
+    impl.start();
+    for (const PolygonSpec &p : pass.polygons)
+    {
+        GLMipmap_t *texture = p.texture >= 0 ? &world->mips[p.texture] : nullptr;
+        GLMipmap_t *brightmap = p.brightmap >= 0 ? &world->mips[p.brightmap] : nullptr;
+        if (p.stale) { texture = &staleMips[0]; brightmap = &staleMips[1]; }
+        if (texture) texture->flags &= ~TF_BRIGHTMAP; // as the texture cache hands it out
+        impl.setTexture(texture);
+        if (brightmap) { brightmap->flags |= TF_BRIGHTMAP; impl.setTexture(brightmap); }
+        unsigned state = p.seed | 1; // xorshift: cheap enough for a hundred thousand polygons
+        const auto next = [&state]() { state ^= state << 13; state ^= state >> 17; state ^= state << 5; return state; };
+        FOutVector vertices[8];
+        for (int i = 0; i < p.vertices; i++)
+            vertices[i] = {(float)(next() % 4096) / 16, (float)(next() % 4096) / 16, (float)(next() % 256), (float)(next() % 64) / 8, (float)(next() % 64) / 8};
+        FSurfaceInfo surface = p.surface;
+        impl.process(&surface, vertices, (FUINT)p.vertices, p.flags, p.shader, p.horizon);
+    }
+    // From here the stale textures are freed memory, as far as the batching code may know.
+    ASAN_POISON_MEMORY_REGION(staleMips, sizeof staleMips);
+}
+
+enum Mode { Wait, Isolate, Overlap };
+
+// Whether the main thread can hand off the pass, from the pass alone: nothing to upload, and no mipmap in two roles
+static bool expectHandoff(const PassSpec &pass, const World &w)
+{
+    if (pass.polygons.empty()) return false;
+    std::set<int> textures, brightmaps;
+    bool upload = false;
+    for (const PolygonSpec &p : pass.polygons)
+    {
+        if (p.flags & PF_NoTexture) continue;
+        if (p.texture >= 0) { textures.insert(p.texture); upload |= !w.mips[p.texture].downloaded; }
+        if (p.brightmap >= 0) { brightmaps.insert(p.brightmap); upload |= !w.mips[p.brightmap].downloaded; }
+    }
+    if (upload) return false;
+    for (int t : textures) if (brightmaps.count(t)) return false;
+    return true;
+}
+static bool expectUpload(const PassSpec &pass, const World &w)
+{
+    for (const PolygonSpec &p : pass.polygons)
+    {
+        if (p.flags & PF_NoTexture) continue;
+        if ((p.texture >= 0 && !w.mips[p.texture].downloaded) || (p.brightmap >= 0 && !w.mips[p.brightmap].downloaded)) return true;
+    }
+    return false;
+}
+
+struct Totals { int handoffs = 0, uploads = 0, conflicts = 0; };
+
+static void run(World &w, const Implementation &impl, const std::vector<PassSpec> &passes, Mode mode, bool vibeRant, Totals *expected)
+{
+    world = &w;
+    w.mips.assign(kMipmaps, GLMipmap_t{});
+    for (int i = 0; i < kMipmaps; i++) w.mips[i].downloaded = 10 + i;
+    w.passes.assign(passes.size(), {});
+    w.snapshots.clear();
+    handedOff = noted[0] = noted[1] = 0;
+    for (size_t k = 0; k < passes.size(); k++)
+    {
+        const PassSpec &pass = passes[k];
+        // Every texture has its name again (the driver gave one to those the last pass uploaded), except those the pass evicts
+        for (int i = 0; i < kMipmaps; i++) if (!w.mips[i].downloaded) w.mips[i].downloaded = 10 + i;
+        for (int i : pass.evict) w.mips[i].downloaded = 0;
+        w.current = &w.passes[k];
+        // In the overlap mode the previous pass may still be running here: collecting touches the collect arrays only
+        collect(impl, pass);
+        const bool handoff = expectHandoff(pass, w);
+        if (expected && accept && vibeRant && !pass.polygons.empty())
+        {
+            if (handoff) expected->handoffs++;
+            else if (expectUpload(pass, w)) expected->uploads++;
+            else expected->conflicts++;
+        }
+        ps_hw_numpolys = ps_hw_numverts = ps_hw_numcalls = ps_hw_numshaders = ps_hw_numtextures = ps_hw_numpolyflags = ps_hw_numcolors = -1;
+        const int before = handedOff;
+        impl.render();
+        if (impl.production && accept && vibeRant)
+            REQUIRE((handedOff - before == 1) == handoff, "the pass was handed off, or not, against the rule (pass " + std::to_string(k) + ")");
+        Snapshot snapshot;
+        for (const GLMipmap_t &m : w.mips) { snapshot.flags.push_back(m.flags); snapshot.names.push_back(m.downloaded); }
+        if (mode != Overlap)
+        {
+            VibeRant_WaitBatches();
+            HWR_CollectBatchStats();
+            snapshot.stats = {ps_hw_numpolys, ps_hw_numverts, ps_hw_numcalls, ps_hw_numshaders, ps_hw_numtextures, ps_hw_numpolyflags, ps_hw_numcolors};
+        }
+        w.snapshots.push_back(snapshot);
+    }
+    VibeRant_WaitBatches();
+    ASAN_UNPOISON_MEMORY_REGION(staleMips, sizeof staleMips);
+    HWR_CollectBatchStats();
+    if (mode == Overlap)
+        w.snapshots.back().stats = {ps_hw_numpolys, ps_hw_numverts, ps_hw_numcalls, ps_hw_numshaders, ps_hw_numtextures, ps_hw_numpolyflags, ps_hw_numcolors};
+}
+
+static std::string describe(const Event &e)
+{
+    char text[160];
+    if (e.kind == Event::Shader) std::snprintf(text, sizeof text, "shader %d", e.a);
+    else if (e.kind == Event::Bind) std::snprintf(text, sizeof text, "bind name %d unit %d", e.a, e.b);
+    else std::snprintf(text, sizeof text, "draw flags %x count %u vertices %zu", (unsigned)e.flags, (unsigned)e.count, e.vertices.size());
+    return text;
+}
+// The first difference between two runs, or an empty string if they are equal
+static std::string compare(const World &x, const World &y)
+{
+    if (x.passes.size() != y.passes.size()) return "different numbers of passes";
+    for (size_t k = 0; k < x.passes.size(); k++)
+    {
+        const auto &a = x.passes[k], &b = y.passes[k];
+        for (size_t i = 0; i < std::min(a.size(), b.size()); i++)
+            if (!same(a[i], b[i])) return "pass " + std::to_string(k) + ", call " + std::to_string(i) + ": " + describe(a[i]) + " against " + describe(b[i]);
+        if (a.size() != b.size()) return "pass " + std::to_string(k) + ": " + std::to_string(a.size()) + " calls against " + std::to_string(b.size());
+        if (!(x.snapshots[k] == y.snapshots[k]))
+            return "pass " + std::to_string(k) + ": the texture flags, names, or statistics differ";
+    }
+    return "";
+}
+
+int main()
+{
+    static_assert(Count == 4);
+    // Every pass kind at growing sizes, so that the collect arrays and the draw scratch space reallocate, with empty passes between
+    std::vector<int> sizes = {1, 2, 0, 7, 60, 400, 3, 3000, 0, 9};
+    const Implementation oldCode = {baseline::HWR_StartBatching, baseline::HWR_SetCurrentTexture, baseline::HWR_ProcessPolygon, baseline::HWR_RenderBatches, false};
+    const Implementation newCode = {HWR_StartBatching, HWR_SetCurrentTexture, HWR_ProcessPolygon, HWR_RenderBatches, true};
+    hwdriver.pfnSetShader = mockSetShader;
+    hwdriver.pfnSetTexture = mockSetTexture;
+    hwdriver.pfnDrawIndexedTriangles = mockDraw;
+    unsigned runs = 0, handoffs = 0, mainPasses = 0;
+    for (bool vibeRant : {true, false})
+    for (bool shaders : {true, false})
+    for (Mode mode : {Wait, Isolate, Overlap})
+    {
+        hwr_viberant = vibeRant;
+        cv_glshaders.value = shaders;
+        isolate = mode == Isolate;
+        std::mt19937 rng(1234 + (unsigned)runs);
+        std::vector<PassSpec> passes;
+        for (int size : sizes) for (int kind = 0; kind < Count; kind++) passes.push_back(makePass(rng, size, (Kind)kind));
+        // One pass past the first doubling of the collect arrays, with the rest of the polygons' states
+        if (mode != Isolate && shaders) passes.push_back(makePass(rng, 70000, Plain));
+        passes.push_back(makePass(rng, 5, Plain));
+
+        World old, refused, taken;
+        accept = false;
+        run(old, oldCode, passes, mode, vibeRant, nullptr);
+        run(refused, newCode, passes, mode, vibeRant, nullptr);
+        REQUIRE(handedOff == 0 && noted[0] == 0 && noted[1] == 0, "a driver that refuses passes was given one or told of one");
+        accept = true;
+        Totals expected;
+        run(taken, newCode, passes, mode, vibeRant, &expected);
+        accept = false;
+
+        std::string diff = compare(old, refused);
+        REQUIRE(diff.empty(), "the production code that draws on the main thread differs from the baseline: " + diff);
+        diff = compare(old, taken);
+        REQUIRE(diff.empty(), "the production code that hands passes off differs from the baseline: " + diff);
+        if (vibeRant)
+        {
+            REQUIRE(handedOff == expected.handoffs, "the number of passes handed off is not the number that can be");
+            REQUIRE(noted[0] == expected.uploads && noted[1] == expected.conflicts, "the passes drawn on the main thread were counted by the wrong reasons");
+            REQUIRE(expected.handoffs > 0 && expected.uploads > 0 && expected.conflicts > 0,
+                "the test did not reach both fallbacks and a hand-off: " + std::to_string(expected.handoffs) + " hand-offs, "
+                + std::to_string(expected.uploads) + " uploads, " + std::to_string(expected.conflicts) + " conflicts");
+            handoffs += expected.handoffs;
+            mainPasses += expected.uploads + expected.conflicts;
+        }
+        else
+            REQUIRE(handedOff == 0, "a pass was handed off without the VibeRant driver");
+        runs++;
+    }
+
+    // Negative controls: the comparison must reject a swapped pair of calls, a flipped flag, and a wrong statistic
+    {
+        std::mt19937 rng(99);
+        std::vector<PassSpec> passes = {makePass(rng, 200, Plain), makePass(rng, 50, Mixed)};
+        hwr_viberant = true; cv_glshaders.value = true; isolate = false; accept = false;
+        World a, b;
+        run(a, oldCode, passes, Wait, true, nullptr);
+        run(b, oldCode, passes, Wait, true, nullptr);
+        REQUIRE(compare(a, b).empty(), "the control's two runs of the same code differ");
+        World swapped = b;
+        auto &calls = swapped.passes[0];
+        size_t first = 0, second = 0;
+        for (size_t i = 0; i < calls.size(); i++)
+            if (calls[i].kind == Event::Bind && !first) first = i + 1;
+            else if (calls[i].kind == Event::Bind && first && !second && !same(calls[i], calls[first - 1])) second = i + 1;
+        REQUIRE(first && second, "the control found no two different binds to swap");
+        std::swap(calls[first - 1], calls[second - 1]);
+        REQUIRE(!compare(a, swapped).empty(), "swapping two texture binds was not rejected");
+        World flipped = b;
+        flipped.snapshots[1].flags[0] ^= TF_BRIGHTMAP;
+        REQUIRE(!compare(a, flipped).empty(), "a flipped TF_BRIGHTMAP flag was not rejected");
+        World counted = b;
+        counted.snapshots[0].stats[2]++;
+        REQUIRE(!compare(a, counted).empty(), "a wrong statistic was not rejected");
+        World cut = b;
+        cut.passes[0].pop_back();
+        REQUIRE(!compare(a, cut).empty(), "a missing call was not rejected");
+    }
+    std::printf("batch pass passed: %u runs, %u passes handed off, %u drawn on the main thread for a fallback\n", runs, handoffs, mainPasses);
+    return 0;
+}

@@ -13,6 +13,12 @@
 	std::abort();
 }
 
+// What the sort reports its fatal errors through: here they end the test.
+[[noreturn]] static void HWR_BatchFatal(const char *message)
+{
+	I_Error("%s", message);
+}
+
 @@KEY@@
 
 namespace grouped

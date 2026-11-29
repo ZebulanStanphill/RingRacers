@@ -171,6 +171,9 @@ hwdriver_s hwdriver{};
 GLMipmap_t *current_texture = nullptr, *current_brightmap = nullptr;
 boolean currently_batching = false;
 @@CURRENT_TEXTURE@@
+@@BATCH_CALLS@@
+// The draw loop is HWR_DrawSortedBatches, which runs the main thread's calls here and binds by pointer.
+static boolean batchVibeRant = true;
 struct CachedPatch { GLPatch_t patch{}; GLMipmap_t mip{}; };
 static std::map<patch_t *, CachedPatch> gpu;
 void *Patch_CreateGL(patch_t *patch) {
@@ -215,13 +218,21 @@ static void precip(gl_vissprite_t *spr) {
 static void replayFirst() {
     auto *currentTexture = current_texture;
     auto *currentBrightmap = current_brightmap;
+    UINT32 currentTextureName = 0, currentBrightmapName = 0;
+    hwr_batchcalls_t table{};
+    table.SetTextures = HWR_MainSetTextures;
+    const hwr_batchcalls_t *calls = &table;
     FBITFIELD currentPolyFlags = PF_Masked;
 @@BATCH_FIRST@@
 }
-int ps_hw_numtextures;
+int batchNumTextures;
 static void replayNext(GLMipmap_t *&currentTexture, GLMipmap_t *&currentBrightmap) {
     auto *nextTexture = current_texture;
     auto *nextBrightmap = current_brightmap;
+    UINT32 currentTextureName = 0, currentBrightmapName = 0, nextTextureName = 0, nextBrightmapName = 0;
+    hwr_batchcalls_t table{};
+    table.SetTextures = HWR_MainSetTextures;
+    const hwr_batchcalls_t *calls = &table;
     boolean changeTexture = false, changeState = false, changeSurfaceInfo = false;
     FBITFIELD currentPolyFlags = 0, nextPolyFlags = 0;
     FSurfaceInfo currentSurfaceInfo{}, nextSurfaceInfo{};
@@ -229,6 +240,7 @@ static void replayNext(GLMipmap_t *&currentTexture, GLMipmap_t *&currentBrightma
     assert(changeState && changeTexture && !changeSurfaceInfo);
 @@BATCH_NEXT@@
     assert(!changeTexture);
+    (void)currentTextureName; (void)currentBrightmapName;
 }
 
 static void rollBatches() {

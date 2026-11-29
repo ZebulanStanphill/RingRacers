@@ -23,6 +23,8 @@
 
 #ifdef HWRENDER
 #include "hardware/hw_main.h"
+// [ZE]: HWR_CollectBatchStats, for the counts of batches that the VibeRant driver thread draws.
+#include "hardware/hw_batching.h"
 #endif
 
 // [UWP]: Import game and renderer state so the performance log can identify the workload being measured.
@@ -330,6 +332,8 @@ static void M_DrawRenderStats(void)
 #ifdef HWRENDER
 		if (rendermode == render_opengl && cv_glbatching.value)
 		{
+			// [ZE]: A pass drawn on the VibeRant driver thread leaves its counts there until it has finished.
+			HWR_CollectBatchStats();
 			draw_row += half_row;
 			M_DrawPerfTiming(&batchtime_col);
 
@@ -900,6 +904,8 @@ void PS_UWPAddLoop(precise_t worktime, boolean displayed)
 #ifdef HWRENDER
 			if (rendermode == render_opengl)
 			{
+				// [ZE]: A pass drawn on the driver thread leaves its counts there until it has finished.
+				HWR_CollectBatchStats();
 				uwp_perf.hwframes++;
 				uwp_perf.hwskybox += ps_hw_skyboxtime;
 				uwp_perf.hwportaltime += ps_hw_portaltime;

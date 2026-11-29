@@ -698,6 +698,37 @@ Use the CTest filter under Running to select the cases below by name.
   that order. An unflagged wall must still draw after the occluder. The checks
   fail if the key builder drops the flagged group.
 
+- **Batch stage on the driver thread:** `batch_pass` draws random polygon streams
+  through three implementations and requires the same driver calls, in the same
+  order, with the same arguments, in every pass: the batching code as it was before
+  the stage could run on the driver thread (frozen in
+  `fixtures/batch-pass-baseline.c`), the production code with a mock driver that
+  refuses passes, and the production code with a mock driver that takes them, which
+  runs each pass on a second `std::thread` and joins it when the renderer waits for
+  it. A call is a shader, a texture bind as (name, unit), or a draw with its surface
+  info, flags, index data, and the bytes of the vertices the indices use. The
+  `TF_BRIGHTMAP` flag and the name of every mipmap, and the statistics, must also be
+  the same after each pass. Streams have empty passes, growing sizes (one past the first
+  doubling of the collect arrays), shaders on and off, with and without the VibeRant
+  driver, `PF_NoTexture`, `horizonSpecial`, `PF_BeforeSky`, `PF_RollSprite` with roll
+  data, brightmaps, and polygons with no texture. Three modes run each stream: wait for
+  each pass, hold every texture's name and flags at garbage while the pass runs (so a
+  pass that read a `GLMipmap_t` draws something else), and collect the next pass while
+  the previous one runs. The fallbacks are covered: passes with a texture or brightmap
+  that has no name (the mock upload assigns it, and the streams equal the baseline's), and
+  passes with a mipmap used as texture and as brightmap, which must draw on the main
+  thread and count by their reasons. Half of the `PF_NoTexture` polygons carry
+  pointers to a texture and a brightmap that are poisoned (AddressSanitizer) once the
+  pass is collected, as a texture freed since it was selected would be: no
+  implementation may read them. The mock fails a pass that is handed off while
+  another is outstanding or that calls the main thread's table, and a second test
+  stage rejects a swapped pair of texture binds, a flipped `TF_BRIGHTMAP` flag, a wrong
+  statistic, and a missing call. A failure exits with a message and a nonzero status.
+  WARP's `batch-pass` scene (`viberant-driver.cpp`) draws a small indexed batch with a
+  texture and brightmap through `VibeRant_RunBatches` and the `VibeRant_Batch` calls,
+  and requires the pixels of the same calls made one by one, with and without the driver
+  thread.
+
 - **Hardware batch sorting:** `batch_sort_groups` compares the production grouped
   sort with the previous index sort, frozen in `fixtures/batch-sort-baseline.c`.
   It checks empty, single, and two-polygon batches, all-equal and all-distinct

@@ -40,8 +40,8 @@ static void collect() { HWR_ProcessPolygon(&surface, triangle, 3, PF_Masked, 0, 
 static void check(GLMipmap_t *m) {
     assert(!(m->flags & TF_BRIGHTMAP));
     collect();
-    assert(polygonArray[polygonArraySize-1].texture == m);
-    assert(polygonArray[polygonArraySize-1].brightmap == nullptr);
+    assert(collectPolygonArray[collectPolygonArraySize-1].texture == m);
+    assert(collectPolygonArray[collectPolygonArraySize-1].brightmap == nullptr);
 }
 static GLMipmap_t *units[2]{};
 static GLMipmap_t a{}, m{};
@@ -65,12 +65,12 @@ int main(int argc, char **argv) {
     for (auto *array : {storage, flats}) for (unsigned i=1;i<3;++i) array[i].mipmap.downloaded=i;
     if (!std::strcmp(scenario, "texture")) {
         HWR_GetTexture(1,1); collect();
-        assert(polygonArray[0].texture==&storage[1].mipmap && polygonArray[0].brightmap==&storage[2].mipmap);
+        assert(collectPolygonArray[0].texture==&storage[1].mipmap && collectPolygonArray[0].brightmap==&storage[2].mipmap);
         HWR_GetTexture(2,2); check(&storage[2].mipmap);
     } else if (!std::strcmp(scenario, "flat")) {
         levelflat_t flat{}; flat.type=LEVELFLAT_TEXTURE; flat.u.texture.num=1;
         HWR_GetLevelFlat(&flat,true); collect();
-        assert(polygonArray[0].texture==&flats[1].mipmap && polygonArray[0].brightmap==&flats[2].mipmap);
+        assert(collectPolygonArray[0].texture==&flats[1].mipmap && collectPolygonArray[0].brightmap==&flats[2].mipmap);
         flat.u.texture.num=2;
         HWR_GetLevelFlat(&flat,true); check(&flats[2].mipmap);
     } else if (!std::strcmp(scenario, "patch")) {
@@ -101,7 +101,8 @@ int main(int argc, char **argv) {
         HWR_RenderBatches(); assert(draws==4);
         }
     }
-    free(finalVertexArray); free(finalVertexIndexArray); free(polygonArray);
-    free(polygonIndexArray); free(unsortedVertexArray); free(polygonSortKeys);
+    free(finalVertexArray); free(finalVertexIndexArray); free(polygonArray); free(collectPolygonArray);
+    free(polygonIndexArray); free(unsortedVertexArray); free(collectVertexArray); free(polygonSortKeys);
+    free(polygonNames);
     puts("shared brightmap passed");
 }

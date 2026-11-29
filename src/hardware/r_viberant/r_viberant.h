@@ -75,6 +75,36 @@ boolean VibeRant_DrawSpringMask(const FOutVector *vertices, INT32 count, boolean
 void VibeRant_UseSpringMask(boolean on, INT32 level);
 void VibeRant_FillVoid(void);
 
+// The hardware renderer's batch stage on the driver thread (hw_batching.c). Where the driver thread runs commands, a pass
+// that sorts and draws the collected batches is one command in its queue, so it runs after every earlier command and before
+// every later one, and the main thread goes on with the game meanwhile.
+// Whether the driver thread would take a pass: false without it, during a surface probe, and at startup.
+boolean VibeRant_CanRunBatches(void);
+// Queues run() for the driver thread and returns true, or returns false, queuing nothing, when the driver thread would not
+// take it; the caller then does the work itself. Only one pass is outstanding at a time: call VibeRant_WaitBatches before
+// the data run() reads is changed.
+boolean VibeRant_RunBatches(void (*run)(void));
+// Waits until the pass queued last has run. Does nothing without one.
+void VibeRant_WaitBatches(void);
+// Whether the pass queued last has run: true without one.
+boolean VibeRant_BatchesDone(void);
+// Counts a pass that was drawn on the main thread for this reason, for the driver thread's perf line. Without the driver
+// thread nothing is counted.
+enum
+{
+	VIBERANT_MAINBATCH_UPLOAD, // a texture or brightmap had no name yet, so the first bind uploads it
+	VIBERANT_MAINBATCH_BRIGHTMAP // a texture is also a brightmap in the pass, so the order of the binds matters
+};
+void VibeRant_NoteMainBatches(INT32 reason);
+// For run() only, on the driver thread. They do what the driver thread does for a queued VibeRant_SetShader, a queued
+// VibeRant_SetTexture of a texture that has its name (bound by name, brightmap or not), and a queued
+// VibeRant_DrawIndexedTriangles, with the effects setting as of the VibeRant_RunBatches call.
+void VibeRant_BatchSetShader(int shader);
+void VibeRant_BatchBindTexture(UINT32 name, boolean brightmap);
+void VibeRant_BatchDrawIndexedTriangles(FSurfaceInfo *surface, FOutVector *vertices, FUINT count, FBITFIELD flags, UINT32 *indices);
+// Reports a fatal error from run(), which the main thread raises as it would a driver thread's own.
+void VibeRant_BatchFatal(const char *message);
+
 boolean VibeRant_ApplyFadeMap(const UINT8 *table, size_t size, UINT32 tableId, UINT8 strength);
 void VibeRant_GetPresentTrace(INT32 *copied, INT32 *shown, UINT32 *copyframe, UINT32 *showframe);
 void VibeRant_LogPerf(double seconds);

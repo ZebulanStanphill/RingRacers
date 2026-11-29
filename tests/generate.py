@@ -663,9 +663,10 @@ def generate(engine, output):
     batch_code = batching.section("// The texture for the next polygon", "\n\n#endif // HWRENDER")
     # C allocation conversions only; all collection, sorting and draw logic stays production code.
     for lhs, typ in [("finalVertexArray", "FOutVector"), ("finalVertexIndexArray", "UINT32"),
+                     ("collectPolygonArray", "PolygonArrayEntry"), ("collectVertexArray", "FOutVector"),
                      ("polygonArray", "PolygonArrayEntry"), ("polygonIndexArray", "UINT32"),
                      ("unsortedVertexArray", "FOutVector"), ("polygonSortKeys", "PolygonSortKey"),
-                     ("new_index_array", "unsigned int")]:
+                     ("polygonNames", "PolygonTextureNames"), ("new_index_array", "unsigned int")]:
         batch_code = batch_code.replace(lhs + " = malloc(", lhs + " = (" + typ + " *)malloc(")
     group_sort = batching.section("// [ZE]: Each group keeps its first polygon",
                                   "// [ZE]: Fills the sort key")
@@ -692,7 +693,7 @@ def generate(engine, output):
             "// Frozen index sort", "\n// END"),
     }, output / "batch_sort_groups.cpp")
     # The three local new_array declarations have distinct pointer types.
-    batch_code = batch_code.replace("new_array = malloc(polygon", "new_array = (PolygonArrayEntry *)malloc(polygon")
+    batch_code = batch_code.replace("new_array = malloc(collectPolygon", "new_array = (PolygonArrayEntry *)malloc(collectPolygon")
     batch_code = batch_code.replace("new_array = malloc(", "new_array = (FOutVector *)malloc(")
     cache_code = "\n".join(cache.function(n) for n in ["HWR_LoadPatchMipmap", "HWR_GetPatch", "HWR_GetSpriteBrightmap", "HWR_GetTexture", "HWR_GetLevelFlat"])
     cache_code = cache_code.replace("grPatch = patch->hardware;", "grPatch = (GLPatch_t *)patch->hardware;")
@@ -778,14 +779,17 @@ def generate(engine, output):
         "PROJECT_PRECIP": function_section(hardware, "HWR_ProjectPrecipitationSprite",
             "\tvis->gpatch =", "\n\tvis->flip ="),
         "CURRENT_TEXTURE": batching.function("HWR_SetCurrentTexture") + batch_helper,
-        "BATCH_FIRST": function_section(batching, "HWR_RenderBatches",
+        # The draw loop's calls, which the replays below make through the main thread's table
+        "BATCH_CALLS": batching.section("typedef struct\n{\n\tvoid (*SetShader)(int shader);",
+            "#ifdef HAVE_VIBERANT\nstatic void HWR_DriverSetShader"),
+        "BATCH_FIRST": function_section(batching, "HWR_DrawSortedBatches",
             "\tif (currentPolyFlags & PF_NoTexture)", "\n\twhile (1)"),
-        "BATCH_ROLL": function_section(batching, "HWR_RenderBatches",
-            "#ifdef HAVE_VIBERANT\n\t\t\tif (HWR_VibeRant() && (((currentPolyFlags", "\n\t\t\tif (currentPolyFlags != nextPolyFlags)"),
-        "BATCH_CHANGE": function_section(batching, "HWR_RenderBatches",
+        "BATCH_ROLL": function_section(batching, "HWR_DrawSortedBatches",
+            "#ifdef HAVE_VIBERANT\n\t\t\tif (batchVibeRant && (((currentPolyFlags", "\n\t\t\tif (currentPolyFlags != nextPolyFlags)"),
+        "BATCH_CHANGE": function_section(batching, "HWR_DrawSortedBatches",
             "\t\t\tif (currentTexture != nextTexture || currentBrightmap != nextBrightmap)",
             "\n\t\t\tif (currentPolyFlags != nextPolyFlags)"),
-        "BATCH_NEXT": function_section(batching, "HWR_RenderBatches",
+        "BATCH_NEXT": function_section(batching, "HWR_DrawSortedBatches",
             "\t\tif (changeTexture)", "\n\t\tif (changePolyFlags)"),
         "FIND_TEXTURE": driver12.function("FindTexture"),
         "BIND_TEXTURE": driver12.function("BindTexture"),
@@ -1074,6 +1078,23 @@ def generate(engine, output):
     render(templates / "batch_sort.cpp.in", {
         "BATCHING": batch_code,
     }, output / "batch_sort.cpp")
+
+    # The same draws through the code from before the batch stage moved to the driver thread, kept as a fixture
+    baseline_code = Source(templates.parent / "fixtures/batch-pass-baseline.c").section(
+        "// The texture for the next polygon", "\n// END")
+    for lhs, typ in [("finalVertexArray", "FOutVector"), ("finalVertexIndexArray", "UINT32"),
+                     ("polygonArray", "PolygonArrayEntry"), ("polygonIndexArray", "UINT32"),
+                     ("unsortedVertexArray", "FOutVector"), ("polygonSortKeys", "PolygonSortKey"),
+                     ("new_index_array", "unsigned int"), ("polygonGroupSlots", "UINT32"),
+                     ("polygonSortGroups", "PolygonSortGroup"), ("polygonGroupOrder", "UINT32"),
+                     ("polygonGroupForIndex", "UINT32")]:
+        baseline_code = baseline_code.replace(lhs + " = malloc(", lhs + " = (" + typ + " *)malloc(")
+    baseline_code = baseline_code.replace("new_array = malloc(polygon", "new_array = (PolygonArrayEntry *)malloc(polygon")
+    baseline_code = baseline_code.replace("new_array = malloc(", "new_array = (FOutVector *)malloc(")
+    render(templates / "batch_pass.cpp.in", {
+        "BATCHING": batch_code,
+        "BASELINE": baseline_code,
+    }, output / "batch_pass.cpp")
 
     postimg_mobj = Source(engine / "src/p_mobj.c")
     render(templates / "postimg_selection.cpp.in", {

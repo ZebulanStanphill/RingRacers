@@ -38,6 +38,9 @@ void HWR_StartBatching(void);
 void HWR_SetCurrentTexture(GLMipmap_t *texture);
 void HWR_ProcessPolygon(FSurfaceInfo *pSurf, FOutVector *pOutVerts, FUINT iNumPts, FBITFIELD PolyFlags, int shader, boolean horizonSpecial);
 void HWR_RenderBatches(void);
+// [ZE]: Copies the counts of a pass that the VibeRant driver thread drew to the ps_hw_ statistics, if it has finished.
+// Call on the main thread just before reading them.
+void HWR_CollectBatchStats(void);
 
 #ifdef __cplusplus
 } // extern "C"

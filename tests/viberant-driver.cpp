@@ -472,7 +472,7 @@ static const char *const kOracles[]={
     "texture-guard", "atlas-pages", "texture-dedicated", "custom-shader", "custom-shader-clean", "custom-shader-invalid",
     "screen-effect-off", "screen-effect", "screen-effect-fallback", "screen-effect-palette",
     "scaling-integer", "scaling-1to1", "scaling-fallback", "scaling-effect", "scaling-fit",
-    "texture", "texture-update", "texture-reuse", "mips", "shared-brightmap",
+    "texture", "texture-update", "texture-reuse", "mips", "shared-brightmap", "batch-pass",
     "palette", "palette-post", "light-table-update", "light-table-update-post", "surface-light", "surface-light-semibright", "brightmap-palette", "fog-palette", "brightmap-smooth", "roll-sprite", "light-table-clear", "screen-palette", "palette-off",
     "fog-remap", "water-surface", "water-refraction", "water-group", "water-group-counts", "capture-mixed", "capture-recreate", "capture-skipped",
     "screen-copy", "final-screen", "screen-flush", "wipe-blend", "wipe-mode", "wipe-wiggle", "wipe-fallback", "wipe-after", "postimg-identity", "postimg-shift",
@@ -567,6 +567,14 @@ static void selfTest() {
     oracleHits["no-such-scene"]++;
     if(oracleProblems().find(" unlisted:no-such-scene")==std::string::npos) throw std::runtime_error("oracle self-test: the hit registry missed an unlisted oracle");
     oracleHits=savedHits; quietOracles=false;
+}
+// The batch pass that the "batch-pass" scene hands to the driver thread: what the renderer's batch stage calls for one batch
+static struct { FSurfaceInfo surface; FOutVector vertices[4]; UINT32 indices[6]; FBITFIELD flags; UINT32 texture, brightmap; } batchPass;
+static void runBatchPass() {
+    VibeRant_BatchSetShader(SHADER_SPRITE);
+    VibeRant_BatchBindTexture(batchPass.texture,false);
+    VibeRant_BatchBindTexture(batchPass.brightmap,true);
+    VibeRant_BatchDrawIndexedTriangles(&batchPass.surface,batchPass.vertices,6,batchPass.flags,batchPass.indices);
 }
 int main(int argc,char **argv) {
     if(argc==3 && !strcmp(argv[1],"--negative-control")) negative=argv[2];
@@ -799,6 +807,44 @@ int main(int argc,char **argv) {
                 expect("shared-brightmap",{216,48,24},18,32);
                 expect("shared-brightmap",{32,200,80},46,32);
                 VibeRant_FinishUpdate(0);
+            }
+            // The renderer's batch stage on the driver thread: one pass that sets the shader, binds a texture and its brightmap by
+            // name, and draws an indexed batch must give the pixels of the same calls made one by one (SetShader, SetTexture, and
+            // DrawIndexedTriangles). Where there is no driver thread, VibeRant_RunBatches refuses and the calls are made one by
+            // one again, which checks no more than that the batch draws. The shader and the texture are unset first, so the
+            // pass has to set them itself.
+            {
+                constexpr float depth=128.125f;
+                auto q=quad(depth); q[0].x=q[3].x=-.8f*depth; q[1].x=q[2].x=.8f*depth;
+                std::copy(q.begin(),q.end(),batchPass.vertices);
+                const UINT32 order[6]={0,1,2,0,2,3}; std::copy(order,order+6,batchPass.indices);
+                batchPass.surface=surface({255,255,255}); batchPass.surface.LightInfo.light_level=255; batchPass.surface.LightInfo.fade_end=31;
+                batchPass.flags=PF_Modulated|PF_ColorMapped|PF_NoDepthTest;
+                batchPass.texture=a.downloaded; batchPass.brightmap=m.downloaded;
+                require("batch-pass",a.downloaded && m.downloaded,"the textures are not resident before the pass");
+                auto byCalls=[&] {
+                    shader(SHADER_SPRITE); m.flags&=~TF_BRIGHTMAP; texture(&a); m.flags|=TF_BRIGHTMAP; texture(&m);
+                    indexed(&batchPass.surface,batchPass.vertices,6,batchPass.flags,batchPass.indices);
+                };
+                auto fresh=[&] { reset(); function<void (*)()>("UnSetShader")(); unbindTextures(); };
+                fresh(); byCalls();
+                const auto expected=pixels(); validate(validationQueue);
+                fresh();
+#ifdef HAVE_VIBERANT_D3D
+                const bool expectHandOff=threaded;
+#else
+                const bool expectHandOff=false;
+#endif
+                const bool handedOff=VibeRant_RunBatches(runBatchPass);
+                require("batch-pass",handedOff==expectHandOff,"the pass was handed to the driver thread, or refused, against the threading mode");
+                if(!handedOff) byCalls();
+                VibeRant_WaitBatches();
+                require("batch-pass",VibeRant_BatchesDone(),"a pass that was waited for is not done");
+                const auto got=pixels(); validate(validationQueue);
+                require("batch-pass",!within(at(got,32,32),{48,80,112}),"the pass drew nothing");
+                for(const auto &point:{std::pair<int,int>{32,32},{20,20},{44,44},{8,32},{56,32}})
+                    same("batch-pass","pass",point.first,point.second,at(got,point.first,point.second),at(expected,point.first,point.second));
+                require("batch-pass",got==expected,"the pass and the calls one by one drew different pixels");
             }
             deleteTexture(&a); deleteTexture(&m);
             function<void (*)()>("UnSetShader")(); special(HWD_SET_SHADERS,HWD_SHADEROPTION_OFF);
