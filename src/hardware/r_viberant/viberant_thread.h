@@ -54,8 +54,6 @@ void VibeRant_SetPortalPlane(const float *worldPlane);
 void VibeRant_SetPortalStencil(INT32 level);
 boolean VibeRant_PortalsSupported(void);
 boolean VibeRant_DrawPortalAperture(const FOutVector *v, INT32 level, boolean restore);
-boolean VibeRant_DrawSpringMask(const FOutVector *v, INT32 count, boolean set);
-void VibeRant_UseSpringMask(boolean on, INT32 level);
 void VibeRant_ResetPortalDepth(INT32 level);
 void VibeRant_FillVoid(void);
 boolean VibeRant_ApplyFadeMap(const UINT8 *table, size_t size, UINT32 tableId, UINT8 strength);

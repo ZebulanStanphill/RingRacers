@@ -68,11 +68,6 @@ void VibeRant_SetPortalStencil(INT32 level);
 boolean VibeRant_PortalsSupported(void);
 boolean VibeRant_DrawPortalAperture(const FOutVector *vertices, INT32 level, boolean restore);
 void VibeRant_ResetPortalDepth(INT32 level);
-// The spring mask is the stencil buffer's top bit, which portal levels never reach. DrawSpringMask sets or clears it
-// over a convex polygon at any depth, writing no color or depth; while UseSpringMask is on, drawing skips the marked
-// pixels (and stays inside the portal level, as always).
-boolean VibeRant_DrawSpringMask(const FOutVector *vertices, INT32 count, boolean set);
-void VibeRant_UseSpringMask(boolean on, INT32 level);
 void VibeRant_FillVoid(void);
 
 // The hardware renderer's batch stage on the driver thread (hw_batching.c). Where the driver thread runs commands, a pass

@@ -57,7 +57,6 @@ static void Record(FOutVector *v,FSurfaceInfo *s,FBITFIELD f,INT32 l,extracolorm
 static void HWR_ProjectWall(FOutVector *v,FSurfaceInfo *s,FBITFIELD f,INT32 l,extracolormap_t *c){Record(v,s,f,l,c,false,false);}
 static void HWR_AddTransparentWall(FOutVector *v,FSurfaceInfo *s,INT32,INT32,FBITFIELD f,boolean isFog,INT32 l,extracolormap_t *c){Record(v,s,f,l,c,true,isFog);}
 static void HWR_DrawSkyWall(FOutVector *v,FSurfaceInfo *s){Record(v,s,PF_Invisible|PF_NoTexture,255,nullptr,false,false);}
-static void HWR_AddSpringWall(const FOutVector *,const ffloor_t *){}
 static FUINT HWR_CalcWallLight(FUINT light,seg_t *){return light;}
 GLMapTexture_t *HWR_GetTexture(INT32,INT32){static GLMapTexture_t t{};t.scaleX=t.scaleY=1.f/(64*FRACUNIT);return &t;}
 

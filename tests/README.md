@@ -329,7 +329,7 @@ Use the CTest filter under Running to select the cases below by name.
   teardown and rotated-patch purges on WAD reload clear the cache;
   it must not use `PU_PATCH_ROTATED`, whose destructor expects a patch object.
   A surface payload enters the existing immutable draw-constant ring, and batching
-  splits when that payload changes. Light and spring clipping interpolate the same
+  splits when that payload changes. Light slices interpolate the same
   canvas-pixel coordinates. The existing software sprite pixel shader handles
   rotation, so there are no additional PSOs to prewarm. Its base/brightmap
   sampling uses the same mapped source texel and retains size-mismatch fallback.
@@ -802,94 +802,41 @@ Use the CTest filter under Running to select the cases below by name.
   test verifies production pretranslation; WARP supplies pretranslated textures
   to verify shader behavior. These complement each other without running a
   complete game or validating Xbox visuals.
-- **Spring wall silhouettes:** `spring_clip` executes the production silhouette
-  helpers, the complete ordinary sprite draw function, both light-split sprite
-  submissions, the solid-wall recording and both opaque FOF side recordings
-  (extracted from `HWR_ProcessSeg` before light slicing, including the texture
-  gate that leaves masked holes depth-tested). Independent ray/triangle samples
-  check a spring hidden inside an angled box (with a plain and a 3D floor side,
-  and an oblique camera), a spring in front of a wall left as the exact quad,
-  a spring partly behind a wall's edge with only the covered part removed, sloped
-  walls in either direction, a wall crossing the camera plane, a wall wholly nearer than
-  the origin, and an ordinary sprite or always-on-top spring left untouched. FOF
-  sides are admitted when opaque, whether solid or intangible; fog and translucent
-  sides are not. Zone allocation and GPU submission are stubs that collect the
-  submitted triangles. The default run also checks, in process, that the independent
-  sampling oracle rejects four injected errors: restoring the old per-pixel depth
-  behavior (a full wall and an edge), and the clipping errors the preservation cases
-  guard against (ordering lost, or the `MF_SPRING` gate lost), since old depth testing
-  already preserves those two cases. Software draws every 3D floor
-  side and plane nearer than the farthest one a sprite sorts behind over it, so those
-  entries are subtracted together: the test records two sides whose nearer one fails its own
-  test and checks that it is still subtracted (and not when recorded after the farther one),
-  and a plane swept up by a side. The production plane recorder (`HWR_AddSpringFOFPlane`,
-  extracted from `HWR_Subsector`'s call sites) is run on a 70-corner subsector polygon
-  and must split it into three pieces. Plane cases put a slab over a camera-above spring and
-  under a camera-below one (hidden), hide it when only the quad's corners reach past the plane
-  (the sprite's own heights decide, as in Software), and leave the spring whole when it pokes through,
-  and a replay of a bumper from an Xbox capture must leave no sliver along the edge its face and top share;
-  the plane is edge-on, behind the origin, beside it, off its rows, fog or see-through,
-  and for a sloped plane find the height per point. `--metropolis` replays the nine wedge-shaped
-  3D floors of the yellow bumpers in Metropolis (map geometry copied into the test, the
-  spring at the map's quarter object scale) from eight cameras in the pit and prints, per
-  view, the visible area, the piece peak and what remains under each kind of occluder,
-  and writes the first view's `gr_springprobe` log through a stub `I_OutputMsg`; the test fails when
-  anything Software would paint over the spring remains, or when any of the spring is left
-  visible at all (before the draw order rule about half of a full-size spring stayed visible
-  along the wall). The buffers are bounded: a cut can add more than one corner when
-  a plane polygon's long edge is split into collinear corners and rounding leaves them
-  out of line, which once overran the stack on Metropolis. The half-plane clip is called on a
-  zigzag whose every edge crosses the plane, with too little room (it must return -1 and leave
-  guard slots holding sentinels untouched) and with exactly enough (12 corners), and the near-plane clip on a
-  32-corner silhouette that needs 48 (it must report none); telling the clip it has room
-  for 12 corners in an output of 5 must change the guards, so a zero count can be trusted. The smallest
-  fuzzed scene that overflowed (two sloped 3D floor planes of 29 and 32 corners, a 3D floor side, a full-size
-  spring; hex-float literals copied into the test) must submit only triangles or the quad and still draw something, and
-  3000 random views from a SplitMix64 generator (not `std::uniform_*_distribution`, which differs between
-  standard libraries) of such planes and sides must all finish. Without the bounds both
-  fail with an AddressSanitizer stack-buffer-overflow in `HWR_SpringHalfPlane`. A seam between two sloped floors
-  on one plane, which Software leaves undrawn, is replayed from a Green Hills Zone `gr_springprobe` capture: the
-  probed camera, a spring and the seam side passing beside the camera below eye level, with the side's two tops
-  raised by every combination of 0 to 24 float ulps and the camera jittered by up to 0.01 units (1,250 cases,
-  plain and 3D floor). The spring must stay the exact quad in every case; before flat silhouettes were rejected,
-  325 cases cut it away. A probed Endless Mine frame (a spring on the side of a diagonal 3D floor beam, its top
-  under the beam's top plane, the camera above) must leave the spring the exact quad, since the plane is behind
-  it in its own screen columns, while the same spring moved inside the beam must not be drawn; judged by the
-  plane's nearest corner anywhere, as before, the first is cut to three triangles. A spring's 3D model follows its sprite (`HWR_DrawSpringModel`, with the model
-  drawer and the driver's stencil mask stubbed): it is drawn as any model when nothing is recorded, when the
-  spring stands in front of the wall, for another object, and for an always-on-top spring; it isn't drawn,
-  and counts as drawn, inside a block with either driver; half hidden, the wall that cuts the sprite is
-  marked before the model is drawn, the mask is in use during the draw at the current portal level, and the
-  same wall clears its mark afterwards, also when there is no model to draw; without VibeRant, or when a mark
-  can't be drawn, the model is drawn whole with no mask; and a 3D floor side that misses the sprite but
-  comes within twice its size is marked as well. Each of these fails with the matching line of the
-  production code changed. Seg traversal, GPU depth and Xbox visuals still need separate validation;
-  the stencil mask itself is a driver scene (`spring-mask`, below).
-  A spring's pass over the recorded entries keeps what depends only on an entry and the
-  camera (its near-clipped corners, the numbers that decide whether Software draws it over
-  a spring, and its silhouette planes), so a differential oracle holds the production
-  `HWR_SpringSubtract` to what it returned before that was cached: `tests/fixtures/spring-clip-reference.inc`
-  is a frozen copy of the earlier subtraction and the helpers that changed, under its own
-  names, with its own piece buffers and mark list. Over 4,000 seeded scenes (SplitMix64 again)
-  of up to 400 recorded entries each, mixing sides, 3D floor sides, planes (sloped, level with the
-  camera, with up to 32 corners, or without area), entries crossing the near plane or with an end at
-  the camera, entries edge-on to the camera (flat silhouettes), and ones the recording drops
-  (a side with no height, a see-through floor), several springs of random size are subtracted
-  from the same recording, with and without `mask` (the model path's doubled area), with and
-  without the probe, with a mark that fails, and with the sprite not a spring or drawn on top.
-  Between springs the camera moves a little, a lot, or by a few ulps, entries are recorded again
-  from a random slot (or after a zone purge), and others are added past the 256 a first
-  allocation holds. `memcmp` compares the pieces, their count, the return value, the
-  marked sides (the driver's calls and the list kept for clearing them), the peak piece count, and
-  the probe's log lines. The roughly 24,000 comparisons must be identical. Two negative controls
-  must report mismatches when entries change in place without being recorded again or when a test
-  hides a camera change by overwriting the camera the cache remembers.
-  Directed scenes check reuse across several springs and both sprite and model passes with 388
-  entries in one camera, then force the camera stamp to wrap. They compare a plane clipped to
-  zero corners, sides that reach or cross the near plane, equal side and spring depths, touching
-  screen columns and rows, and two 3D floor sides that both apply. A third negative control uses
-  `generate.py` to change the plain side's depth comparison to `>=`. The same-depth wall must
-  then fail to cut the spring, which the comparison with the frozen copy catches.
+- **Hidden springs:** `spring_hidden` executes the production rule that leaves a spring out of the view
+  (`HWR_SpringHidden`, `HWR_SpringBodyInSolid`, and `HWR_SpringSeeThrough`, extracted from `hw_main.c`) against
+  stubbed sectors, 3D floors, and a subsector lookup that counts its calls. A spring is hidden when its body, the
+  heights from its z to its top, is wholly under the floor, wholly over the ceiling, or wholly inside an opaque 3D
+  floor, at its position or at the point where its sprite is drawn (the position plus `sprxoff` and `spryoff`, which
+  is where a horizontal spring's sprite stands). Each case is a separate named check with its own failure message: not
+  a spring and a spring without a subsector are drawn; an ordinary spring standing on an open floor is drawn (the
+  Green Hills Zone case); a body that crosses a floor, a ceiling, or a 3D floor's top or bottom is drawn; touching
+  exactly (top at the floor, z at the ceiling, a body filling a 3D floor) is hidden and one fixed-point unit away is
+  drawn; wholly inside an opaque 3D floor is hidden, and the same floor without `FOF_EXISTS`, `FOF_RENDERSIDES`, or
+  `FOF_RENDERPLANES`, as fog, as water, translucent at alpha 255, or translucent with a blend is drawn, while one
+  flagged translucent at full alpha without a blend is solid, as in Software; a 3D floor that doesn't count, listed
+  before the one that holds the body, doesn't end the search. The stubs for floors, ceilings, and 3D floors depend on
+  both coordinates: a sloped floor, a floor sloped along y, a sloped ceiling, and 3D floors with a sloped top and a
+  sloped bottom each give different answers at the position and at the sprite point, and a negative control that reads
+  any of the four heights at the position fails. The horizontal-spring cases (Metropolis's bumpers, Mega Collision
+  Chaos's barrier blocks) put the position in the open and the sprite point in a sector whose floor is over the body
+  (hidden), in a sector with an opaque 3D floor around the body (hidden), and in another open sector (drawn), with the
+  sectors laid along x for one spring and along y for another, so the lookup has to use both of the sprite point's
+  coordinates; a position inside solid with the sprite point in the open is hidden; with `sprxoff` and `spryoff` both
+  zero the second point is never looked up. A spring with `RF_ALWAYSONTOP`, and any spring while
+  `cv_debugrender_spriteclip` is on, are drawn even inside solid. Every call is checked to leave the spring, the
+  sectors, and the 3D floors byte for byte as they were. The test has 27 negative controls: copies of the production
+  text, made by `generate.py`, each with one piece changed (the sprite-point test dropped, the position test dropped,
+  the sprite point taken at the position or in the position's sector, the lookup given the position's x or y, each of
+  the four heights read at the position, `<=` turned into `<` for the floor, the ceiling, and a 3D floor's top and
+  bottom, a skipped 3D floor ending the search, each of `FOF_EXISTS`, `FOF_RENDERSIDES`, and `FOF_RENDERPLANES`
+  dropped, water counted as solid, the see-through test dropped or loosened for fog, alpha 255, and a blend, the
+  always-on-top and debug exemptions dropped, the `MF_SPRING` test dropped, and a version that writes the spring).
+  Each must fail at least one check, or the test fails. A failing check prints its name and the test exits with 1, so
+  a failing run doesn't abort or dump core. `generate.py` also checks, with comments stripped, that the one sprite
+  projection in `HWR_AddSprites` happens only under `R_ThingVisible(thing) && !HWR_SpringHidden(thing)` (a hidden
+  spring's hitbox is still projected, for the hitbox view), that the sprite submissions call no spring clipping, and
+  that no name from the earlier silhouette clipping, including the driver's spring stencil mask calls, is left in the
+  hardware sources. What the test doesn't cover: the sprite submissions themselves are checked as text only.
 - **Shared brightmap textures:** `shared_brightmap_texture`, `shared_brightmap_flat`
   and `shared_brightmap_patch` execute production texture/texture-flat and patch
   collection after the same mipmap was used as a brightmap. Its flag must be clear
@@ -1110,14 +1057,6 @@ checks incrementing 1 to 2 and restoring 2 to 1. `portal-restore` checks that th
 pass writes entrance depth, and `portal-depth` checks that the fullscreen far-depth
 reset only touches the aperture, allowing farther child geometry while preserving
 outside occlusion. `portal-plane` checks world-plane clipping and disabling the plane.
-The spring mask scenes cover the stencil bit that hides a spring's 3D model behind the sides
-Software draws over the spring's sprite: `spring-mask` marks half the screen from behind a
-nearer wall, without changing color, and a draw that uses the mask skips that half;
-`spring-mask-unused` checks that the mark hides nothing while the mask is out of use and is
-still there afterwards; `spring-mask-clear` checks that the same polygon clears it and that
-marking wrote no depth; `spring-mask-portal` checks that a masked draw inside a portal also
-stays inside the aperture, and that clearing the mark leaves the portal level and the
-aperture's restore as they were.
 The pixel scenes use production driver entry points under debug/GBV. Recursive
 map visuals, transformed camera/model clipping, and fog/water portal interactions
 still need testing.

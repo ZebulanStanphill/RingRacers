@@ -283,173 +283,6 @@ static float gl_fovlud;
 static angle_t gl_aimingangle;
 static void HWR_SetTransformAiming(FTransform *trans, player_t *player, boolean skybox);
 
-// [ZE]: Software hides a spring that sits inside a wall. R_ClipVisSprite clips a sprite by the silhouette of every
-// solid seg that isn't behind its origin (a one-sided wall, or a two-sided seg's upper or lower wall), and
-// R_CreateDrawNodes draws a 3D floor's side over the sprite when the side's scale at the sprite's middle column is
-// nearer. Legacy GL instead depth-tests the camera-facing quad, so the parts of a spring that stick out through the
-// faces of the block it sits in (Metropolis's yellow bumpers) stayed visible. Springs, and only springs, get
-// Software's rule here: the BSP walk records the solid sides it accepts, and each spring subtracts the screen
-// silhouette of every recorded side Software would draw over it from its quad. Other sprites keep per-pixel depth
-// testing. Cost is one pass over the recorded sides per spring.
-//
-// R_CreateDrawNodes also lists every 3D floor side and 3D floor plane (ffloorplanes), nearest last, and inserts the
-// sprite before the FARTHEST node it sorts behind; each node after it, which is every nearer side and plane, is
-// then drawn over the sprite whether or not it would have sorted behind the sprite itself. A wedge-shaped bumper
-// is nine 3D floors whose faces, seen along the wall, tile over the spring behind them. So 3D floor entries (sides
-// and planes, "thick" below) are not tested one by one: the farthest one that applies decides, and every thick entry
-// recorded up to it is subtracted. They are recorded nearest first, which is the reverse of the draw order. A 3D
-// floor plane sorts the sprite behind it when it shares screen columns and rows with the sprite, the sprite lies
-// entirely under it (camera above) or over it (camera below), and part of it is nearer than the sprite. Sides of
-// ordinary segs are still tested one by one, as R_ClipVisSprite does.
-#define HWR_SPRINGNEAR 0.01 // closest depth a silhouette is projected from
-#define HWR_SPRINGMAXPIECES 256 // stop subtracting once this many triangles remain
-#define HWR_SPRINGMAXVERTS 32 // most corners of a recorded silhouette; a larger plane polygon is fan-split
-#define HWR_SPRINGMAXCLIP (HWR_SPRINGMAXVERTS + 4) // a triangle clipped by every edge of one, plus the near plane
-#define HWR_SPRINGMAXNEAR (HWR_SPRINGMAXVERTS + 1) // a silhouette clipped to the near plane
-
-typedef struct
-{
-	FOutVector v[HWR_SPRINGMAXVERTS]; // A side's four corners, or a plane's convex polygon
-	INT32 numverts;
-	boolean thick; // 3D floor side or plane, ordered by R_CreateDrawNodes rather than tested alone
-	boolean plane; // v is the polygon of a horizontal or sloped plane at height a*x + b*z + c
-	double a, b, c;
-} hwr_springwall_t;
-
-static hwr_springwall_t *hwr_springwalls;
-static size_t hwr_numspringwalls, hwr_springwallcapacity;
-
-typedef struct
-{
-	double x, y, z, d;
-} hwr_springplane_t;
-
-typedef struct
-{
-	FOutVector v[3];
-} hwr_springtriangle_t;
-
-static hwr_springtriangle_t *hwr_springpieces[2];
-static size_t hwr_springpiececapacity[2];
-
-// What Software decides a spring's sorting from, found once per sprite.
-typedef struct
-{
-	double depth; // origin depth along the view direction
-	double originx, originy; // origin relative to the camera
-	double rayx, rayy; // ray through the sprite's middle screen column
-	double left, right; // screen extent of the quad, as lateral/depth
-	double bottom, top; // world height of the quad's lowest and highest corners
-	// [ZE]: The bottom and top as screen rows, which the quick reject compares with every plane's rows.
-	double bottomrow, toprow;
-} hwr_springview_t;
-
-// Most of what a spring's pass over the recorded entries works out depends on the entry and the camera alone, not on
-// the spring, so it is found once per entry for each camera and kept: the entry's polygon clipped to the near plane,
-// what decides whether Software draws it over a spring, and the planes of its silhouette. A recorded entry's cache
-// is empty, and all of them are emptied when the camera changes (see HWR_SpringSyncCamera).
-typedef struct
-{
-	double ax, ay, bx, by; // first and second corner relative to the camera, on the ground
-	double da, db; // their depths
-	double nearest, farthest;
-	double sa, sb; // their screen columns; found only when the side is wholly in front of the camera
-	double cross; // ax * by - ay * bx
-} hwr_springsideinfo_t;
-
-typedef struct
-{
-	double a, b, c; // the entry's own, so that a plane's height is found without reading the entry
-	double cameraz; // the plane's height below the camera
-	double nearest, left, right, low, high; // its near-clipped corners' depth, screen columns, and rows
-} hwr_springplaneinfo_t;
-
-#define HWR_SPRINGKIND_THICK 1 // the entry's own thick and plane, which are fixed once it is recorded
-#define HWR_SPRINGKIND_PLANE 2
-#define HWR_SPRINGHAS_CORNERS 1 // what has been found for this camera
-#define HWR_SPRINGHAS_INFO 2
-#define HWR_SPRINGHAS_EDGES 4
-
-typedef struct
-{
-	UINT32 stamp; // the camera this was found for (hwr_springstamp); 0 once the entry is recorded
-	UINT32 cornerat, edgeat; // first near-clipped corner in hwr_springcorners, first silhouette plane in hwr_springedges
-	UINT8 kind, has;
-	UINT8 corners; // the near-clipped polygon's corners, 0 when it doesn't fit
-	UINT8 edges; // the silhouette's planes, 0 when it has none
-	union
-	{
-		hwr_springsideinfo_t side;
-		hwr_springplaneinfo_t plane;
-	} info;
-} hwr_springcache_t;
-
-static hwr_springcache_t *hwr_springcache; // one for each hwr_springwalls entry
-static size_t hwr_springcachecapacity;
-
-// [ZE]: The bounds each spring tests while scanning entries, kept apart from the full cache.
-typedef struct
-{
-	union
-	{
-		struct { double nearest, sa, sb; } side;
-		struct { double left, right, low, high; } plane;
-	} bounds;
-	UINT32 stamp;
-	UINT8 kind;
-} hwr_springreject_t;
-
-static hwr_springreject_t *hwr_springrejects;
-static UINT32 hwr_springstamp = 1;
-static float hwr_springcamera[5]; // gl_viewx, gl_viewy, gl_viewz, gl_viewsin, gl_viewcos the caches were found with
-static boolean hwr_springcameraset;
-
-// The near-clipped corners and silhouette planes of the entries, for the current camera. Entries refer to them by
-// index, since growing moves them.
-static FOutVector *hwr_springcorners;
-static size_t hwr_springcornerused, hwr_springcornercapacity;
-static hwr_springplane_t *hwr_springedges;
-static size_t hwr_springedgeused, hwr_springedgecapacity;
-
-// Software draws neither a fog 3D floor nor a see-through one over a sprite as a solid.
-static boolean HWR_SpringSeeThrough(const ffloor_t *fof)
-{
-	return fof && ((fof->fofflags & FOF_FOG)
-		|| ((fof->fofflags & FOF_TRANSLUCENT) && (fof->alpha < 256 || fof->blend)));
-}
-
-static hwr_springwall_t *HWR_SpringNewWall(void)
-{
-	if (!hwr_springwalls)
-		hwr_springwallcapacity = 0; // PU_LEVEL was released.
-	if (!hwr_springcache || !hwr_springrejects)
-		hwr_springcachecapacity = 0;
-	if (hwr_numspringwalls == hwr_springwallcapacity)
-	{
-		hwr_springwallcapacity = hwr_springwallcapacity ? hwr_springwallcapacity * 2 : 256;
-		Z_Realloc(hwr_springwalls, hwr_springwallcapacity * sizeof(hwr_springwall_t), PU_LEVEL, &hwr_springwalls);
-	}
-	if (hwr_springcachecapacity < hwr_springwallcapacity)
-	{
-		hwr_springcachecapacity = hwr_springwallcapacity;
-		Z_Realloc(hwr_springcache, hwr_springcachecapacity * sizeof(hwr_springcache_t), PU_LEVEL, &hwr_springcache);
-		Z_Realloc(hwr_springrejects, hwr_springcachecapacity * sizeof(hwr_springreject_t), PU_LEVEL, &hwr_springrejects);
-	}
-	if (!hwr_numspringwalls) // A new recording: nothing cached describes an entry of it.
-		hwr_springcornerused = hwr_springedgeused = 0;
-	memset(&hwr_springcache[hwr_numspringwalls], 0, offsetof(hwr_springcache_t, info));
-	hwr_springrejects[hwr_numspringwalls].stamp = 0;
-	return &hwr_springwalls[hwr_numspringwalls++];
-}
-
-// Notes what kind of entry the recording just made, which the caches read without going through the entry.
-static void HWR_SpringRecorded(const hwr_springwall_t *entry)
-{
-	const size_t w = entry - hwr_springwalls;
-	const UINT8 kind = (entry->thick ? HWR_SPRINGKIND_THICK : 0) | (entry->plane ? HWR_SPRINGKIND_PLANE : 0);
-	hwr_springcache[w].kind = hwr_springrejects[w].kind = kind;
-}
-
 // Software draws a column of a wall only where the wall's top is above its bottom. A sector whose ceiling is below its
 // floor (the sky barrier around Ice Paradise) therefore has no walls at all, and a wall whose top and bottom cross
 // along a slope ends at the crossing. Legacy GL draws the quad whichever way up it is, so such a wall showed, upside
@@ -495,693 +328,6 @@ static boolean HWR_ClipWallToUpright(FOutVector *v)
 	return true;
 }
 
-// Records a side that Software would draw over a spring: a solid one-sided wall, or the opaque side of a 3D floor.
-// Called before lighting splits the wall, with the top and bottom already set.
-static void HWR_AddSpringWall(const FOutVector *v, const ffloor_t *fof)
-{
-	hwr_springwall_t *wall;
-	INT32 i;
-	if (HWR_SpringSeeThrough(fof))
-		return;
-	wall = HWR_SpringNewWall();
-	for (i = 0; i < 4; i++)
-	{
-		wall->v[i].x = v[i].x; wall->v[i].y = v[i].y; wall->v[i].z = v[i].z;
-		wall->v[i].s = wall->v[i].t = 0; // Recording precedes texture setup.
-	}
-	wall->numverts = 4;
-	wall->plane = false;
-	// Sloped top/bottom bounds may meet inside this seg. Keep only the
-	// positive-height part, as the wall light splitter does when drawing.
-	{
-		double h0 = wall->v[3].y - wall->v[0].y;
-		double h1 = wall->v[2].y - wall->v[1].y;
-		if (h0 <= 0 && h1 <= 0)
-		{
-			hwr_numspringwalls--;
-			return;
-		}
-		if (h0 < 0 || h1 < 0)
-		{
-			double t = h0 / (h0 - h1);
-			FOutVector point = wall->v[0];
-			point.x += (wall->v[1].x - point.x) * t;
-			point.y += (wall->v[1].y - point.y) * t;
-			point.z += (wall->v[1].z - point.z) * t;
-			if (h0 < 0) wall->v[0] = wall->v[3] = point;
-			else wall->v[1] = wall->v[2] = point;
-		}
-	}
-	wall->thick = fof != NULL;
-	HWR_SpringRecorded(wall);
-}
-
-// Records the convex polygon of a 3D floor's top or bottom plane (GL coordinates, y the height), which Software
-// draws over a sprite it sorts behind. The plane may be sloped; its height at any point is found from three corners.
-static void HWR_AddSpringPlane(const FOutVector *v, INT32 n, const ffloor_t *fof)
-{
-	hwr_springwall_t *plane;
-	INT32 i, j = 1, k = 1;
-	double longest = -1, area = 0, ex, ez, fx, fz, ey, fy, det;
-	if (n < 3 || n > HWR_SPRINGMAXVERTS || HWR_SpringSeeThrough(fof))
-		return;
-	for (i = 1; i < n; i++) // The corner farthest from the first, then the one farthest from that line.
-	{
-		double dx = (double)v[i].x - v[0].x, dz = (double)v[i].z - v[0].z;
-		if (dx * dx + dz * dz > longest)
-			longest = dx * dx + dz * dz, j = i;
-	}
-	ex = (double)v[j].x - v[0].x; ez = (double)v[j].z - v[0].z; ey = (double)v[j].y - v[0].y;
-	for (i = 1; i < n; i++)
-	{
-		double cross = fabs(ex * ((double)v[i].z - v[0].z) - ez * ((double)v[i].x - v[0].x));
-		if (cross > area)
-			area = cross, k = i;
-	}
-	if (area < 1e-6)
-		return; // Edge-on from above: no area to cover anything.
-	fx = (double)v[k].x - v[0].x; fz = (double)v[k].z - v[0].z; fy = (double)v[k].y - v[0].y;
-	det = ex * fz - ez * fx;
-	plane = HWR_SpringNewWall();
-	for (i = 0; i < n; i++)
-	{
-		plane->v[i].x = v[i].x; plane->v[i].y = v[i].y; plane->v[i].z = v[i].z;
-		plane->v[i].s = plane->v[i].t = 0;
-	}
-	plane->numverts = n;
-	plane->thick = plane->plane = true;
-	plane->a = (ey * fz - fy * ez) / det;
-	plane->b = (ex * fy - fx * ey) / det;
-	plane->c = v[0].y - plane->a * v[0].x - plane->b * v[0].z;
-	HWR_SpringRecorded(plane);
-}
-
-static double HWR_SpringDistance(const hwr_springplane_t *p, const FOutVector *v)
-{
-	return p->x * v->x + p->y * v->y + p->z * v->z + p->d;
-}
-
-static boolean HWR_SpringSamePoint(const FOutVector *a, const FOutVector *b)
-{
-	return a->x == b->x && a->y == b->y && a->z == b->z;
-}
-
-static FOutVector HWR_SpringLerp(const FOutVector *a, const FOutVector *b, double t)
-{
-	FOutVector v;
-	v.x = a->x + (b->x - a->x) * t;
-	v.y = a->y + (b->y - a->y) * t;
-	v.z = a->z + (b->z - a->z) * t;
-	v.s = a->s + (b->s - a->s) * t;
-	v.t = a->t + (b->t - a->t) * t;
-	return v;
-}
-
-// Clip a polygon to one half-plane, into room for max corners. A convex polygon gains at most one corner per cut,
-// but rounding can leave corners cut along nearly collinear silhouette edges slightly out of line, so a plane can
-// cross the outline more than twice. Returns -1, never writing out[max] or beyond, if the result needs more.
-static INT32 HWR_SpringHalfPlane(const FOutVector *in, INT32 n, FOutVector *out, INT32 max,
-	const hwr_springplane_t *plane, boolean inside)
-{
-	INT32 i, count = 0;
-	for (i = 0; i < n; i++)
-	{
-		const FOutVector *a = &in[i], *b = &in[(i + 1) % n];
-		double da = HWR_SpringDistance(plane, a), db = HWR_SpringDistance(plane, b);
-		boolean ina = inside ? da >= 0 : da < 0; // A point on the plane is inside, never outside.
-		boolean inb = inside ? db >= 0 : db < 0;
-		if (ina)
-		{
-			if (count >= max)
-				return -1;
-			out[count++] = *a;
-		}
-		if (ina != inb)
-		{
-			if (count >= max)
-				return -1;
-			out[count++] = HWR_SpringLerp(a, b, da / (da - db));
-		}
-	}
-	return count;
-}
-
-static double HWR_SpringDepth(double x, double y)
-{
-	return x * gl_viewcos + y * gl_viewsin;
-}
-
-static double HWR_SpringLateral(double x, double y)
-{
-	return x * gl_viewsin - y * gl_viewcos;
-}
-
-// Finds what Software's ordering uses for this spring. Returns false when the
-// quad reaches the camera plane, which Software never draws; it's left alone.
-// Its heights are the sprite's own (gz and gzt, the patch at the thing's
-// position), as Software's are: the quad's corners don't do, since the
-// billboarding tilt and a sloped light boundary can raise one above a 3D
-// floor plane the sprite sits under, and Software sorts it behind that plane.
-static boolean HWR_SpringSetView(hwr_springview_t *view, const FOutVector *quad, float gx, float gy, float gz, float gzt)
-{
-	double mid;
-	INT32 i;
-	view->originx = (double)gx - gl_viewx;
-	view->originy = (double)gy - gl_viewy;
-	view->depth = HWR_SpringDepth(view->originx, view->originy);
-	if (view->depth <= HWR_SPRINGNEAR)
-		return false;
-	view->bottom = gz;
-	view->top = gzt;
-	view->left = DBL_MAX;
-	view->right = -DBL_MAX;
-	for (i = 0; i < 4; i++)
-	{
-		double x = quad[i].x - gl_viewx, y = quad[i].z - gl_viewy;
-		double vd = HWR_SpringDepth(x, y), screen;
-		if (vd <= HWR_SPRINGNEAR)
-			return false;
-		screen = HWR_SpringLateral(x, y) / vd;
-		view->left = fmin(view->left, screen);
-		view->right = fmax(view->right, screen);
-	}
-	// [ZE]: The same expressions the plane test used to compute per entry.
-	view->bottomrow = (view->bottom - gl_viewz) / view->depth;
-	view->toprow = (view->top - gl_viewz) / view->depth;
-	mid = (view->left + view->right) * 0.5;
-	view->rayx = gl_viewcos + mid * gl_viewsin;
-	view->rayy = gl_viewsin - mid * gl_viewcos;
-	return true;
-}
-
-// The recorded polygon clipped to the near plane, without repeated corners; at most HWR_SPRINGMAXNEAR of them.
-// Returns 0 if it doesn't fit, which callers treat as no silhouette.
-static INT32 HWR_SpringClipNear(const hwr_springwall_t *wall, FOutVector *v)
-{
-	hwr_springplane_t nearplane = {gl_viewcos, 0, gl_viewsin,
-		-gl_viewx * gl_viewcos - gl_viewy * gl_viewsin - HWR_SPRINGNEAR};
-	INT32 n = HWR_SpringHalfPlane(wall->v, wall->numverts, v, HWR_SPRINGMAXNEAR, &nearplane, true), i;
-	if (n < 0)
-		return 0;
-	// Remove coincident corners at a sloped wall's zero-height endpoint.
-	for (i = 0; i < n && n >= 3; )
-	{
-		INT32 j = (i + 1) % n;
-		if (HWR_SpringSamePoint(&v[i], &v[j]))
-		{
-			memmove(&v[i], &v[i + 1], sizeof(FOutVector) * (n - i - 1));
-			n--;
-		}
-		else i++;
-	}
-	return n;
-}
-
-// Reserves room for n more corners (or silhouette planes) in the storage the caches share, and returns the index of the
-// first. An entry's keep their place there until the camera changes or the view is recorded again.
-static size_t HWR_SpringReserveCorners(size_t n)
-{
-	size_t at;
-	if (!hwr_springcorners)
-		hwr_springcornerused = hwr_springcornercapacity = 0; // PU_LEVEL was released.
-	if (hwr_springcornerused + n > hwr_springcornercapacity)
-	{
-		hwr_springcornercapacity = (hwr_springcornerused + n) * 2 + 256;
-		Z_Realloc(hwr_springcorners, hwr_springcornercapacity * sizeof(FOutVector), PU_LEVEL, &hwr_springcorners);
-	}
-	at = hwr_springcornerused;
-	hwr_springcornerused += n;
-	return at;
-}
-
-static size_t HWR_SpringReserveEdges(size_t n)
-{
-	size_t at;
-	if (!hwr_springedges)
-		hwr_springedgeused = hwr_springedgecapacity = 0;
-	if (hwr_springedgeused + n > hwr_springedgecapacity)
-	{
-		hwr_springedgecapacity = (hwr_springedgeused + n) * 2 + 256;
-		Z_Realloc(hwr_springedges, hwr_springedgecapacity * sizeof(hwr_springplane_t), PU_LEVEL, &hwr_springedges);
-	}
-	at = hwr_springedgeused;
-	hwr_springedgeused += n;
-	return at;
-}
-
-// Empties every entry's cache when the camera is not the one they were found with. Compared by bits: the same bits give
-// the same results. Called by HWR_SpringSubtract before it reads any.
-static void HWR_SpringSyncCamera(void)
-{
-	const float current[5] = {gl_viewx, gl_viewy, gl_viewz, gl_viewsin, gl_viewcos};
-	if (hwr_springcameraset && !memcmp(current, hwr_springcamera, sizeof current))
-		return;
-	memcpy(hwr_springcamera, current, sizeof current);
-	hwr_springcameraset = true;
-	hwr_springcornerused = hwr_springedgeused = 0;
-	if (++hwr_springstamp == 0)
-	{
-		size_t w;
-		for (w = 0; w < hwr_numspringwalls; w++)
-			hwr_springcache[w].stamp = hwr_springrejects[w].stamp = 0;
-		hwr_springstamp = 1;
-	}
-}
-
-// An entry's cache, emptied first if it was found for another camera.
-static hwr_springcache_t *HWR_SpringCache(size_t w)
-{
-	hwr_springcache_t *cache = &hwr_springcache[w];
-	if (cache->stamp != hwr_springstamp)
-	{
-		cache->stamp = hwr_springstamp;
-		cache->has = 0;
-	}
-	return cache;
-}
-
-// The entry's polygon clipped to the near plane (see HWR_SpringClipNear), NULL if it doesn't fit. Valid until another
-// entry's corners are found.
-static const FOutVector *HWR_SpringCorners(size_t w, hwr_springcache_t *cache, INT32 *count)
-{
-	if (!(cache->has & HWR_SPRINGHAS_CORNERS))
-	{
-		FOutVector v[HWR_SPRINGMAXNEAR];
-		INT32 n = HWR_SpringClipNear(&hwr_springwalls[w], v);
-		cache->corners = (UINT8)n;
-		cache->cornerat = n ? (UINT32)HWR_SpringReserveCorners(n) : 0;
-		if (n)
-			memcpy(&hwr_springcorners[cache->cornerat], v, sizeof(FOutVector) * n);
-		cache->has |= HWR_SPRINGHAS_CORNERS;
-	}
-	*count = cache->corners;
-	return cache->corners ? &hwr_springcorners[cache->cornerat] : NULL;
-}
-
-static const hwr_springplaneinfo_t *HWR_SpringPlaneInfo(size_t w, hwr_springcache_t *cache)
-{
-	hwr_springplaneinfo_t *info = &cache->info.plane;
-	if (!(cache->has & HWR_SPRINGHAS_INFO))
-	{
-		const hwr_springwall_t *plane = &hwr_springwalls[w];
-		const FOutVector *v;
-		INT32 i, n;
-		info->a = plane->a; info->b = plane->b; info->c = plane->c;
-		info->cameraz = plane->a * gl_viewx + plane->b * gl_viewy + plane->c;
-		info->nearest = DBL_MAX; info->left = DBL_MAX; info->right = -DBL_MAX; info->low = DBL_MAX; info->high = -DBL_MAX;
-		v = HWR_SpringCorners(w, cache, &n);
-		for (i = 0; i < n; i++)
-		{
-			double x = v[i].x - gl_viewx, y = v[i].z - gl_viewy, depth = fmax(HWR_SpringDepth(x, y), 1e-6);
-			double screen = HWR_SpringLateral(x, y) / depth, row = (v[i].y - gl_viewz) / depth;
-			info->nearest = fmin(info->nearest, depth);
-			info->left = fmin(info->left, screen);
-			info->right = fmax(info->right, screen);
-			info->low = fmin(info->low, row);
-			info->high = fmax(info->high, row);
-		}
-		cache->has |= HWR_SPRINGHAS_INFO;
-	}
-	return info;
-}
-
-static const hwr_springsideinfo_t *HWR_SpringSideInfo(size_t w, hwr_springcache_t *cache)
-{
-	hwr_springsideinfo_t *info = &cache->info.side;
-	if (!(cache->has & HWR_SPRINGHAS_INFO))
-	{
-		const hwr_springwall_t *wall = &hwr_springwalls[w];
-		info->ax = wall->v[0].x - gl_viewx; info->ay = wall->v[0].z - gl_viewy;
-		info->bx = wall->v[1].x - gl_viewx; info->by = wall->v[1].z - gl_viewy;
-		info->da = HWR_SpringDepth(info->ax, info->ay); info->db = HWR_SpringDepth(info->bx, info->by);
-		info->nearest = fmin(info->da, info->db); info->farthest = fmax(info->da, info->db);
-		if (info->nearest > HWR_SPRINGNEAR)
-		{
-			info->sa = HWR_SpringLateral(info->ax, info->ay) / info->da;
-			info->sb = HWR_SpringLateral(info->bx, info->by) / info->db;
-		}
-		else
-			info->sa = info->sb = 0;
-		info->cross = info->ax * info->by - info->ay * info->bx;
-		cache->has |= HWR_SPRINGHAS_INFO;
-	}
-	return info;
-}
-
-// [ZE]: Copy the exact cached doubles on first use for this camera.
-static const hwr_springreject_t *HWR_SpringRejectInfo(size_t w)
-{
-	hwr_springreject_t *r = &hwr_springrejects[w];
-	if (r->stamp != hwr_springstamp)
-	{
-		hwr_springcache_t *cache = HWR_SpringCache(w);
-		if (r->kind & HWR_SPRINGKIND_PLANE)
-		{
-			const hwr_springplaneinfo_t *plane = HWR_SpringPlaneInfo(w, cache);
-			r->bounds.plane.left = plane->left;
-			r->bounds.plane.right = plane->right;
-			r->bounds.plane.low = plane->low;
-			r->bounds.plane.high = plane->high;
-		}
-		else
-		{
-			const hwr_springsideinfo_t *side = HWR_SpringSideInfo(w, cache);
-			r->bounds.side.nearest = side->nearest;
-			r->bounds.side.sa = side->sa;
-			r->bounds.side.sb = side->sb;
-		}
-		r->stamp = hwr_springstamp;
-	}
-	return r;
-}
-
-static boolean HWR_SpringQuickReject(const hwr_springreject_t *r, const hwr_springview_t *view)
-{
-	double nearest, sa, sb;
-	if (r->kind & HWR_SPRINGKIND_PLANE)
-		return r->bounds.plane.right < view->left || r->bounds.plane.left > view->right
-			|| view->bottomrow > r->bounds.plane.high || view->toprow < r->bounds.plane.low;
-
-	// Scale of the whole side is below the sprite's: it's entirely behind it.
-	nearest = r->bounds.side.nearest;
-	if ((r->kind & HWR_SPRINGKIND_THICK) ? nearest >= view->depth : nearest > view->depth)
-		return true;
-
-	// The silhouette has to share a screen column with the sprite.
-	sa = r->bounds.side.sa;
-	sb = r->bounds.side.sb;
-	return nearest > HWR_SPRINGNEAR && (fmax(sa, sb) < view->left || fmin(sa, sb) > view->right);
-}
-
-// Whether R_CreateDrawNodes sorts the spring behind this 3D floor plane (its r2->plane test).
-static boolean HWR_SpringPlaneApplies(size_t w, hwr_springcache_t *cache, const hwr_springview_t *view)
-{
-	const hwr_springplaneinfo_t *plane = HWR_SpringPlaneInfo(w, cache);
-	const FOutVector *v;
-	double objectz = plane->a * (view->originx + gl_viewx) + plane->b * (view->originy + gl_viewy) + plane->c;
-	double nearest = plane->nearest;
-	INT32 i, n;
-
-	// The spring has to lie wholly on the far side of the plane from the camera.
-	if (plane->cameraz < gl_viewz)
-	{
-		if (view->top >= objectz)
-			return false;
-	}
-	else if (plane->cameraz > gl_viewz)
-	{
-		if (view->bottom <= objectz)
-			return false;
-	}
-	else
-		return false; // Edge-on: Software never draws it.
-
-	v = HWR_SpringCorners(w, cache, &n);
-	if (n < 3)
-		return false;
-
-	// Part of the plane is nearer than the sprite's origin in the sprite's own screen columns: Software looks for
-	// a nearer scale of the plane's seg from the sprite's first column to its last, and nowhere else. A plane that
-	// passes beside the sprite on its way towards the camera, as the top of a beam does for a spring on the beam's
-	// side, isn't drawn over it.
-	{
-		const double lx = gl_viewsin - view->left * gl_viewcos, lz = -gl_viewcos - view->left * gl_viewsin;
-		const double rx = view->right * gl_viewcos - gl_viewsin, rz = view->right * gl_viewsin + gl_viewcos;
-		const hwr_springplane_t leftplane = {lx, 0, lz, -(gl_viewx * lx + gl_viewy * lz)};
-		const hwr_springplane_t rightplane = {rx, 0, rz, -(gl_viewx * rx + gl_viewy * rz)};
-		FOutVector part[HWR_SPRINGMAXNEAR + 2], columns[HWR_SPRINGMAXNEAR + 2];
-		INT32 count = HWR_SpringHalfPlane(v, n, part, HWR_SPRINGMAXNEAR + 2, &leftplane, true);
-		if (count >= 0)
-			count = HWR_SpringHalfPlane(part, count, columns, HWR_SPRINGMAXNEAR + 2, &rightplane, true);
-		if (count >= 0) // Too many corners to cut (rounding along a nearly collinear outline): judge by the whole polygon.
-		{
-			nearest = DBL_MAX;
-			for (i = 0; i < count; i++)
-				nearest = fmin(nearest, HWR_SpringDepth(columns[i].x - gl_viewx, columns[i].z - gl_viewy));
-		}
-	}
-	return nearest < view->depth;
-}
-
-// Whether Software draws this side over the spring, rather than the spring over it.
-static boolean HWR_SpringWallApplies(size_t w, const hwr_springview_t *view)
-{
-	hwr_springcache_t *cache;
-	const hwr_springsideinfo_t *side;
-
-	if (HWR_SpringQuickReject(HWR_SpringRejectInfo(w), view))
-		return false;
-
-	cache = HWR_SpringCache(w);
-	if (cache->kind & HWR_SPRINGKIND_PLANE)
-		return HWR_SpringPlaneApplies(w, cache, view);
-
-	side = HWR_SpringSideInfo(w, cache);
-	if (cache->kind & HWR_SPRINGKIND_THICK)
-	{
-		// R_CreateDrawNodes compares scale at the sprite's middle screen column,
-		// extending the side's line past its ends, not each pixel's depth.
-		double cross = view->rayx * (side->by - side->ay) - view->rayy * (side->bx - side->ax), raydepth;
-		if (fabs(cross) < 1e-12)
-			return false;
-		raydepth = side->cross / cross;
-		return raydepth > 0 && raydepth < view->depth;
-	}
-
-	// R_ClipVisSprite clips by a seg that is wholly nearer than the origin, or that
-	// crosses it with the origin on its back side (opposite the camera).
-	return side->farthest <= view->depth || side->cross
-		* ((side->bx - side->ax) * (view->originy - side->ay) - (side->by - side->ay) * (view->originx - side->ax)) < 0;
-}
-
-
-// Sine of the angle under which a silhouette counts as flat: about a tenth of a pixel at 1080p.
-#define HWR_SPRINGFLAT 1e-4
-
-// Whether every corner of a near-clipped silhouette lies within HWR_SPRINGFLAT of one plane through the camera.
-// A side whose top and bottom meet to within float rounding, such as the seam between two sloped floors on one
-// plane, which Software doesn't draw, makes such a silhouette. Its pyramid has two nearly coincident faces, and
-// orienting them by its own centre can turn both the same way, making a half-space that cuts every sprite on one
-// side of it. Measured by angle, not on screen: corners on the near plane magnify any sliver there.
-static boolean HWR_SpringFlatSilhouette(const FOutVector *v, INT32 n)
-{
-	double dir[HWR_SPRINGMAXNEAR][3], normal[3] = {0, 0, 0}, best = 0;
-	INT32 i, j;
-	for (i = 0; i < n; i++)
-	{
-		double x = v[i].x - gl_viewx, y = v[i].y - gl_viewz, z = v[i].z - gl_viewy;
-		double length = sqrt(x * x + y * y + z * z);
-		if (length < 1e-9)
-			return true; // A corner at the camera: no finite silhouette.
-		dir[i][0] = x / length; dir[i][1] = y / length; dir[i][2] = z / length;
-	}
-	// The plane through the camera and the two corners farthest apart in angle.
-	for (i = 0; i < n; i++)
-		for (j = i + 1; j < n; j++)
-		{
-			double cx = dir[i][1] * dir[j][2] - dir[i][2] * dir[j][1];
-			double cy = dir[i][2] * dir[j][0] - dir[i][0] * dir[j][2];
-			double cz = dir[i][0] * dir[j][1] - dir[i][1] * dir[j][0];
-			double length = sqrt(cx * cx + cy * cy + cz * cz);
-			if (length > best)
-			{
-				best = length;
-				normal[0] = cx / length; normal[1] = cy / length; normal[2] = cz / length;
-			}
-		}
-	if (best < HWR_SPRINGFLAT)
-		return true;
-	for (i = 0; i < n; i++)
-		if (fabs(normal[0] * dir[i][0] + normal[1] * dir[i][1] + normal[2] * dir[i][2]) > HWR_SPRINGFLAT)
-			return false;
-	return true;
-}
-
-// The pyramid from the camera through the side's near-clipped silhouette v (n corners), as inward-facing planes.
-static INT32 HWR_SpringWallPlanes(const FOutVector *v, INT32 n, hwr_springplane_t *planes)
-{
-	FOutVector center;
-	INT32 i;
-	center.x = center.y = center.z = 0;
-	if (n < 3 || HWR_SpringFlatSilhouette(v, n))
-		return 0;
-	for (i = 0; i < n; i++)
-	{
-		center.x += v[i].x / n;
-		center.y += v[i].y / n;
-		center.z += v[i].z / n;
-	}
-	for (i = 0; i < n; i++)
-	{
-		const FOutVector *a = &v[i], *b = &v[(i + 1) % n];
-		double ax = a->x - gl_viewx, ay = a->y - gl_viewz, az = a->z - gl_viewy;
-		double bx = b->x - gl_viewx, by = b->y - gl_viewz, bz = b->z - gl_viewy;
-		double length;
-		hwr_springplane_t *p = &planes[i];
-		p->x = ay * bz - az * by;
-		p->y = az * bx - ax * bz;
-		p->z = ax * by - ay * bx;
-		length = sqrt(p->x * p->x + p->y * p->y + p->z * p->z);
-		if (length < 1e-12)
-			return 0; // Edge through the camera: no finite silhouette.
-		p->x /= length;
-		p->y /= length;
-		p->z /= length;
-		p->d = -p->x * gl_viewx - p->y * gl_viewz - p->z * gl_viewy;
-		if (HWR_SpringDistance(p, &center) < 0)
-		{
-			p->x = -p->x; p->y = -p->y; p->z = -p->z; p->d = -p->d;
-		}
-	}
-	return n;
-}
-
-// The planes of an entry's silhouette (see HWR_SpringWallPlanes), 0 of them when it has none. Valid until another
-// entry's are found.
-static INT32 HWR_SpringEdges(size_t w, const hwr_springplane_t **planes)
-{
-	hwr_springcache_t *cache = HWR_SpringCache(w);
-	if (!(cache->has & HWR_SPRINGHAS_EDGES))
-	{
-		hwr_springplane_t found[HWR_SPRINGMAXNEAR];
-		INT32 n;
-		const FOutVector *v = HWR_SpringCorners(w, cache, &n);
-		INT32 edges = HWR_SpringWallPlanes(v, n, found);
-		cache->edges = (UINT8)edges;
-		cache->edgeat = edges ? (UINT32)HWR_SpringReserveEdges(edges) : 0;
-		if (edges)
-			memcpy(&hwr_springedges[cache->edgeat], found, sizeof(hwr_springplane_t) * edges);
-		cache->has |= HWR_SPRINGHAS_EDGES;
-	}
-	*planes = cache->edges ? &hwr_springedges[cache->edgeat] : NULL;
-	return cache->edges;
-}
-
-// A piece too thin to cover a pixel: under HWR_SPRINGTHIN screen units (lateral/depth) across, about a
-// hundredth of a pixel. Cuts along an edge two silhouettes share leave such slivers, their corners apart
-// only by float rounding, and the GPU still rasterizes them as one-pixel dashes.
-#define HWR_SPRINGTHIN 1e-4
-static boolean HWR_SpringThin(const FOutVector *a, const FOutVector *b, const FOutVector *c)
-{
-	double sx[3], sy[3], longest = 0, area2;
-	const FOutVector *v[3] = {a, b, c};
-	INT32 i;
-	for (i = 0; i < 3; i++)
-	{
-		double x = v[i]->x - gl_viewx, y = v[i]->z - gl_viewy, depth = fmax(HWR_SpringDepth(x, y), 1e-6);
-		sx[i] = HWR_SpringLateral(x, y) / depth;
-		sy[i] = (v[i]->y - gl_viewz) / depth;
-	}
-	for (i = 0; i < 3; i++)
-	{
-		double ex = sx[(i + 1) % 3] - sx[i], ey = sy[(i + 1) % 3] - sy[i];
-		longest = fmax(longest, sqrt(ex * ex + ey * ey));
-	}
-	area2 = fabs((sx[1] - sx[0]) * (sy[2] - sy[0]) - (sx[2] - sx[0]) * (sy[1] - sy[0]));
-	return area2 <= HWR_SPRINGTHIN * longest; // twice the area over the longest edge is the least width
-}
-
-static void HWR_SpringAppend(INT32 buffer, size_t *count, const FOutVector *v, INT32 n)
-{
-	INT32 i;
-	if (!hwr_springpieces[buffer])
-		hwr_springpiececapacity[buffer] = 0;
-	if (*count + n > hwr_springpiececapacity[buffer])
-	{
-		hwr_springpiececapacity[buffer] = (*count + n) * 2 + 32;
-		Z_Realloc(hwr_springpieces[buffer], hwr_springpiececapacity[buffer]
-			* sizeof(hwr_springtriangle_t), PU_LEVEL, &hwr_springpieces[buffer]);
-	}
-	for (i = 1; i + 1 < n; i++)
-	{
-		hwr_springtriangle_t *t;
-		if (HWR_SpringSamePoint(&v[0], &v[i]) || HWR_SpringSamePoint(&v[i], &v[i + 1])
-			|| HWR_SpringSamePoint(&v[0], &v[i + 1]) || HWR_SpringThin(&v[0], &v[i], &v[i + 1]))
-			continue; // Repeated corner or a sliver: no pixel to cover.
-		t = &hwr_springpieces[buffer][(*count)++];
-		t->v[0] = v[0]; t->v[1] = v[i]; t->v[2] = v[i + 1];
-	}
-}
-
-// Subtract each side's silhouette from the quad's triangles. A triangle the
-// silhouette misses is kept whole; one it overlaps keeps the parts outside every
-// edge, as triangles. UVs and positions are interpolated along each cut, so the
-// remaining pieces draw exactly as the original quad would have.
-// gr_springprobe: for one view, log each spring's quad, every recorded 3D floor entry that shares its screen
-// columns and rows, every entry that cut it, and what remains. HWR_RenderViewPass sets and clears this for the
-// main view only: the skybox and portal passes share the function, and run first.
-static boolean hwr_springprobe;
-static size_t hwr_springpeakpieces; // the most pieces a spring reached in this view, against HWR_SPRINGMAXPIECES
-
-// Screen-space area of a polygon (lateral/depth by height/depth), for comparing what is left of a spring with its quad.
-static double HWR_SpringScreenArea(const FOutVector *v, INT32 n)
-{
-	double area = 0, px[HWR_SPRINGMAXCLIP], py[HWR_SPRINGMAXCLIP];
-	INT32 i;
-	if (n < 3 || n > HWR_SPRINGMAXCLIP)
-		return 0;
-	for (i = 0; i < n; i++)
-	{
-		double x = v[i].x - gl_viewx, y = v[i].z - gl_viewy, depth = fmax(HWR_SpringDepth(x, y), 1e-6);
-		px[i] = HWR_SpringLateral(x, y) / depth;
-		py[i] = (v[i].y - gl_viewz) / depth;
-	}
-	for (i = 0; i < n; i++)
-		area += px[i] * py[(i + 1) % n] - px[(i + 1) % n] * py[i];
-	return fabs(area) * 0.5;
-}
-
-// Whether a recorded entry, clipped to the near plane, shares screen columns and rows with the spring.
-static boolean HWR_SpringProbeOverlaps(size_t w, const hwr_springview_t *view)
-{
-	const FOutVector *v;
-	double left = DBL_MAX, right = -DBL_MAX, low = DBL_MAX, high = -DBL_MAX;
-	INT32 i, n;
-	v = HWR_SpringCorners(w, HWR_SpringCache(w), &n);
-	if (n < 2)
-		return false;
-	for (i = 0; i < n; i++)
-	{
-		double x = v[i].x - gl_viewx, y = v[i].z - gl_viewy, depth = fmax(HWR_SpringDepth(x, y), 1e-6);
-		double screen = HWR_SpringLateral(x, y) / depth, row = (v[i].y - gl_viewz) / depth;
-		left = fmin(left, screen); right = fmax(right, screen);
-		low = fmin(low, row); high = fmax(high, row);
-	}
-	return right >= view->left && left <= view->right
-		&& (view->bottom - gl_viewz) / view->depth <= high && (view->top - gl_viewz) / view->depth >= low;
-}
-
-static void HWR_SpringProbeEntry(size_t w, const hwr_springwall_t *entry, boolean applies, boolean subtracted, boolean cut)
-{
-	char message[1024];
-	size_t length;
-	int written;
-	INT32 i;
-	written = snprintf(message, sizeof message, "Spring entry: w=%u kind=%s applies=%d subtracted=%d cut=%d corners=%d",
-		(unsigned)w, entry->plane ? "plane" : entry->thick ? "fofside" : "side", (int)applies, (int)subtracted, (int)cut, (int)entry->numverts);
-	if (written < 0)
-		return;
-	length = (size_t)written < sizeof message - 2 ? (size_t)written : sizeof message - 2;
-	if (entry->plane)
-	{
-		written = snprintf(message + length, sizeof message - length, " height=%.4f*x+%.4f*y+%.2f camera=%.2f",
-			entry->a, entry->b, entry->c, entry->a * gl_viewx + entry->b * gl_viewy + entry->c);
-		if (written > 0)
-			length += (size_t)written < sizeof message - length - 2 ? (size_t)written : sizeof message - length - 2;
-	}
-	for (i = 0; i < entry->numverts && i < 8; i++)
-	{
-		written = snprintf(message + length, sizeof message - length, " v%d=(%.1f,%.1f,%.1f)", (int)i,
-			entry->v[i].x, entry->v[i].z, entry->v[i].y);
-		if (written < 0)
-			break;
-		length += (size_t)written < sizeof message - length - 2 ? (size_t)written : sizeof message - length - 2;
-	}
-	message[length++] = '\n';
-	message[length] = '\0';
-	I_OutputMsg("%s", message);
-}
-
 #ifdef HAVE_VIBERANT
 static void HWR_RollSurface(FSurfaceInfo *surf, gl_vissprite_t *spr)
 {
@@ -1197,202 +343,20 @@ static void HWR_RollSurface(FSurfaceInfo *surf, gl_vissprite_t *spr)
 }
 #endif
 
-// A spring's 3D model is hidden where Software hides the spring's sprite: the sides that cut the sprite are marked in
-// the stencil buffer while the model is drawn (see HWR_DrawSpringModel). These are the sides marked for this model.
-#ifdef HAVE_VIBERANT
-#define HWR_SPRINGMAXMASKS 64
-static size_t hwr_springmasks[HWR_SPRINGMAXMASKS];
-static size_t hwr_numspringmasks;
-#endif
-
-// Whether some edge of the silhouette separates it from the triangle, so that the silhouette doesn't touch it.
-static boolean HWR_SpringSeparated(const hwr_springplane_t *planes, INT32 edges, const FOutVector *tri)
+// [ZE]: Draws a sprite's quad. A rolled sprite carries its rotation to the VibeRant shader in the surface (see
+// HWR_RollSurface), which upstream's plain HWR_ProcessPolygon call has no room for.
+static void HWR_ProcessSpritePolygon(FSurfaceInfo *surf, FOutVector *quad, FBITFIELD flags, INT32 shader, gl_vissprite_t *spr)
 {
-	INT32 e;
-	for (e = 0; e < edges; e++)
-		if (HWR_SpringDistance(&planes[e], &tri[0]) <= 0
-			&& HWR_SpringDistance(&planes[e], &tri[1]) <= 0
-			&& HWR_SpringDistance(&planes[e], &tri[2]) <= 0)
-			return true;
-	return false;
-}
-
-// Subtracts from `area` the silhouette of every side Software would draw over the spring whose sprite is `quad`
-// (`area` is the quad itself for a sprite). Returns false when the spring is left alone or nothing cuts the area;
-// otherwise *piececount triangles of it remain in hwr_springpieces[*piecebuffer]. With `mask`, the sides that cut
-// the area are also marked in the stencil buffer and listed in hwr_springmasks.
-static boolean HWR_SpringSubtract(const FOutVector *quad, const FOutVector *area, FBITFIELD flags, gl_vissprite_t *spr,
-	boolean mask, INT32 *piecebuffer, size_t *piececount)
-{
-	hwr_springview_t view;
-	size_t w, i, count = 0, farthestthick;
-	INT32 buffer = 0;
-	boolean changed = false;
-	const boolean probe = hwr_springprobe && !mask; // the marking pass repeats one already logged
-	if (!hwr_numspringwalls || !(spr->mobj->flags & MF_SPRING) || (flags & PF_NoDepthTest)
-		|| !HWR_SpringSetView(&view, quad, spr->gx, spr->gy, spr->gz, spr->gzt))
-	{
-		if (probe && (spr->mobj->flags & MF_SPRING))
-			I_OutputMsg("Spring probe: type=%d at (%.1f,%.1f,%.1f) left alone: entries=%u flags=0x%lx\n", (int)spr->mobj->type,
-				FIXED_TO_FLOAT(spr->mobj->x), FIXED_TO_FLOAT(spr->mobj->y), FIXED_TO_FLOAT(spr->mobj->z),
-				(unsigned)hwr_numspringwalls, (unsigned long)flags);
-		return false;
-	}
-	HWR_SpringSyncCamera();
-	HWR_SpringAppend(buffer, &count, area, 4);
-	// R_CreateDrawNodes inserts the sprite before the farthest 3D floor side or plane it sorts behind, so every
-	// one drawn after that (nearer in the BSP order, recorded earlier here) paints over it as well.
-	farthestthick = SIZE_MAX;
-	for (w = hwr_numspringwalls; w > 0; )
-	{
-		--w;
-		if ((hwr_springrejects[w].kind & HWR_SPRINGKIND_THICK)
-			&& !HWR_SpringQuickReject(HWR_SpringRejectInfo(w), &view) && HWR_SpringWallApplies(w, &view))
-		{
-			farthestthick = w;
-			break;
-		}
-	}
-	if (probe)
-		I_OutputMsg("Spring probe: type=%d at (%.1f,%.1f,%.1f) gz=%.1f gzt=%.1f quad=(%.1f,%.1f,%.1f)(%.1f,%.1f,%.1f)(%.1f,%.1f,%.1f)(%.1f,%.1f,%.1f) depth=%.2f entries=%u farthestthick=%ld\n",
-			(int)spr->mobj->type, FIXED_TO_FLOAT(spr->mobj->x), FIXED_TO_FLOAT(spr->mobj->y), FIXED_TO_FLOAT(spr->mobj->z), spr->gz, spr->gzt,
-			quad[0].x, quad[0].z, quad[0].y, quad[1].x, quad[1].z, quad[1].y, quad[2].x, quad[2].z, quad[2].y, quad[3].x, quad[3].z, quad[3].y,
-			view.depth, (unsigned)hwr_numspringwalls, farthestthick == SIZE_MAX ? -1L : (long)farthestthick);
-	for (w = 0; w < hwr_numspringwalls && count && count < HWR_SPRINGMAXPIECES; w++)
-	{
-		const hwr_springplane_t *planes;
-		INT32 edges, e;
-		size_t nextcount = 0;
-		boolean subtracted = (hwr_springrejects[w].kind & HWR_SPRINGKIND_THICK) ? (farthestthick != SIZE_MAX && w <= farthestthick)
-			: !HWR_SpringQuickReject(HWR_SpringRejectInfo(w), &view) && HWR_SpringWallApplies(w, &view), cut = false;
-		if (!subtracted || !(edges = HWR_SpringEdges(w, &planes)))
-		{
-			if (probe && HWR_SpringProbeOverlaps(w, &view))
-				HWR_SpringProbeEntry(w, &hwr_springwalls[w], HWR_SpringWallApplies(w, &view), subtracted, false);
-			continue;
-		}
-		// A silhouette that misses every piece would copy them all, unchanged, into the other buffer: each was stored
-		// by HWR_SpringAppend under this camera, which keeps it again. So the buffers stay as they are.
-		for (i = 0; i < count; i++)
-			if (!HWR_SpringSeparated(planes, edges, hwr_springpieces[buffer][i].v))
-				break;
-		if (i < count)
-		{
-			for (i = 0; i < count; i++)
-			{
-				const FOutVector *tri = hwr_springpieces[buffer][i].v;
-				FOutVector inside[HWR_SPRINGMAXCLIP], clipped[HWR_SPRINGMAXCLIP], outside[HWR_SPRINGMAXCLIP];
-				size_t mark = nextcount;
-				INT32 n = 3;
-				boolean overflow = false;
-				// A separating edge rejects this entire silhouette without splitting.
-				const boolean touched = !HWR_SpringSeparated(planes, edges, tri);
-				if (touched)
-				{
-					cut = true;
-					memcpy(inside, tri, sizeof(FOutVector) * 3);
-					for (e = 0; e < edges && n >= 3; e++)
-					{
-						INT32 out = HWR_SpringHalfPlane(inside, n, outside, HWR_SPRINGMAXCLIP, &planes[e], false);
-						if (out < 0)
-						{
-							overflow = true;
-							break;
-						}
-						HWR_SpringAppend(1 - buffer, &nextcount, outside, out);
-						n = HWR_SpringHalfPlane(inside, n, clipped, HWR_SPRINGMAXCLIP, &planes[e], true);
-						if (n < 0)
-						{
-							overflow = true;
-							break;
-						}
-						memcpy(inside, clipped, sizeof(FOutVector) * n);
-					}
-				}
-				if (touched && !overflow && e == edges && n >= 3)
-					changed = true; // The parts outside the silhouette were kept above.
-				else
-				{
-					nextcount = mark; // Missed the silhouette, or its cuts outgrew the buffers: keep the triangle whole.
-					HWR_SpringAppend(1 - buffer, &nextcount, tri, 3);
-				}
-			}
-			buffer = 1 - buffer;
-			count = nextcount;
-		}
-		if (count > hwr_springpeakpieces)
-			hwr_springpeakpieces = count;
-#ifdef HAVE_VIBERANT
-		if (mask && cut && hwr_numspringmasks < HWR_SPRINGMAXMASKS
-			&& VibeRant_DrawSpringMask(hwr_springwalls[w].v, hwr_springwalls[w].numverts, true))
-			hwr_springmasks[hwr_numspringmasks++] = w;
-#endif
-		if (probe && (cut || HWR_SpringProbeOverlaps(w, &view)))
-			HWR_SpringProbeEntry(w, &hwr_springwalls[w], (hwr_springcache[w].kind & HWR_SPRINGKIND_THICK)
-				? HWR_SpringWallApplies(w, &view) : true, true, cut);
-	}
-	if (probe)
-	{
-		double left = 0;
-		if (!changed)
-			left = HWR_SpringScreenArea(quad, 4);
-		else
-			for (i = 0; i < count; i++)
-				left += HWR_SpringScreenArea(hwr_springpieces[buffer][i].v, 3);
-		I_OutputMsg("Spring result: pieces=%u changed=%d stopped=%d area=%.6f of %.6f\n", (unsigned)(changed ? count : 1),
-			(int)changed, (int)(count >= HWR_SPRINGMAXPIECES), left, HWR_SpringScreenArea(quad, 4));
-	}
-	*piecebuffer = buffer;
-	*piececount = count;
-	return changed;
-}
-
-static void HWR_DrawSpringPolygon(FSurfaceInfo *surf, FOutVector *quad,
-	FBITFIELD flags, INT32 shader, gl_vissprite_t *spr)
-{
-	size_t i, count;
-	INT32 buffer;
 #ifdef HAVE_VIBERANT
 	if (HWR_VibeRant() && spr->rollgeometry)
 	{
 		HWR_RollSurface(surf, spr);
 		flags |= PF_RollSprite;
 	}
+#else
+	(void)spr;
 #endif
-	if (!HWR_SpringSubtract(quad, quad, flags, spr, false, &buffer, &count))
-		HWR_ProcessPolygon(surf, quad, 4, flags, shader, false);
-	else
-		for (i = 0; i < count; i++)
-			HWR_ProcessPolygon(surf, hwr_springpieces[buffer][i].v, 3, flags, shader, false);
-}
-
-// End [ZE] spring silhouette geometry.
-#ifdef _UWP
-static boolean hwr_springprobearmed; // gr_springprobe was requested; the next main view logs its springs
-#endif
-
-// Records the plane of a 3D floor that HWR_Subsector is about to draw for this subsector. A polygon with more
-// corners than a record holds is fanned into several that share its first corner.
-static void HWR_AddSpringFOFPlane(const extrasubsector_t *xsub, const ffloor_t *rover, boolean isceiling)
-{
-	FOutVector piece[HWR_SPRINGMAXVERTS];
-	INT32 numpts, first, i, n;
-	if (!xsub->planepoly || (numpts = xsub->planepoly->numpts) < 3)
-		return;
-#define SPRINGPLANEVERT(out, pt) {\
-		fixed_t px = FLOAT_TO_FIXED((pt)->x), py = FLOAT_TO_FIXED((pt)->y);\
-		(out).x = (pt)->x; (out).z = (pt)->y; (out).s = (out).t = 0;\
-		(out).y = FIXED_TO_FLOAT(isceiling ? P_GetFFloorTopZAt(rover, px, py) : P_GetFFloorBottomZAt(rover, px, py));\
-	}
-	for (first = 1; first + 1 < numpts; first += HWR_SPRINGMAXVERTS - 2)
-	{
-		n = numpts - first < HWR_SPRINGMAXVERTS - 1 ? numpts - first : HWR_SPRINGMAXVERTS - 1;
-		SPRINGPLANEVERT(piece[0], &xsub->planepoly->pts[0]);
-		for (i = 0; i < n; i++)
-			SPRINGPLANEVERT(piece[1 + i], &xsub->planepoly->pts[first + i]);
-		HWR_AddSpringPlane(piece, 1 + n, rover);
-	}
-#undef SPRINGPLANEVERT
+	HWR_ProcessPolygon(surf, quad, 4, flags, shader, false);
 }
 
 // Render stats
@@ -3324,9 +2288,6 @@ static void HWR_ProcessSeg(void) // Sort of like GLWall::Process in GZDoom
 			wallVerts[0].y = FIXED_TO_FLOAT(worldhigh);
 			wallVerts[2].y = FIXED_TO_FLOAT(worldtopslope);
 			wallVerts[1].y = FIXED_TO_FLOAT(worldhighslope);
-			// [ZE]: Software clips springs to this upper wall's silhouette (SIL_TOP), as to a solid seg's:
-			// Metropolis's yellow bumper walls are upper walls above low back sectors, with springs behind them.
-			HWR_AddSpringWall(wallVerts, NULL);
 
 			{
 				FBITFIELD polyflags = PF_Masked;
@@ -3410,8 +2371,6 @@ static void HWR_ProcessSeg(void) // Sort of like GLWall::Process in GZDoom
 			wallVerts[0].y = FIXED_TO_FLOAT(worldbottom);
 			wallVerts[2].y = FIXED_TO_FLOAT(worldlowslope);
 			wallVerts[1].y = FIXED_TO_FLOAT(worldbottomslope);
-			// [ZE]: Software clips springs to this lower wall's silhouette (SIL_BOTTOM) too.
-			HWR_AddSpringWall(wallVerts, NULL);
 
 			{
 				FBITFIELD polyflags = PF_Masked;
@@ -3716,15 +2675,6 @@ static void HWR_ProcessSeg(void) // Sort of like GLWall::Process in GZDoom
 	}
 	else
 	{
-		// [ZE]: Software clips springs to this solid seg's silhouette.
-		if (gl_linedef->special != 41)
-		{
-			wallVerts[3].y = FIXED_TO_FLOAT(worldtop);
-			wallVerts[2].y = FIXED_TO_FLOAT(worldtopslope);
-			wallVerts[0].y = FIXED_TO_FLOAT(worldbottom);
-			wallVerts[1].y = FIXED_TO_FLOAT(worldbottomslope);
-			HWR_AddSpringWall(wallVerts, NULL);
-		}
 		// Single sided line... Deal only with the middletexture (if one exists)
 		gl_midtexture = R_GetTextureNum(gl_sidedef->midtexture);
 		if (gl_midtexture && gl_linedef->special != 41) // (Ignore horizon line for OGL)
@@ -4020,11 +2970,6 @@ static void HWR_ProcessSeg(void) // Sort of like GLWall::Process in GZDoom
 						}
 					}
 
-					// [ZE]: Opaque solid FOF silhouette before lighting splits.
-					// Masked holes retain ordinary depth-tested behavior.
-					if (!(grTex->mipmap.flags & TF_TRANSPARENT))
-						HWR_AddSpringWall(wallVerts, rover);
-
 					if (gl_frontsector->numlights)
 						HWR_SplitWall(gl_frontsector, wallVerts, texnum, basetexnum, &Surf, rover->fofflags, rover, blendmode);
 					else
@@ -4163,11 +3108,6 @@ static void HWR_ProcessSeg(void) // Sort of like GLWall::Process in GZDoom
 							Surf.PolyColor.s.alpha = max(0, min(rover->alpha, 255));
 						}
 					}
-
-					// [ZE]: Opaque solid FOF silhouette before lighting splits.
-					// Masked holes retain ordinary depth-tested behavior.
-					if (!(grTex->mipmap.flags & TF_TRANSPARENT))
-						HWR_AddSpringWall(wallVerts, rover);
 
 					if (gl_backsector->numlights)
 						HWR_SplitWall(gl_backsector, wallVerts, texnum, basetexnum, &Surf, rover->fofflags, rover, blendmode);
@@ -5263,7 +4203,6 @@ static void HWR_Subsector(size_t num)
 				}
 				else
 				{
-					HWR_AddSpringFOFPlane(&extrasubsectors[num], rover, false); // [ZE]
 					HWR_GetLevelFlat(&levelflats[*rover->bottompic], R_NoEncore(gl_frontsector, &levelflats[*rover->bottompic], false));
 					light = R_GetPlaneLight(gl_frontsector, centerHeight, dup_viewz < cullHeight ? true : false);
 					HWR_RenderPlane(sub, &extrasubsectors[num], false, *rover->bottomheight, HWR_RippleBlend(gl_frontsector, rover, false) | PF_Occlude, *gl_frontsector->lightlist[light].lightlevel, &levelflats[*rover->bottompic],
@@ -5315,7 +4254,6 @@ static void HWR_Subsector(size_t num)
 				}
 				else
 				{
-					HWR_AddSpringFOFPlane(&extrasubsectors[num], rover, true); // [ZE]
 					HWR_GetLevelFlat(&levelflats[*rover->toppic], R_NoEncore(gl_frontsector, &levelflats[*rover->toppic], true));
 					light = R_GetPlaneLight(gl_frontsector, centerHeight, dup_viewz < cullHeight ? true : false);
 					HWR_RenderPlane(sub, &extrasubsectors[num], true, *rover->topheight, HWR_RippleBlend(gl_frontsector, rover, true) | PF_Occlude, *gl_frontsector->lightlist[light].lightlevel, &levelflats[*rover->toppic],
@@ -6166,7 +5104,7 @@ static void HWR_SplitSprite(gl_vissprite_t *spr)
 		// [ZE]: A sloped light boundary can cross the sprite diagonally: above its top at one end, inside it at
 		// the other. That end's slice would otherwise have its bottom over its top, a bow-tie whose inverted
 		// half pokes out, with texture coordinates past the patch (one-pixel dashes of its edge color on
-		// Metropolis's bumpers, over the 3D floor planes that hide the springs). The slice ends there instead.
+		// Metropolis's bumpers). The slice ends there instead.
 		if (bot > top)
 			bot = top;
 		if (endbot > endtop)
@@ -6211,8 +5149,7 @@ static void HWR_SplitSprite(gl_vissprite_t *spr)
 
 		Surf.PolyColor.s.alpha = alpha;
 
-		// [ZE]: Route the split piece through wall clipping so springs stay hidden inside walls.
-		HWR_DrawSpringPolygon(&Surf, wallVerts, blend|PF_Modulated, shader, spr);
+		HWR_ProcessSpritePolygon(&Surf, wallVerts, blend|PF_Modulated, shader, spr); // [ZE]: Rolled sprites
 
 		top = bot;
 		endtop = endbot;
@@ -6239,8 +5176,7 @@ static void HWR_SplitSprite(gl_vissprite_t *spr)
 
 	Surf.PolyColor.s.alpha = alpha;
 
-	// [ZE]: Apply spring wall clipping to the last piece as well.
-	HWR_DrawSpringPolygon(&Surf, wallVerts, blend|PF_Modulated, shader, spr);
+	HWR_ProcessSpritePolygon(&Surf, wallVerts, blend|PF_Modulated, shader, spr); // [ZE]: Rolled sprites
 }
 
 static void HWR_DrawBoundingBox(gl_vissprite_t *vis)
@@ -6719,8 +5655,7 @@ static void HWR_DrawSprite(gl_vissprite_t *spr)
 			blend |= PF_ColorMapped;
 		}
 
-		// [ZE]: Clip the unsplit sprite against recorded walls when drawing a spring.
-		HWR_DrawSpringPolygon(&Surf, wallVerts, blend|PF_Modulated, shader, spr);
+		HWR_ProcessSpritePolygon(&Surf, wallVerts, blend|PF_Modulated, shader, spr); // [ZE]: Rolled sprites
 	}
 }
 
@@ -7148,7 +6083,7 @@ size_t *sortindex;
 // [ZE]: Upstream allocated the draw nodes, their index, and the transparent sprite pass's three arrays at the start of every
 // view pass and freed them at its end. They are kept between passes now, each with the capacity of its allocation, and
 // grown when a pass needs more. The zone frees them with the level, which clears the pointer, so a null pointer means the
-// capacity is stale (the same rule as hwr_springwalls). A pass clears the part it uses where upstream's Z_Calloc cleared it.
+// capacity is stale. A pass clears the part it uses where upstream's Z_Calloc cleared it.
 static size_t hwr_sortnodecapacity, hwr_sortindexcapacity;
 static size_t hwr_transboundscapacity, hwr_transobjectscapacity, hwr_transmergedcapacity;
 
@@ -7740,89 +6675,6 @@ static void HWR_DrawSpriteShadow(gl_vissprite_t *spr, boolean *skipshadow)
 	}
 }
 
-// How a spring's 3D model is to be drawn, from what Software leaves of the spring's sprite.
-enum
-{
-	HWR_SPRINGMODEL_WHOLE, // not a spring, or nothing is drawn over its sprite
-	HWR_SPRINGMODEL_HIDDEN, // nothing of its sprite is left
-	HWR_SPRINGMODEL_MASKED, // part of its sprite is left: the sides drawn over it are marked in the stencil buffer
-};
-
-// Software has no models, and hides a spring inside a wall by clipping its sprite (see above). A model there would
-// show wherever it pokes through the wall, as the tips of the springs in Metropolis's bumpers did. So a spring's model
-// follows its sprite: hidden when nothing of the sprite is left, and otherwise hidden behind the same silhouettes that
-// cut the sprite. VibeRant marks those silhouettes in the stencil buffer; elsewhere a partly hidden spring's model is
-// drawn whole.
-static INT32 HWR_SpringModelBegin(gl_vissprite_t *spr)
-{
-	FOutVector quad[4];
-	size_t count;
-	INT32 buffer;
-	FBITFIELD flags = 0;
-	if (!hwr_numspringwalls || spr->precip || !spr->mobj || !(spr->mobj->flags & MF_SPRING) || R_ThingIsFloorSprite(spr->mobj))
-		return HWR_SPRINGMODEL_WHOLE;
-	if (cv_debugrender_spriteclip.value || (spr->mobj->renderflags & RF_ALWAYSONTOP))
-		flags |= PF_NoDepthTest; // as HWR_DrawSprite does for the sprite
-	HWR_SpriteVertices(spr, quad);
-	if (!HWR_SpringSubtract(quad, quad, flags, spr, false, &buffer, &count))
-		return HWR_SPRINGMODEL_WHOLE;
-	if (!count)
-		return HWR_SPRINGMODEL_HIDDEN;
-#ifdef HAVE_VIBERANT
-	if (HWR_VibeRant())
-	{
-		// A model can be wider and taller than its sprite: mark what cuts an area twice the sprite's size.
-		FOutVector area[4];
-		float x = 0, y = 0, z = 0;
-		INT32 i;
-		for (i = 0; i < 4; i++)
-		{
-			x += quad[i].x / 4; y += quad[i].y / 4; z += quad[i].z / 4;
-		}
-		for (i = 0; i < 4; i++)
-		{
-			area[i] = quad[i];
-			area[i].x = x + (quad[i].x - x) * 2; area[i].y = y + (quad[i].y - y) * 2; area[i].z = z + (quad[i].z - z) * 2;
-		}
-		hwr_numspringmasks = 0;
-		HWR_SpringSubtract(quad, area, flags, spr, true, &buffer, &count);
-		if (hwr_numspringmasks)
-		{
-			VibeRant_UseSpringMask(true, hwr_portallevel);
-			return HWR_SPRINGMODEL_MASKED;
-		}
-	}
-#endif
-	return HWR_SPRINGMODEL_WHOLE;
-}
-
-static void HWR_SpringModelEnd(INT32 drawn)
-{
-#ifdef HAVE_VIBERANT
-	size_t i;
-	if (drawn != HWR_SPRINGMODEL_MASKED)
-		return;
-	VibeRant_UseSpringMask(false, hwr_portallevel);
-	for (i = 0; i < hwr_numspringmasks; i++)
-		VibeRant_DrawSpringMask(hwr_springwalls[hwr_springmasks[i]].v, hwr_springwalls[hwr_springmasks[i]].numverts, false);
-	hwr_numspringmasks = 0;
-#else
-	(void)drawn;
-#endif
-}
-
-// Draws a sprite's 3D model, following the sprite where Software hides a spring. False if there is no model to draw.
-static boolean HWR_DrawSpringModel(gl_vissprite_t *spr)
-{
-	const INT32 spring = HWR_SpringModelBegin(spr);
-	boolean drawn;
-	if (spring == HWR_SPRINGMODEL_HIDDEN)
-		return true;
-	drawn = HWR_DrawModel(spr);
-	HWR_SpringModelEnd(spring);
-	return drawn;
-}
-
 static void HWR_DrawVisSprite(gl_vissprite_t *spr)
 {
 	if (spr->bbox)
@@ -7841,7 +6693,7 @@ static void HWR_DrawVisSprite(gl_vissprite_t *spr)
 				HWR_DrawSprite(spr);
 			else
 			{
-				if (!HWR_DrawSpringModel(spr))
+				if (!HWR_DrawModel(spr))
 					HWR_DrawSprite(spr);
 			}
 		}
@@ -7851,7 +6703,7 @@ static void HWR_DrawVisSprite(gl_vissprite_t *spr)
 				HWR_DrawSprite(spr);
 			else
 			{
-				if (!HWR_DrawSpringModel(spr))
+				if (!HWR_DrawModel(spr))
 					HWR_DrawSprite(spr);
 			}
 		}
@@ -7873,6 +6725,64 @@ static void HWR_DrawSprites(void)
 	}
 	HWR_EndSpriteDraw();
 }
+
+// [ZE]: Software hides some springs completely, and maps rely on it: Metropolis's yellow bumper strips and Mega
+// Collision Chaos's barrier blocks are built from springs set inside solid. Software gets there by clipping a sprite
+// against the silhouette of the walls and 3D floors it is drawn behind, which depends on where the camera is. This is
+// the same decision made without the camera: a spring whose body is wholly inside solid, at its position or at the
+// point where its sprite is drawn, is not drawn at all (no sprite, no model, no drop shadow). Every other spring is
+// drawn like any other sprite or model, with the ordinary depth test and nothing else. A horizontal spring's sprite
+// is drawn one radius behind its position (the end of P_SetupSpawnedMapThing), which is why the second point is
+// tested: a bumper's springs can stand in the open while their sprites are inside it. Only game state is read.
+// The spring's heights are the last tic's and a moving floor's are the frame's (interpolated), so a spring that exactly
+// fills a moving 3D floor can be judged against heights a fraction of a tic apart.
+
+// Software draws neither a fog 3D floor nor a see-through one over a sprite as a solid.
+static boolean HWR_SpringSeeThrough(const ffloor_t *fof)
+{
+	return fof && ((fof->fofflags & FOF_FOG)
+		|| ((fof->fofflags & FOF_TRANSLUCENT) && (fof->alpha < 256 || fof->blend)));
+}
+
+// Whether the thing's body, the heights from its z to its top, is wholly under the floor, wholly over the ceiling, or
+// wholly inside one opaque 3D floor of the sector that isn't water, at (x, y).
+static boolean HWR_SpringBodyInSolid(const mobj_t *thing, const sector_t *sector, fixed_t x, fixed_t y)
+{
+	const fixed_t top = thing->z + thing->height;
+	const ffloor_t *rover;
+
+	if (top <= P_GetSectorFloorZAt(sector, x, y) || thing->z >= P_GetSectorCeilingZAt(sector, x, y))
+		return true;
+
+	for (rover = sector->ffloors; rover; rover = rover->next)
+	{
+		// Water is no solid even when it is opaque: a camera in it sees what stands in it.
+		if (!(rover->fofflags & FOF_EXISTS) || !(rover->fofflags & FOF_RENDERSIDES)
+			|| !(rover->fofflags & FOF_RENDERPLANES) || (rover->fofflags & FOF_SWIMMABLE) || HWR_SpringSeeThrough(rover))
+			continue;
+		if (thing->z >= P_GetFFloorBottomZAt(rover, x, y) && top <= P_GetFFloorTopZAt(rover, x, y))
+			return true;
+	}
+	return false;
+}
+
+// Whether a thing is a spring that is not to be drawn. RF_ALWAYSONTOP things, and every spring while
+// cv_debugrender_spriteclip is on, are drawn without the depth test, so they stay.
+static boolean HWR_SpringHidden(const mobj_t *thing)
+{
+	if (!(thing->flags & MF_SPRING) || !thing->subsector
+		|| (thing->renderflags & RF_ALWAYSONTOP) || cv_debugrender_spriteclip.value)
+		return false;
+	if (HWR_SpringBodyInSolid(thing, thing->subsector->sector, thing->x, thing->y))
+		return true;
+	if (thing->sprxoff || thing->spryoff)
+	{
+		const fixed_t x = thing->x + thing->sprxoff, y = thing->y + thing->spryoff;
+		return HWR_SpringBodyInSolid(thing, R_PointInSubsector(x, y)->sector, x, y);
+	}
+	return false;
+}
+// End [ZE] spring hiding.
 
 // --------------------------------------------------------------------------
 // HWR_AddSprites
@@ -7913,7 +6823,8 @@ static void HWR_AddSprites(sector_t *sec)
 
 		if (R_ThingWithinDist(thing, limit_dist))
 		{
-			if (R_ThingVisible(thing))
+			// [ZE]: A spring inside solid is not drawn (see above). Its hitbox still is, for the hitbox view.
+			if (R_ThingVisible(thing) && !HWR_SpringHidden(thing))
 			{
 				HWR_ProjectSprite(thing);
 			}
@@ -8512,9 +7423,6 @@ static void HWR_ProjectSprite(mobj_t *thing)
 	vis->z1 = z1;
 	vis->z2 = z2;
 
-	// [ZE]: Save the interpolated horizontal origin for spring wall clipping.
-	vis->gx = FIXED_TO_FLOAT(interp.x);
-	vis->gy = FIXED_TO_FLOAT(interp.y);
 	vis->tz = tz; // Keep tz for the simple sprite sorting that happens
 	vis->tracertz = tracertz;
 
@@ -9377,21 +8285,6 @@ static void HWR_RenderViewPass(player_t *player, boolean drawSkyTexture, boolean
 #endif
 
 	HWR_ClearSprites();
-	hwr_numspringwalls = 0; // [UWP]: Separate skybox, portal and split-screen views.
-#ifdef _UWP
-	// The skybox pass and any portal passes come through here before the main view, and must not use up the probe.
-	hwr_springprobe = hwr_springprobearmed && viewssnum == 0 && !con_destlines && !gl_skyboxview && hwr_portallevel == 0;
-	if (hwr_springprobe)
-	{
-		hwr_springprobearmed = false;
-		hwr_springpeakpieces = 0;
-		I_OutputMsg("Spring probe camera: map=%d lt=%u camera=(%.2f,%.2f,%.2f) yaw=%.2f pitch=%.2f roll=%.2f fov=%.2f billboarding=%d\n",
-			gamemap, (unsigned)leveltime, FIXED_TO_FLOAT(viewx), FIXED_TO_FLOAT(viewy), FIXED_TO_FLOAT(viewz),
-			(double)viewangle*(360.0/4294967296.0), (double)(INT32)aimingangle*(360.0/4294967296.0),
-			(double)(INT32)viewroll*(360.0/4294967296.0), FIXED_TO_FLOAT(R_FOV(viewssnum)+player->fovadd),
-			cv_glspritebillboarding.value);
-	}
-#endif
 
 	drawcount = 0;
 
@@ -9478,15 +8371,6 @@ static void HWR_RenderViewPass(player_t *player, boolean drawSkyTexture, boolean
 	{
 		ps_hw_spritedrawtime = I_GetPreciseTime() - ps_hw_spritedrawtime;
 	}
-// [UWP]: Log the spring clipping probe totals on Xbox and end the capture for the frame.
-#ifdef _UWP
-	if (hwr_springprobe)
-	{
-		I_OutputMsg("Spring probe end: map=%d lt=%u entries=%u peak pieces=%u of %d\n", gamemap, (unsigned)leveltime,
-			(unsigned)hwr_numspringwalls, (unsigned)hwr_springpeakpieces, HWR_SPRINGMAXPIECES);
-		hwr_springprobe = false;
-	}
-#endif
 
 #ifdef NEWCORONAS
 	//Hurdler: they must be drawn before translucent planes, what about gl fog?
@@ -9911,21 +8795,6 @@ static void HWR_SurfaceProbe_f(void)
 }
 #endif
 
-#ifdef _UWP
-// [UWP]: gr_springprobe logs, for the next world frame, how Software's rules clip each spring: its quad, the 3D floor
-// entries sharing its screen area with whether each applies and was subtracted, every entry that cut it, and the area left.
-static void HWR_SpringProbe_f(void)
-{
-	if (rendermode != render_opengl || gamestate != GS_LEVEL)
-	{
-		CONS_Printf("The spring probe requires hardware rendering in a level.\n");
-		return;
-	}
-	hwr_springprobearmed = true;
-	CONS_Printf("Spring probe armed. Close the console to log the next world frame's springs as 'Spring' lines.\n");
-}
-#endif
-
 //added by Hurdler: console varibale that are saved
 void HWR_AddCommands(void)
 {
@@ -9939,14 +8808,11 @@ void HWR_AddSessionCommands(void)
 {
 	if (gl_sessioncommandsadded)
 		return;
-// [ZE]: Register texture atlas controls and surface probes when the driver is available, plus the Xbox spring probe.
+// [ZE]: Register texture atlas controls and surface probes when the driver is available.
 #ifdef HAVE_VIBERANT
 	CV_RegisterVar(&cv_grtextureatlas);
 	CV_RegisterVar(&cv_grdriverthread); // [ZE]: VibeRant D3D worker
 	COM_AddCommand("gr_surfaceprobe", HWR_SurfaceProbe_f);
-#endif
-#ifdef _UWP
-	COM_AddCommand("gr_springprobe", HWR_SpringProbe_f);
 #endif
 	// Kept in case we ever need this again.
 	gl_sessioncommandsadded = true;

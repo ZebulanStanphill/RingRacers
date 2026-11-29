@@ -52,7 +52,7 @@ constexpr size_t kQueueBytes = 16 * 1024 * 1024;
 // queue one at a time, and the thread drew each sooner than the next came. It then slept, and the main thread paid a
 // system call to wake it for nearly every one of them: about 2% of the 3D view on an Xbox One X. Looking for 200
 // microseconds removed a third of that (the wake-ups for a sprite's texture, a few microseconds after its shader);
-// the rest follow longer gaps, such as a spring's clipping. In the sessions measured, Windows ran the thread alone on
+// the rest follow longer gaps between two draws. In the sessions measured, Windows ran the thread alone on
 // a processor there, so looking longer takes nothing from the main thread. While it looks, it keeps reading the queue's
 // position, so it relies on sharing the main thread's L2 cache (I_UWPKeepDriverThreadOffSystemCache): in a session
 // where Windows ran it on the other cluster, queuing each command cost the main thread more than the wake-ups saved.
@@ -615,7 +615,6 @@ QUEUE_DRIVER(DrawScreenFinalTexture, (int w, int h), (w, h))
 QUEUE_DRIVER(SetPortalStencil, (INT32 level), (level))
 QUEUE_DRIVER(ResetPortalDepth, (INT32 level), (level))
 QUEUE_DRIVER(FillVoid, (), ())
-QUEUE_DRIVER(UseSpringMask, (boolean on, INT32 level), (on, level))
 #undef QUEUE_DRIVER
 
 namespace
@@ -925,18 +924,6 @@ boolean VibeRant_DrawPortalAperture(const FOutVector *vertices, INT32 level, boo
 		return impl::VibeRant_DrawPortalAperture(vertices, level, restore);
 	const std::array<FOutVector, 4> copy{vertices[0], vertices[1], vertices[2], vertices[3]};
 	Enqueue([=] { impl::VibeRant_DrawPortalAperture(copy.data(), level, restore); });
-	return true;
-}
-
-boolean VibeRant_DrawSpringMask(const FOutVector *vertices, INT32 count, boolean set)
-{
-	if (!Queued())
-		return impl::VibeRant_DrawSpringMask(vertices, count, set);
-	std::array<FOutVector, 32> copy{};
-	if (count < 3 || static_cast<size_t>(count) > copy.size())
-		return false;
-	std::copy_n(vertices, count, copy.begin());
-	Enqueue([=] { impl::VibeRant_DrawSpringMask(copy.data(), count, set); });
 	return true;
 }
 

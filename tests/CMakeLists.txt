@@ -19,7 +19,7 @@ file(GLOB templates CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/templates/*.i
 file(GLOB_RECURSE smoke_sources CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/addons/shader-smoke/source/*")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     ${smoke_sources} addons/shader-smoke/build.py addons/shader-smoke/D_ShaderSmoke_v1.pk3
-    ${templates} fixtures/sprite-rotation-baseline.c fixtures/spring-clip-reference.inc source.py generate.py title_replay.py title_fixture.py title-shifts.ignorelist fixtures/title-map.json fixtures/title-znodes.bin fixtures/rhi_glsl_fragment_postimg.glsl fixtures/water-palace-horizons.json fixtures/water-palace-water.json
+    ${templates} fixtures/sprite-rotation-baseline.c source.py generate.py title_replay.py title_fixture.py title-shifts.ignorelist fixtures/title-map.json fixtures/title-znodes.bin fixtures/rhi_glsl_fragment_postimg.glsl fixtures/water-palace-horizons.json fixtures/water-palace-water.json
     fixtures/block-lines-baseline.c fixtures/batch-sort-baseline.c fixtures/batch-pass-baseline.c fixtures/sprite-sort-baseline.c fixtures/pathfind-baseline.c
     fixtures/thing-check-order-baseline.inc fixtures/thing-walk-baseline.c fixtures/node-walk-baseline.inc
     "${RR_SOURCE_DIR}/src/p_setup.cpp"
@@ -215,7 +215,7 @@ regression(slope_light slope_light HWRENDER)
 regression(wall_light_steps wall_light_steps HWRENDER)
 regression(sprite_brightmap sprite_brightmap _UWP HWRENDER HWPRECIP)
 regression(encore_brightmap encore_brightmap _UWP HWRENDER)
-regression(spring_clip spring_clip _UWP HWRENDER)
+regression(spring_hidden spring_hidden HWRENDER)
 regression(splat_clear splat_clear HWRENDER)
 regression(title_lightlist title_lightlist _UWP HWRENDER)
 if(RR_SANITIZERS)

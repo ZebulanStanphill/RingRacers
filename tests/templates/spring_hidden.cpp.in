@@ -1,0 +1,475 @@
+// Which springs the hardware renderer leaves out (src/hardware/hw_main.c). Software hides a spring completely when it
+// sits inside a wall, and maps build bumpers on that (Metropolis's yellow strips, Mega Collision Chaos's barrier
+// blocks). The hardware renderer makes the same decision from the level alone: a spring whose body is wholly inside
+// solid, at its position or at the point where its sprite is drawn, is not drawn, and every other spring is. The
+// production functions HWR_SpringSeeThrough, HWR_SpringBodyInSolid, and HWR_SpringHidden run here, against small
+// stubbed sectors, and each case below is a separate named check. The negative controls are copies of the production
+// text with one piece changed; each must fail at least one check, or the checks aren't tight enough.
+//
+// A failed check prints its name and the program exits with 1, so a failing run neither aborts nor dumps core.
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <map>
+#include <string>
+#include <vector>
+#include "doomdef.h"
+#include "r_defs.h"
+#include "r_main.h"
+#include "p_mobj.h"
+#include "p_local.h"
+#include "p_slopes.h"
+
+consvar_t cv_debugrender_spriteclip{};
+
+// A plane of heights: base + (x in map units) * sx + (y in map units) * sy (sx and sy in fixed point, per map unit), so a stub can depend on both coordinates
+struct Plane { fixed_t base, sx, sy; };
+static fixed_t Height(const Plane &p, fixed_t x, fixed_t y)
+{
+    return p.base + (x / FRACUNIT) * p.sx + (y / FRACUNIT) * p.sy;
+}
+struct SectorModel { Plane floor, ceiling; };
+struct FloorModel { Plane bottom, top; };
+static std::map<const sector_t *, SectorModel> sectorModels;
+static std::map<const ffloor_t *, FloorModel> floorModels;
+
+fixed_t P_GetSectorFloorZAt(const sector_t *s, fixed_t x, fixed_t y) { return Height(sectorModels.at(s).floor, x, y); }
+fixed_t P_GetSectorCeilingZAt(const sector_t *s, fixed_t x, fixed_t y) { return Height(sectorModels.at(s).ceiling, x, y); }
+fixed_t P_GetFFloorTopZAt(const ffloor_t *f, fixed_t x, fixed_t y) { return Height(floorModels.at(f).top, x, y); }
+fixed_t P_GetFFloorBottomZAt(const ffloor_t *f, fixed_t x, fixed_t y) { return Height(floorModels.at(f).bottom, x, y); }
+
+// The subsector at the sprite's point, and how often production asked for one
+static int pointLookups;
+static std::function<subsector_t *(fixed_t, fixed_t)> locate;
+subsector_t *R_PointInSubsector(fixed_t x, fixed_t y)
+{
+    ++pointLookups;
+    if (!locate)
+    {
+        std::fprintf(stderr, "the rule looked up a subsector where the test gave none\n");
+        std::exit(1);
+    }
+    return locate(x, y);
+}
+
+// The production rule, and a copy of it for each negative control
+namespace production
+{
+@@RULE@@
+}
+namespace no_sprite_point
+{
+@@NO_SPRITE_POINT@@
+}
+namespace no_position_point
+{
+@@NO_POSITION_POINT@@
+}
+namespace sprite_point_not_offset
+{
+@@SPRITE_POINT_NOT_OFFSET@@
+}
+namespace sprite_point_in_position_sector
+{
+@@SPRITE_POINT_IN_POSITION_SECTOR@@
+}
+namespace floor_strict
+{
+@@FLOOR_STRICT@@
+}
+namespace ceiling_strict
+{
+@@CEILING_STRICT@@
+}
+namespace fof_top_strict
+{
+@@FOF_TOP_STRICT@@
+}
+namespace fof_bottom_strict
+{
+@@FOF_BOTTOM_STRICT@@
+}
+namespace floor_at_position
+{
+@@FLOOR_AT_POSITION@@
+}
+namespace ceiling_at_position
+{
+@@CEILING_AT_POSITION@@
+}
+namespace fof_top_at_position
+{
+@@FOF_TOP_AT_POSITION@@
+}
+namespace fof_bottom_at_position
+{
+@@FOF_BOTTOM_AT_POSITION@@
+}
+namespace lookup_at_position_x
+{
+@@LOOKUP_AT_POSITION_X@@
+}
+namespace lookup_at_position_y
+{
+@@LOOKUP_AT_POSITION_Y@@
+}
+namespace skipped_floor_stops
+{
+@@SKIPPED_FLOOR_STOPS@@
+}
+namespace water_solid
+{
+@@WATER_SOLID@@
+}
+namespace no_renderplanes
+{
+@@NO_RENDERPLANES@@
+}
+namespace no_rendersides
+{
+@@NO_RENDERSIDES@@
+}
+namespace no_exists
+{
+@@NO_EXISTS@@
+}
+namespace no_see_through
+{
+@@NO_SEE_THROUGH@@
+}
+namespace alpha_255_solid
+{
+@@ALPHA_255_SOLID@@
+}
+namespace blend_solid
+{
+@@BLEND_SOLID@@
+}
+namespace fog_solid
+{
+@@FOG_SOLID@@
+}
+namespace no_always_on_top
+{
+@@NO_ALWAYS_ON_TOP@@
+}
+namespace no_debug_spriteclip
+{
+@@NO_DEBUG_SPRITECLIP@@
+}
+namespace no_spring_flag
+{
+@@NO_SPRING_FLAG@@
+}
+namespace writes_mobj
+{
+@@WRITES_MOBJ@@
+}
+
+struct Impl
+{
+    const char *name;
+    boolean (*hidden)(const mobj_t *);
+    boolean (*seeThrough)(const ffloor_t *);
+    int failures;
+    std::string first;
+    Impl(const char *n, boolean (*h)(const mobj_t *), boolean (*t)(const ffloor_t *)) : name(n), hidden(h), seeThrough(t), failures(0) {}
+};
+
+#define IMPL(ns) Impl(#ns, ns::HWR_SpringHidden, ns::HWR_SpringSeeThrough)
+
+// The level: four sectors, each with a subsector, up to four 3D floors, and the spring
+static const fixed_t F = FRACUNIT;
+static sector_t secs[4];
+static subsector_t subs[4];
+static ffloor_t floors[4];
+static int numFloors;
+static mobj_t spring;
+
+static void Reset()
+{
+    std::memset(secs, 0, sizeof secs);
+    std::memset(subs, 0, sizeof subs);
+    std::memset(floors, 0, sizeof floors);
+    std::memset(&spring, 0, sizeof spring);
+    sectorModels.clear();
+    floorModels.clear();
+    numFloors = 0;
+    pointLookups = 0;
+    locate = nullptr;
+    cv_debugrender_spriteclip.value = 0;
+    for (int i = 0; i < 4; i++)
+    {
+        subs[i].sector = &secs[i];
+        // Open from 0 to 1000 map units
+        sectorModels[&secs[i]] = {{0, 0, 0}, {1000 * F, 0, 0}};
+    }
+    spring.flags = MF_SPRING;
+    spring.subsector = &subs[0];
+    spring.x = spring.y = 1000 * F;
+}
+
+static void SetSector(int i, Plane floor, Plane ceiling) { sectorModels[&secs[i]] = {floor, ceiling}; }
+static void Body(fixed_t z, fixed_t height) { spring.z = z; spring.height = height; }
+
+static const ffloortype_e solid = (ffloortype_e)(FOF_EXISTS | FOF_RENDERSIDES | FOF_RENDERPLANES);
+
+// Adds a 3D floor to a sector, in front of the ones already there, and gives it flat heights
+static ffloor_t *AddFloor(int sector, fixed_t bottom, fixed_t top, ffloortype_e flags = solid, INT32 alpha = 0, UINT8 blend = 0)
+{
+    ffloor_t *f = &floors[numFloors++];
+    f->fofflags = flags;
+    f->alpha = alpha;
+    f->blend = blend;
+    f->next = secs[sector].ffloors;
+    secs[sector].ffloors = f;
+    floorModels[f] = {{bottom, 0, 0}, {top, 0, 0}};
+    return f;
+}
+
+// Runs the rule on the current spring and compares the answer with what the owner's rule says; the spring and the
+// level must come out of the call byte for byte as they went in.
+static void Expect(Impl &impl, const char *name, bool expectHidden)
+{
+    const mobj_t springBefore = spring;
+    sector_t secsBefore[4];
+    ffloor_t floorsBefore[4];
+    std::memcpy(secsBefore, secs, sizeof secs);
+    std::memcpy(floorsBefore, floors, sizeof floors);
+
+    const bool hidden = impl.hidden(&spring) != 0;
+    std::string problem;
+    if (hidden != expectHidden)
+        problem = std::string("expected the spring to be ") + (expectHidden ? "hidden" : "drawn") + ", it was " + (hidden ? "hidden" : "drawn");
+    if (std::memcmp(&springBefore, &spring, sizeof spring))
+        problem += (problem.empty() ? "" : "; ") + std::string("the rule wrote the spring");
+    if (std::memcmp(secsBefore, secs, sizeof secs) || std::memcmp(floorsBefore, floors, sizeof floors))
+        problem += (problem.empty() ? "" : "; ") + std::string("the rule wrote a sector or a 3D floor");
+    if (problem.empty())
+        return;
+    if (!impl.failures++)
+        impl.first = std::string(name) + ": " + problem;
+    if (impl.name == std::string("production"))
+        std::fprintf(stderr, "FAIL %s: %s\n", name, problem.c_str());
+}
+
+static void Check(Impl &impl, const char *name, bool right)
+{
+    if (right)
+        return;
+    if (!impl.failures++)
+        impl.first = name;
+    if (impl.name == std::string("production"))
+        std::fprintf(stderr, "FAIL %s\n", name);
+}
+
+static void ExpectLookups(Impl &impl, const char *name, int expected)
+{
+    if (pointLookups == expected)
+        return;
+    if (!impl.failures++)
+        impl.first = std::string(name) + ": the sprite's point was looked up " + std::to_string(pointLookups) + " times, not " + std::to_string(expected);
+    if (impl.name == std::string("production"))
+        std::fprintf(stderr, "FAIL %s: looked up %d times, expected %d\n", name, pointLookups, expected);
+}
+
+// Where the sprite point lands: the sprite is drawn at (x + sprxoff, y + spryoff), and a row of secs lies along x,
+// one for each 1000 map units from the 1000 the spring stands at
+static subsector_t *OwnSubsector(fixed_t, fixed_t) { return &subs[0]; }
+static void LocateByX()
+{
+    locate = [](fixed_t x, fixed_t) -> subsector_t * { return &subs[(x / (1000 * F)) - 1]; };
+}
+// The same row laid along y
+static void LocateByY()
+{
+    locate = [](fixed_t, fixed_t y) -> subsector_t * { return &subs[(y / (1000 * F)) - 1]; };
+}
+
+static void Cases(Impl &impl)
+{
+    // Springs that are never hidden
+    Reset(); Body(-100 * F, 32 * F); spring.flags = 0;
+    Expect(impl, "not a spring: drawn even wholly under the floor", false);
+    Reset(); Body(-100 * F, 32 * F); spring.subsector = nullptr;
+    Expect(impl, "spring without a subsector: drawn", false);
+    Reset(); Body(0, 32 * F);
+    Expect(impl, "spring standing on an open floor: drawn (an ordinary spring is never hidden)", false);
+    Reset(); Body(300 * F, 32 * F);
+    Expect(impl, "spring in the middle of an open sector: drawn", false);
+
+    // A body only partly inside solid
+    Reset(); Body(-10 * F, 32 * F);
+    Expect(impl, "body crossing the floor: drawn", false);
+    Reset(); Body(990 * F, 32 * F);
+    Expect(impl, "body crossing the ceiling: drawn", false);
+    Reset(); AddFloor(0, 100 * F, 164 * F); Body(90 * F, 32 * F);
+    Expect(impl, "body crossing a 3D floor's bottom: drawn", false);
+    Reset(); AddFloor(0, 100 * F, 164 * F); Body(150 * F, 32 * F);
+    Expect(impl, "body crossing a 3D floor's top: drawn", false);
+    Reset(); AddFloor(0, 100 * F, 164 * F); Body(50 * F, 40 * F);
+    Expect(impl, "body wholly under a 3D floor: drawn", false);
+    Reset(); AddFloor(0, 100 * F, 164 * F); Body(300 * F, 32 * F);
+    Expect(impl, "body wholly over a 3D floor: drawn", false);
+
+    // Touching exactly, and one fixed-point unit away
+    Reset(); Body(-32 * F, 32 * F);
+    Expect(impl, "top exactly at the floor: hidden", true);
+    Reset(); Body(-32 * F + 1, 32 * F);
+    Expect(impl, "top one unit over the floor: drawn", false);
+    Reset(); Body(1000 * F, 32 * F);
+    Expect(impl, "z exactly at the ceiling: hidden", true);
+    Reset(); Body(1000 * F - 1, 32 * F);
+    Expect(impl, "z one unit under the ceiling: drawn", false);
+    Reset(); AddFloor(0, 100 * F, 164 * F); Body(100 * F, 64 * F);
+    Expect(impl, "body exactly filling a 3D floor: hidden", true);
+    Reset(); AddFloor(0, 100 * F, 164 * F); Body(100 * F - 1, 64 * F);
+    Expect(impl, "z one unit under a 3D floor's bottom: drawn", false);
+    Reset(); AddFloor(0, 100 * F, 164 * F); Body(100 * F, 64 * F + 1);
+    Expect(impl, "top one unit over a 3D floor's top: drawn", false);
+
+    // Inside a 3D floor, and what keeps a 3D floor from counting
+    Reset(); AddFloor(0, 100 * F, 164 * F); Body(110 * F, 32 * F);
+    Expect(impl, "wholly inside an opaque 3D floor: hidden", true);
+    Reset(); AddFloor(0, 100 * F, 164 * F, (ffloortype_e)(FOF_RENDERSIDES | FOF_RENDERPLANES)); Body(110 * F, 32 * F);
+    Expect(impl, "inside a 3D floor without FOF_EXISTS: drawn", false);
+    Reset(); AddFloor(0, 100 * F, 164 * F, (ffloortype_e)(FOF_EXISTS | FOF_RENDERPLANES)); Body(110 * F, 32 * F);
+    Expect(impl, "inside a 3D floor without FOF_RENDERSIDES: drawn", false);
+    Reset(); AddFloor(0, 100 * F, 164 * F, (ffloortype_e)(FOF_EXISTS | FOF_RENDERSIDES)); Body(110 * F, 32 * F);
+    Expect(impl, "inside a 3D floor without FOF_RENDERPLANES: drawn", false);
+    Reset(); AddFloor(0, 100 * F, 164 * F, (ffloortype_e)(solid | FOF_FOG)); Body(110 * F, 32 * F);
+    Expect(impl, "inside fog: drawn", false);
+    Reset(); AddFloor(0, 100 * F, 164 * F, (ffloortype_e)(solid | FOF_SWIMMABLE)); Body(110 * F, 32 * F);
+    Expect(impl, "inside opaque water: drawn (a camera in the water sees it)", false);
+    Reset(); AddFloor(0, 100 * F, 164 * F, (ffloortype_e)(solid | FOF_TRANSLUCENT), 255); Body(110 * F, 32 * F);
+    Expect(impl, "inside a translucent 3D floor with alpha 255: drawn", false);
+    Reset(); AddFloor(0, 100 * F, 164 * F, (ffloortype_e)(solid | FOF_TRANSLUCENT), 256, 1); Body(110 * F, 32 * F);
+    Expect(impl, "inside a translucent 3D floor with a blend: drawn", false);
+    Reset(); AddFloor(0, 100 * F, 164 * F, (ffloortype_e)(solid | FOF_TRANSLUCENT), 256, 0); Body(110 * F, 32 * F);
+    Expect(impl, "inside a 3D floor marked translucent at full alpha without a blend: hidden (Software draws it solid)", true);
+    Reset(); AddFloor(0, 300 * F, 364 * F); AddFloor(0, 100 * F, 164 * F); Body(110 * F, 32 * F);
+    Expect(impl, "the second of two 3D floors holds the body: hidden", true);
+    Reset(); AddFloor(0, 100 * F, 164 * F); AddFloor(0, 300 * F, 364 * F); Body(110 * F, 32 * F);
+    Expect(impl, "the first of two 3D floors holds the body: hidden", true);
+    Reset(); AddFloor(0, 100 * F, 164 * F, (ffloortype_e)(solid | FOF_FOG)); AddFloor(0, 300 * F, 364 * F); Body(110 * F, 32 * F);
+    Expect(impl, "a fog and a 3D floor elsewhere: drawn", false);
+    // AddFloor puts a floor in front of the earlier ones, so here the list is: one that doesn't count, then the solid one
+    Reset(); AddFloor(0, 100 * F, 164 * F); AddFloor(0, 100 * F, 164 * F, (ffloortype_e)(solid | FOF_FOG)); Body(110 * F, 32 * F);
+    Expect(impl, "a fog listed before the 3D floor that holds the body: hidden (a skipped floor doesn't end the search)", true);
+    Reset(); AddFloor(0, 100 * F, 164 * F); AddFloor(0, 100 * F, 164 * F, (ffloortype_e)(FOF_EXISTS | FOF_RENDERSIDES)); Body(110 * F, 32 * F);
+    Expect(impl, "a 3D floor without planes listed before the one that holds the body: hidden", true);
+    {
+        Reset();
+        const ffloor_t *fog = AddFloor(0, 0, F, (ffloortype_e)(solid | FOF_FOG));
+        const ffloor_t *clear = AddFloor(0, 0, F, (ffloortype_e)(solid | FOF_TRANSLUCENT), 255);
+        const ffloor_t *blended = AddFloor(0, 0, F, (ffloortype_e)(solid | FOF_TRANSLUCENT), 100, 2);
+        const ffloor_t *opaque = AddFloor(0, 0, F);
+        const bool right = impl.seeThrough(fog) && impl.seeThrough(clear) && impl.seeThrough(blended)
+            && !impl.seeThrough(opaque) && !impl.seeThrough(nullptr);
+        Check(impl, "HWR_SpringSeeThrough: fog and translucent floors see through; an opaque floor and no floor don't", right);
+    }
+
+    // Slopes: the heights depend on where they are asked. The spring stands at x = 10 map units, and its sprite is
+    // drawn 50 units further along the axis the sprite offset names.
+    Reset(); Body(0, 32 * F); spring.x = 10 * F; spring.y = 0; spring.sprxoff = 50 * F; locate = OwnSubsector;
+    SetSector(0, {0, F, 0}, {1000 * F, 0, 0}); // a floor that rises one unit for each unit along x: 10 at the position, 60 at the sprite point
+    Expect(impl, "sloped floor, under the body at the position and over it at the sprite point: hidden", true);
+    ExpectLookups(impl, "sloped floor with an offset", 1);
+    Reset(); Body(0, 32 * F); spring.x = 10 * F; spring.y = 0; locate = OwnSubsector;
+    SetSector(0, {0, F, 0}, {1000 * F, 0, 0});
+    Expect(impl, "sloped floor, under the body at the position, no sprite offset: drawn", false);
+    ExpectLookups(impl, "sloped floor without an offset", 0);
+    Reset(); Body(0, 32 * F); spring.x = 0; spring.y = 0; spring.spryoff = 50 * F; locate = OwnSubsector;
+    SetSector(0, {0, 0, F}, {1000 * F, 0, 0}); // a floor that rises along y: 0 at the position, 50 at the sprite point
+    Expect(impl, "floor sloped along y, the sprite point's y decides: hidden", true);
+    Reset(); Body(70 * F, 32 * F); spring.x = 10 * F; spring.y = 0; spring.sprxoff = 50 * F; locate = OwnSubsector;
+    floorModels[AddFloor(0, 0, 0)] = {{0, F, 0}, {64 * F, F, 0}}; // a sloped 3D floor: 10 to 74 at the position, 60 to 124 at the sprite point
+    Expect(impl, "sloped 3D floor, not around the body at the position and around it at the sprite point: hidden", true);
+    Reset(); Body(5 * F, 5 * F); spring.x = 10 * F; spring.y = 0; spring.sprxoff = 50 * F; locate = OwnSubsector;
+    floorModels[AddFloor(0, 0, 0)] = {{0, F, 0}, {64 * F, F, 0}};
+    Expect(impl, "sloped 3D floor, under the body at both points: drawn", false);
+    Reset(); Body(50 * F, 5 * F); spring.x = 10 * F; spring.y = 0; spring.sprxoff = 50 * F; locate = OwnSubsector;
+    floorModels[AddFloor(0, 0, 0)] = {{100 * F, -F, 0}, {900 * F, 0, 0}}; // a 3D floor whose bottom falls along x: 90 at the position, 40 at the sprite point
+    Expect(impl, "3D floor with a sloped bottom, over the body at the position and around it at the sprite point: hidden", true);
+    Reset(); Body(50 * F, 5 * F); spring.x = 10 * F; spring.y = 0; spring.sprxoff = 50 * F; locate = OwnSubsector;
+    SetSector(0, {0, 0, 0}, {100 * F, -F, 0}); // a ceiling that falls along x: 90 at the position, 40 at the sprite point
+    Expect(impl, "sloped ceiling, over the body at the position and under it at the sprite point: hidden", true);
+
+    // A horizontal spring (Metropolis): the position is in the open, the sprite is drawn one radius behind it
+    Reset(); Body(0, 32 * F); LocateByX(); spring.sprxoff = 1000 * F;
+    SetSector(1, {100 * F, 0, 0}, {1000 * F, 0, 0});
+    Expect(impl, "sprite point in a sector whose floor is over the body: hidden", true);
+    ExpectLookups(impl, "sprite point in a higher sector", 1);
+    Reset(); Body(0, 32 * F); LocateByX(); spring.sprxoff = 2000 * F;
+    AddFloor(2, -10 * F, 40 * F);
+    Expect(impl, "sprite point in a sector with an opaque 3D floor around the body (Mega Collision Chaos): hidden", true);
+    Reset(); Body(0, 32 * F); LocateByX(); spring.sprxoff = 3000 * F;
+    Expect(impl, "sprite point in another open sector: drawn", false);
+    ExpectLookups(impl, "sprite point in another open sector", 1);
+    Reset(); Body(0, 32 * F); LocateByY(); spring.spryoff = 1000 * F; // a spring that faces along y
+    SetSector(1, {100 * F, 0, 0}, {1000 * F, 0, 0});
+    Expect(impl, "only spryoff is set and the sprite point's y is in a sector whose floor is over the body: hidden", true);
+    ExpectLookups(impl, "only spryoff is set, sectors along y", 1);
+    Reset(); Body(0, 32 * F); LocateByX(); spring.spryoff = 1000 * F; // only y moves: the same sector row, so open
+    Expect(impl, "only spryoff is set and the sprite point is in the open: drawn", false);
+    ExpectLookups(impl, "only spryoff is set", 1);
+    Reset(); Body(0, 32 * F); LocateByX(); spring.sprxoff = 1000 * F; spring.subsector = &subs[3];
+    SetSector(1, {100 * F, 0, 0}, {1000 * F, 0, 0});
+    Expect(impl, "position in the open sector 3, sprite point under a higher floor: hidden", true);
+    Reset(); Body(0, 32 * F); LocateByX(); spring.sprxoff = 2000 * F;
+    SetSector(0, {100 * F, 0, 0}, {1000 * F, 0, 0}); // the position is under the body, the sprite point open
+    Expect(impl, "position inside solid and sprite point in the open: hidden", true);
+    Reset(); Body(-100 * F, 32 * F); locate = OwnSubsector;
+    Expect(impl, "no sprite offset, body under the floor: hidden", true);
+    ExpectLookups(impl, "no sprite offset", 0);
+    Reset(); Body(0, 32 * F);
+    Expect(impl, "no sprite offset, in the open: drawn", false);
+    ExpectLookups(impl, "no sprite offset in the open", 0);
+
+    // Springs the rule leaves alone even inside solid
+    Reset(); Body(-100 * F, 32 * F); spring.renderflags = RF_ALWAYSONTOP;
+    Expect(impl, "RF_ALWAYSONTOP spring inside solid: drawn", false);
+    Reset(); Body(-100 * F, 32 * F); cv_debugrender_spriteclip.value = 1;
+    Expect(impl, "cv_debugrender_spriteclip on, spring inside solid: drawn", false);
+    Reset(); Body(-100 * F, 32 * F); cv_debugrender_spriteclip.value = 0;
+    Expect(impl, "cv_debugrender_spriteclip off, spring inside solid: hidden", true);
+}
+
+int main()
+{
+    std::vector<Impl> controls = {
+        IMPL(no_sprite_point), IMPL(no_position_point), IMPL(sprite_point_not_offset), IMPL(sprite_point_in_position_sector),
+        IMPL(floor_strict), IMPL(ceiling_strict), IMPL(fof_top_strict), IMPL(fof_bottom_strict),
+        IMPL(floor_at_position), IMPL(ceiling_at_position), IMPL(fof_top_at_position), IMPL(fof_bottom_at_position),
+        IMPL(lookup_at_position_x), IMPL(lookup_at_position_y), IMPL(skipped_floor_stops), IMPL(no_renderplanes),
+        IMPL(water_solid),
+        IMPL(no_rendersides), IMPL(no_exists), IMPL(no_see_through), IMPL(alpha_255_solid), IMPL(blend_solid), IMPL(fog_solid),
+        IMPL(no_always_on_top), IMPL(no_debug_spriteclip), IMPL(no_spring_flag), IMPL(writes_mobj),
+    };
+    Impl rule = IMPL(production);
+
+    Cases(rule);
+    if (rule.failures)
+    {
+        std::fprintf(stderr, "the production rule failed %d checks; the first: %s\n", rule.failures, rule.first.c_str());
+        return 1;
+    }
+
+    int uncaught = 0;
+    for (Impl &control : controls)
+    {
+        Cases(control);
+        if (!control.failures)
+        {
+            std::fprintf(stderr, "negative control %s passed every check, so the checks don't pin that piece of the rule\n", control.name);
+            uncaught++;
+        }
+        else
+            std::printf("negative control %s fails: %s\n", control.name, control.first.c_str());
+    }
+    if (uncaught)
+        return 1;
+    std::printf("ok: the rule passes its checks and %zu negative controls fail them\n", controls.size());
+    return 0;
+}

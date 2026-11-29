@@ -807,85 +807,73 @@ def generate(engine, output):
             "\tHWR_GetMappedPatch(gpatch, spr->colormap);", after)
     render(templates / "sprite_brightmap.cpp.in", sprite_parts, output / "sprite_brightmap.cpp")
 
-    # Exercise the actual submission sites and endpoint recording, without
-    # duplicating the large sprite light-list and seg traversal dependencies.
-    split_sprite = hardware.function("HWR_SplitSprite")
-    draw_sprite = hardware.function("HWR_DrawSprite")
-    submission = "HWR_DrawSpringPolygon(&Surf, wallVerts, blend|PF_Modulated, shader, spr);"
-    if split_sprite.count(submission) != 2 or "HWR_ProcessPolygon(" in split_sprite:
-        raise ValueError("spring light-split sprite submissions bypass silhouette clipping")
-    if draw_sprite.count(submission) != 1:
-        raise ValueError("spring ordinary sprite submission bypasses silhouette clipping")
-    split_calls = []
-    split_code = split_sprite.split("\n", 1)[1]
-    split_offset = hardware.text.index(split_code.rstrip("\n"))
-    for match in re.finditer(re.escape(submission), split_code):
-        split_calls.append(hardware.annotated(split_offset + match.start(),
-            split_offset + match.end()))
-    routes = ("static void SpringSplitPiece(FSurfaceInfo *surface, FOutVector *wallVerts, "
-        "FBITFIELD blend, INT32 shader, gl_vissprite_t *spr, bool final) {\n"
-        "FSurfaceInfo &Surf = *surface;\nif (final) {\n" + split_calls[1] +
-        "} else {\n" + split_calls[0] + "}\n}\n")
-    solid = function_section(hardware, "HWR_ProcessSeg",
-        "\t\t// [ZE]: Software clips springs to this solid seg's silhouette.",
-        "\t\t// Single sided line")
-    routes += ("static void SpringRecordSolid(FOutVector *wallVerts, fixed_t worldtop, "
-        "fixed_t worldtopslope, fixed_t worldbottom, fixed_t worldbottomslope) {\n"
-        + solid + "}\n")
-    for kind, top, bottom in (("Upper", "worldtop", "worldhigh"), ("Lower", "worldlow", "worldbottom")):
-        section = function_section(hardware, "HWR_ProcessSeg",
-            f"\t\t\t// set top/bottom coords\n\t\t\twallVerts[3].y = FIXED_TO_FLOAT({top});",
-            "\n\t\t\t{\n\t\t\t\tFBITFIELD polyflags = PF_Masked;")
-        if "HWR_AddSpringWall(wallVerts, NULL);" not in section:
-            raise ValueError(f"two-sided {kind.lower()} walls must be recorded for spring clipping")
-        routes += (f"static void SpringRecord{kind}(FOutVector *wallVerts, fixed_t {top}, "
-            f"fixed_t {top}slope, fixed_t {bottom}, fixed_t {bottom}slope) {{\n" + section + "}\n")
-    process_seg = hardware.function("HWR_ProcessSeg").split("\n", 1)[1].rstrip("\n")
-    seg_offset = hardware.text.index(process_seg)
-    record_start = "\t\t\t\t\t// [ZE]: Opaque solid FOF silhouette before lighting splits."
-    record_end = "\t\t\t\t\t\tHWR_AddSpringWall(wallVerts, rover);\n"
-    starts = [m.start() for m in re.finditer(re.escape(record_start), process_seg)]
-    if len(starts) != 2:
-        raise ValueError("expected two opaque FOF side recording routes")
-    for index, start in enumerate(starts):
-        end = process_seg.index(record_end, start) + len(record_end)
-        recording = process_seg[start:end]
-        if "if (!(grTex->mipmap.flags & TF_TRANSPARENT))" not in recording:
-            raise ValueError("masked FOF holes must retain ordinary depth-tested behavior")
-        # The recording must come before this side is split by sector lights.
-        if "HWR_SplitWall(" in recording or "HWR_SplitWall(" not in process_seg[end:end + 200]:
-            raise ValueError("opaque FOF recording must precede light slicing")
-        routes += (f"static void SpringRecordFOF{index}(FOutVector *wallVerts, ffloor_t *rover) {{\n"
-            + hardware.annotated(seg_offset + start, seg_offset + end) + "}\n")
-    # The 3D floor plane recorder reads the subsector's polygon and each corner's height. It must run for the
-    # opaque planes HWR_Subsector actually draws: the bottom and the top one.
-    subsector = hardware.function("HWR_Subsector")
-    for isceiling, pic in (("false", "bottompic"), ("true", "toppic")):
-        if (f"HWR_AddSpringFOFPlane(&extrasubsectors[num], rover, {isceiling}); // [ZE]\n"
-            f"\t\t\t\t\tHWR_GetLevelFlat(&levelflats[*rover->{pic}]") not in subsector:
-            raise ValueError(f"the opaque 3D floor {pic} plane must be recorded for spring clipping")
-    routes += hardware.function("HWR_AddSpringFOFPlane")
-    quick_reject = hardware.function("HWR_SpringQuickReject")
-    plain_depth = ": nearest > view->depth"
-    if quick_reject.count(plain_depth) != 1:
-        raise ValueError("expected one plain spring side depth test")
-    strict_depth = (
-        quick_reject.replace(plain_depth, ": nearest >= view->depth")
-        + hardware.function("HWR_SpringWallApplies")
-        + hardware.function("HWR_SpringSubtract")
-    )
-    for name in ("SpringQuickReject", "SpringWallApplies", "SpringSubtract"):
-        strict_depth = strict_depth.replace(f"HWR_{name}", f"StrictDepth{name}")
-    render(templates / "spring_clip.cpp.in", {
-        "HELPERS": hardware.section("// [ZE]: Software hides a spring that sits inside a wall.",
-            "// End [ZE] spring silhouette geometry."),
-        "REFERENCE": (templates.parent / "fixtures" / "spring-clip-reference.inc").read_text(encoding="utf-8"),
-        "STRICT_DEPTH": strict_depth,
-        "DRAW_SPRITE": hardware.function("HWR_SpriteUV") + draw_sprite,
-        "ROUTES": routes,
-        "MODEL": hardware.section("// How a spring's 3D model is to be drawn, from what Software leaves of the spring's sprite.",
-            "static void HWR_DrawVisSprite(gl_vissprite_t *spr)"),
-    }, output / "spring_clip.cpp")
+    # A spring wholly inside solid is not drawn (HWR_SpringHidden), decided from the level alone. The test runs the
+    # rule's production text. The sprite submissions and the level walk keep none of the silhouette clipping that
+    # Software's draw order for springs needed.
+    # Comments are stripped first, so a commented-out test doesn't count, and the test has to be the condition under
+    # which the one sprite projection of the loop happens.
+    add_sprites = re.sub(r"//[^\n]*", "", hardware.function("HWR_AddSprites"))
+    if add_sprites.count("HWR_ProjectSprite(thing);") != 1 or len(re.findall(
+            r"if \(R_ThingVisible\(thing\) && !HWR_SpringHidden\(thing\)\)\s*\{\s*HWR_ProjectSprite\(thing\);\s*\}",
+            add_sprites)) != 1:
+        raise ValueError("HWR_AddSprites must project a thing's sprite only when HWR_SpringHidden says it isn't hidden")
+    for source_file in sorted((engine / "src/hardware").rglob("*")):
+        if source_file.suffix not in (".c", ".cpp", ".h", ".inc", ".hlsl"):
+            continue
+        text = source_file.read_text(encoding="utf-8")
+        for retired in ("HWR_AddSpringWall", "HWR_AddSpringFOFPlane", "HWR_SpringSubtract", "HWR_DrawSpringPolygon",
+                "HWR_SpringModelBegin", "HWR_DrawSpringModel", "HWR_SpringProbe", "hwr_springwalls",
+                "UseSpringMask", "DrawSpringMask"):
+            if retired in text:
+                raise ValueError(f"{source_file}: {retired} is spring silhouette clipping, which no longer exists")
+    for name in ("HWR_SplitSprite", "HWR_DrawSprite"):
+        if "HWR_ProcessSpritePolygon(" not in hardware.function(name):
+            raise ValueError(f"{name} must submit its sprite polygons without any spring clipping")
+    rule = (hardware.function("HWR_SpringSeeThrough") + hardware.function("HWR_SpringBodyInSolid")
+        + hardware.function("HWR_SpringHidden"))
+    # Each negative control changes one piece of the rule that the cases are meant to pin down.
+    mutations = {
+        "NO_SPRITE_POINT": ("if (thing->sprxoff || thing->spryoff)", "if (false)"),
+        "NO_POSITION_POINT": (
+            "\tif (HWR_SpringBodyInSolid(thing, thing->subsector->sector, thing->x, thing->y))\n\t\treturn true;\n", ""),
+        "SPRITE_POINT_NOT_OFFSET": (
+            "const fixed_t x = thing->x + thing->sprxoff, y = thing->y + thing->spryoff;",
+            "const fixed_t x = thing->x, y = thing->y;"),
+        "SPRITE_POINT_IN_POSITION_SECTOR": ("R_PointInSubsector(x, y)->sector", "thing->subsector->sector"),
+        "FLOOR_STRICT": ("top <= P_GetSectorFloorZAt(sector, x, y)", "top < P_GetSectorFloorZAt(sector, x, y)"),
+        "CEILING_STRICT": ("thing->z >= P_GetSectorCeilingZAt(sector, x, y)", "thing->z > P_GetSectorCeilingZAt(sector, x, y)"),
+        "FOF_TOP_STRICT": ("top <= P_GetFFloorTopZAt(rover, x, y)", "top < P_GetFFloorTopZAt(rover, x, y)"),
+        "FOF_BOTTOM_STRICT": ("thing->z >= P_GetFFloorBottomZAt(rover, x, y)", "thing->z > P_GetFFloorBottomZAt(rover, x, y)"),
+        "FLOOR_AT_POSITION": ("top <= P_GetSectorFloorZAt(sector, x, y)", "top <= P_GetSectorFloorZAt(sector, thing->x, thing->y)"),
+        "CEILING_AT_POSITION": ("thing->z >= P_GetSectorCeilingZAt(sector, x, y)",
+            "thing->z >= P_GetSectorCeilingZAt(sector, thing->x, thing->y)"),
+        "FOF_TOP_AT_POSITION": ("top <= P_GetFFloorTopZAt(rover, x, y)", "top <= P_GetFFloorTopZAt(rover, thing->x, thing->y)"),
+        "FOF_BOTTOM_AT_POSITION": ("thing->z >= P_GetFFloorBottomZAt(rover, x, y)",
+            "thing->z >= P_GetFFloorBottomZAt(rover, thing->x, thing->y)"),
+        "LOOKUP_AT_POSITION_X": ("R_PointInSubsector(x, y)->sector", "R_PointInSubsector(thing->x, y)->sector"),
+        "LOOKUP_AT_POSITION_Y": ("R_PointInSubsector(x, y)->sector", "R_PointInSubsector(x, thing->y)->sector"),
+        "SKIPPED_FLOOR_STOPS": ("\t\t\tcontinue;\n", "\t\t\tbreak;\n"),
+        "NO_RENDERPLANES": ("|| !(rover->fofflags & FOF_RENDERPLANES) ", ""),
+        "WATER_SOLID": ("|| (rover->fofflags & FOF_SWIMMABLE) ", ""),
+        "NO_RENDERSIDES": ("|| !(rover->fofflags & FOF_RENDERSIDES)\n\t\t\t", ""),
+        "NO_EXISTS": ("!(rover->fofflags & FOF_EXISTS) || ", ""),
+        "NO_SEE_THROUGH": (" || HWR_SpringSeeThrough(rover))", ")"),
+        "ALPHA_255_SOLID": ("fof->alpha < 256", "fof->alpha < 255"),
+        "BLEND_SOLID": ("(fof->alpha < 256 || fof->blend)", "(fof->alpha < 256)"),
+        "FOG_SOLID": ("(fof->fofflags & FOF_FOG)\n\t\t|| ", ""),
+        "NO_ALWAYS_ON_TOP": ("\n\t\t|| (thing->renderflags & RF_ALWAYSONTOP)", ""),
+        "NO_DEBUG_SPRITECLIP": (" || cv_debugrender_spriteclip.value", ""),
+        "NO_SPRING_FLAG": ("!(thing->flags & MF_SPRING) || ", ""),
+        "WRITES_MOBJ": ("const fixed_t top = thing->z + thing->height;",
+            "const fixed_t top = thing->z + thing->height;\n\t((mobj_t *)thing)->momz++;"),
+    }
+    for name, (original, _) in mutations.items():
+        if rule.count(original) != 1:
+            raise ValueError(f"Could not inject the spring hiding {name} negative control")
+    spring_parts = {"RULE": rule}
+    for name, (original, replacement) in mutations.items():
+        spring_parts[name] = rule.replace(original, replacement)
+    render(templates / "spring_hidden.cpp.in", spring_parts, output / "spring_hidden.cpp")
 
     render(templates / "splat_clear.cpp.in", {
         "SPLAT": hardware.section("// [ZE]: How far the floor under a floor sprite rises over the sprite",
