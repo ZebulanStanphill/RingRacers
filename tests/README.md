@@ -604,7 +604,7 @@ Use the CTest filter under Running to select the cases below by name.
   compilation.
 - **Transparency ordering:** extract the production node builder, object pass,
   model/sprite dispatcher, linkdraw gating, shared sprite geometry, view transform,
-  and slope helpers. Each UWP/desktop executable checks 220 scenes and cases,
+  and slope helpers. Each UWP/desktop executable checks 224 scenes and cases,
   including 128 seeded scenes with an independent depth-order and pixel-composite
   oracle. Cover front/behind objects, mixed alpha flags, model load fallback and
   player skins, empty/objects-only/faces-only frames, opaque objects, always-on-top,
@@ -620,6 +620,12 @@ Use the CTest filter under Running to select the cases below by name.
   both production dispatchers with their pre-feature implementations fails the
   front-object draw-order assertion in both variants. Dependency stubs record
   draws and blend a shared CPU pixel; they do not render complete game scenes.
+  The five buffers of the draw nodes and the transparent sprite pass stay allocated between passes, as in
+  the engine: every case after the first runs in buffers that earlier cases left dirty, and four cases
+  check that a repeated pass allocates nothing, that a larger pass grows the buffers and draws as it
+  does in fresh ones, and that a pass after the level's end (the zone frees the buffers and clears
+  their pointers, leaving their capacities) allocates afresh. Leaving out the clearing of the draw nodes,
+  or the reset of a capacity when its pointer is null, fails the test.
   Another 42 cases check coincident red/blue fog planes at both volume boundaries,
   three eye heights (including equal floor/ceiling distances), seven surrounding
   plane counts. The first-created rover must remap last,

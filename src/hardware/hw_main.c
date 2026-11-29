@@ -7145,6 +7145,29 @@ void HWR_AddTransparentPolyobjectFloor(levelflat_t *levelflat, polyobj_t *polyse
 gl_drawnode_t *sortnode;
 size_t *sortindex;
 
+// [ZE]: Upstream allocated the draw nodes, their index, and the transparent sprite pass's three arrays at the start of every
+// view pass and freed them at its end. They are kept between passes now, each with the capacity of its allocation, and
+// grown when a pass needs more. The zone frees them with the level, which clears the pointer, so a null pointer means the
+// capacity is stale (the same rule as hwr_springwalls). A pass clears the part it uses where upstream's Z_Calloc cleared it.
+static size_t hwr_sortnodecapacity, hwr_sortindexcapacity;
+static size_t hwr_transboundscapacity, hwr_transobjectscapacity, hwr_transmergedcapacity;
+
+// Leaves *buffer pointing at room for count elements of the given size, with contents that are not defined.
+static void HWR_PassBuffer(void **buffer, size_t *capacity, size_t count, size_t size)
+{
+	if (!*buffer)
+		*capacity = 0; // PU_LEVEL was released.
+	if (*capacity < count)
+	{
+		size_t grown = *capacity + *capacity / 2;
+		if (*buffer)
+			Z_Free(*buffer);
+		*buffer = NULL;
+		*capacity = grown > count ? grown : count;
+		Z_Malloc(*capacity * size, PU_LEVEL, buffer);
+	}
+}
+
 static int CompareDrawNodes(const void *p1, const void *p2)
 {
 	size_t n1 = *(const size_t*)p1;
@@ -7224,6 +7247,11 @@ typedef struct
 	float depth;
 	INT32 dispoffset;
 } hwr_transsprite_t;
+
+// [ZE]: The transparent sprite pass's arrays, kept between passes (see HWR_PassBuffer).
+static hwr_transbounds_t *hwr_transbounds;
+static hwr_transsprite_t *hwr_transobjects;
+static size_t *hwr_transmerged;
 
 static void HWR_BeginSpriteDraw(void);
 static void HWR_EndSpriteDraw(void);
@@ -7430,10 +7458,19 @@ static size_t HWR_InsertTransparentSprites(size_t faces, size_t sprites)
 	size_t i, j, count = 0, out = 0;
 	if (!sprites)
 		return faces;
+	// [ZE]: Upstream's Z_Calloc and Z_Malloc of these arrays; the cleared ones clear what the pass uses.
 	bounds = NULL;
-	if (faces) bounds = Z_Calloc(faces*sizeof(*bounds), PU_STATIC, NULL);
-	objects = Z_Calloc(sprites*sizeof(*objects), PU_STATIC, NULL);
-	merged = Z_Malloc((faces+sprites)*sizeof(*merged), PU_STATIC, NULL);
+	if (faces)
+	{
+		HWR_PassBuffer((void **)&hwr_transbounds, &hwr_transboundscapacity, faces, sizeof(*bounds));
+		bounds = hwr_transbounds;
+		memset(bounds, 0, faces*sizeof(*bounds));
+	}
+	HWR_PassBuffer((void **)&hwr_transobjects, &hwr_transobjectscapacity, sprites, sizeof(*objects));
+	objects = hwr_transobjects;
+	memset(objects, 0, sprites*sizeof(*objects));
+	HWR_PassBuffer((void **)&hwr_transmerged, &hwr_transmergedcapacity, faces+sprites, sizeof(*merged));
+	merged = hwr_transmerged;
 	for (i = 0; i < faces; ++i)
 		HWR_TransparencySurfaceBounds(&sortnode[sortindex[i]], &bounds[i]);
 	for (i = 0; i < gl_visspritecount; ++i)
@@ -7477,9 +7514,7 @@ static size_t HWR_InsertTransparentSprites(size_t faces, size_t sprites)
 	while (j < count) // RF_ALWAYSONTOP follows all surfaces and ordinary sprites.
 		merged[out++] = objects[j++].node;
 	memcpy(sortindex, merged, out*sizeof(*merged));
-	Z_Free(merged);
-	Z_Free(objects);
-	Z_Free(bounds);
+	// [ZE]: Upstream freed merged, objects, and bounds here; they stay for the next pass.
 	return out;
 }
 
@@ -7501,12 +7536,14 @@ static void HWR_CreateDrawNodes(void)
 	// Could this be optimized into _AddTransparentWall/_AddTransparentPlane?
 	// Hell yes! But sort algorithm must be modified to use a linked list.
 	// [ZE]: Allocate draw nodes for all eligible surface and sprite entries.
-	sortnode = Z_Calloc(capacity*sizeof(*sortnode), PU_STATIC, NULL);
+	// [ZE]: The arrays are kept between passes (see HWR_PassBuffer); the nodes are cleared as Z_Calloc cleared them.
+	HWR_PassBuffer((void **)&sortnode, &hwr_sortnodecapacity, capacity, sizeof(*sortnode));
+	memset(sortnode, 0, capacity*sizeof(*sortnode));
 	// todo:
 	// However, in reality we shouldn't be re-copying and shifting all this information
 	// that is already lying around. This should all be in some sort of linked list or lists.
 	// [ZE]: Size the index array for that same combined node count.
-	sortindex = Z_Malloc(capacity*sizeof(*sortindex), PU_STATIC, NULL);
+	HWR_PassBuffer((void **)&sortindex, &hwr_sortindexcapacity, capacity, sizeof(*sortindex));
 
 	ps_hw_nodesorttime = I_GetPreciseTime();
 
@@ -7635,12 +7672,8 @@ static void HWR_CreateDrawNodes(void)
 	numplanes = 0;
 	numpolyplanes = 0;
 
-	// No mem leaks, please.
-	Z_Free(sortnode);
-	Z_Free(sortindex);
-	// [ZE]: Clear freed array pointers so a later pass starts with fresh storage.
-	sortnode = NULL;
-	sortindex = NULL;
+	// [ZE]: Upstream freed sortnode and sortindex here (and cleared the pointers, which a later pass starts from).
+	// They are kept for the next pass: nothing reads them between passes, and the level's end frees them.
 }
 
 // --------------------------------------------------------------------------

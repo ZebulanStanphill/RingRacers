@@ -174,14 +174,32 @@ static void NodeSort(void *base, size_t count, size_t size,
 @@DRAW_SPRITE@@
 @@DRAW_SPRITES@@
 
+// The pass's five buffers (the draw nodes, their index, and the transparent sprite pass's three arrays) are kept
+// between passes, so these are what a finished pass leaves allocated.
+static std::vector<void *> keptBuffers() {
+    std::vector<void *> kept;
+    for (void *p : {(void *)sortnode, (void *)sortindex, (void *)hwr_transbounds, (void *)hwr_transobjects, (void *)hwr_transmerged})
+        if (p) kept.push_back(p);
+    return kept;
+}
+static void assertOnlyKept() {
+    auto kept = keptBuffers();
+    assert(allocations.size() == kept.size());
+    for (void *p : kept) assert(allocations.count(p) == 1);
+}
+// The zone frees them with the level and clears the pointers that own them; the capacities are left as they are.
+static void endLevel() {
+    for (void **owner : {(void **)&sortnode, (void **)&sortindex, (void **)&hwr_transbounds, (void **)&hwr_transobjects, (void **)&hwr_transmerged})
+        if (*owner) { release(*owner); *owner = nullptr; }
+    assert(allocations.empty());
+}
 static void reset() {
-    assert(!allocations.size());
+    assertOnlyKept();
     memset(testSprites, 0, sizeof testSprites); memset(mobjs, 0, sizeof mobjs);
     memset(md2_models, 0, sizeof md2_models); memset(md2_playermodels, 0, sizeof md2_playermodels);
     gl_visspritecount = 0; gl_frontsector = nullptr;
     wallinfo = nullptr; planeinfo = nullptr; polyplaneinfo = nullptr;
     numwalls = numplanes = numpolyplanes = 0;
-    sortnode = nullptr; sortindex = nullptr;
     cv_glmodels.value = 0;
     cv_glspritebillboarding.value = cv_shadow.value = cv_debugrender_spriteclip.value = 0;
     modelSucceeds = true; modelsDrawn = modelAttempts = shadowDraws = 0;
@@ -211,7 +229,7 @@ static void finish() {
     assert(modelLighting == 0);
     assert(numwalls == 0 && numplanes == 0 && numpolyplanes == 0);
     release(wallinfo); release(planeinfo); release(polyplaneinfo);
-    assert(allocations.empty());
+    assertOnlyKept();
 }
 static void order(std::initializer_list<int> ids) { assert(draws == std::vector<int>(ids)); }
 static void samePixel(Pixel expected) {
@@ -502,6 +520,30 @@ static void Run(bool d3d12) {
         auto expectedFaces=oneRun;
         expectedFaces.insert(expectedFaces.end(),oneRun.begin(),oneRun.end());
         assert(fogFaces==expectedFaces); ++fogCases;
+    }
+    // The buffers stay between passes, grow when a pass needs more, and are not used after the level's end frees them.
+    {
+        endLevel();
+        reset(); sprite(32); sprite(96); wall(64); finish(); order({1,-1,0});
+        auto *node = sortnode; auto *index = sortindex; auto *objects = hwr_transobjects;
+        auto *bounds = hwr_transbounds; auto *merged = hwr_transmerged; size_t live = allocations.size();
+        assert(live == 5);
+        reset(); sprite(32); sprite(96); wall(64); finish(); order({1,-1,0}); // the same pass again: nothing allocated
+        assert(sortnode == node && sortindex == index && hwr_transobjects == objects && hwr_transbounds == bounds
+            && hwr_transmerged == merged && allocations.size() == live); ++cases;
+        // A pass needing more draws as it does in fresh buffers, and as the small one does after it in the grown ones.
+        auto large = [] {
+            reset();
+            for (int i = 0; i < 40; ++i) { wall(40 + i * 8, i + 1, 0, (float)(i % 3)); sprite(44 + i * 8, i % 2 ? FF_TRANS50 : FF_TRANS10, (float)(i % 5)); }
+            finish();
+        };
+        large(); auto grown = draws;
+        assert(grown.size() == 80 && hwr_sortnodecapacity >= 80 && hwr_sortindexcapacity >= 80);
+        assert(hwr_transboundscapacity >= 40 && hwr_transobjectscapacity >= 40 && hwr_transmergedcapacity >= 80);
+        endLevel(); large(); assert(draws == grown); ++cases; // after the level: pointers cleared, capacities stale
+        reset(); sprite(32); sprite(96); wall(64); finish(); order({1,-1,0}); ++cases; // small in grown (dirty) buffers
+        large(); assert(draws == grown); ++cases;
+        endLevel();
     }
     printf("%u shared draw-order, compositing, model, attachment and bounds cases passed; %u coincident fog order cases passed\n", cases, fogCases);
 }
