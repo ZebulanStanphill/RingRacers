@@ -3,8 +3,6 @@
 > [!IMPORTANT]
 > This is an **unofficial fork** of [Dr. Robotnik's Ring Racers](https://github.com/KartKrewDev/RingRacers) v2.4. Kart Krew Dev neither made nor supports this fork. Report bugs [here](https://github.com/ZebulanStanphill/RingRacers/issues), not to them.
 
-It is called "Zebulan Edition" because I thought something like "Ring Racers Plus" might be too pretentious in light of the possibility of many forks being produced in the future as a result of the proliferation of agentic coding.
-
 This fork adds several things compared to the official game:
 
 - Xbox One and Xbox Series support (via UWP; requires Dev Mode to be activated on said consoles)
@@ -22,6 +20,8 @@ I've only tested the Xbox port on an Xbox One X. It should run better on Xbox Se
 The Xbox port builds on the [older one by worleydl](https://github.com/worleydl/ringracers-uwp) and goes further beyond, with an aim of providing as seamless an experience as possible.
 
 Coding agents were used heavily in the development of this fork. I have thoroughly playtested it to iron out various bugs and corner cases. (Shout out to Green Hills Zone, which seemed to be a nexus of such issues, for whatever reason; and also to Joypolis Zone, which made performance A/B testing quite fun.) I intend to actively maintain this fork and keep it up-to-date with future releases of the vanilla game.
+
+It is called "Zebulan Edition" because I thought something like "Ring Racers Plus" might be too pretentious in light of the possibility of many forks being produced in the future as a result of the proliferation of agentic coding.
 
 ## What's different from the official game
 
