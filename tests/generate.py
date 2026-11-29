@@ -636,6 +636,8 @@ def generate(engine, output):
         "HELPER": user.function("P_FirstPersonFollowKart"),
         "SLOPE": user.section("static angle_t firstpersonpitch[MAXSPLITSCREENPLAYERS];",
             "boolean P_MoveChaseCamera(player_t *player, camera_t *thiscam, boolean resetcalled)"),
+        "LOOKBACK": Source(engine / "src/r_main.cpp").section(
+            "// [ZE]: Whether the last angle given to each view context", "static void R_SetupAimingFrame(int s)"),
         "AIM": Source(engine / "src/r_main.cpp").function("R_SetupAimingFrame"),
         "FIXED_MUL": Source(engine / "src/m_fixed.c").function("FixedMul"),
         "TICK": Source(engine / "src/p_tick.c").function("P_RunChaseCameras"),

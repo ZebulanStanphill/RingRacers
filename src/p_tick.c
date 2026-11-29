@@ -649,10 +649,11 @@ void P_RunChaseCameras(void)
 
 			P_MoveChaseCamera(p, cam, false);
 		}
-		// [ZE]: A first-person camera follows its kart's angle and slope each tic, where upstream had only the chase camera.
+		// [ZE]: A first-person camera follows its kart's angle, look back, and slope each tic, where upstream had only the chase camera.
 		else
 		{
 			P_FirstPersonFollowKart(&players[displayplayers[i]], &camera[i]);
+			P_FirstPersonFollowLookback(&players[displayplayers[i]], &camera[i]); // before the slope, which faces the way this says
 			P_FirstPersonFollowSlope(&players[displayplayers[i]], &camera[i]);
 		}
 	}

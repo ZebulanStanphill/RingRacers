@@ -484,8 +484,18 @@ Use the CTest filter under Running to select the cases below by name.
   in a replay and for a dead player; the pitch added to the view's own aim in
   both first-person cases and to neither the chase camera's nor a cut-away
   view's; a fresh start, without easing, after tics spent as a chase camera; and
-  one pitch per split-screen view. Each fails with the matching production line
-  changed. This checks local view state,
+  one pitch per split-screen view. It also covers Look Back in first person
+  (`P_FirstPersonFollowLookback`, `P_FirstPersonLookback`, and the turn in
+  `R_SetupAimingFrame`): the view faces 180 degrees round while the button is
+  held, for a live player and for a replay's kart angle, and not for a dead
+  player, one without a kart, the finish, the intro (except in a time attack
+  that is played rather than watched), or the time-over camera; the slope is
+  read in the direction the view faces, and its pitch snaps when the view turns
+  round; the interpolation's old view turns with the new one, once however many
+  times the view is set between copies, so the view never sweeps; a view that
+  stopped being first person for a tic is not left looking back; and each
+  split-screen view follows its own player's button. Each fails with the
+  matching production line changed. This checks local view state,
   not a rendered race. Run with `ctest -R '^first_person_angle$'`.
 - **First person on the title screen:** `first_person_title` runs the extracted
   `R_ViewNeedsCamera` and the part of `R_SetupFrame` that settles on the camera

@@ -223,6 +223,13 @@ void R_RelativeTeleportViewInterpolation(UINT8 p, fixed_t xdiff, fixed_t ydiff, 
 	pview_old[p].angle += angdiff;
 }
 
+// [ZE]: Turns the old view of the current view context (a player's or a skybox's) by angdiff, for a view that turns
+// round without sweeping (first-person Look Back).
+void R_TurnOldView(angle_t angdiff)
+{
+	oldview->angle += angdiff;
+}
+
 void R_SetViewContext(enum viewcontext_e _viewcontext)
 {
 	UINT8 i = 0;

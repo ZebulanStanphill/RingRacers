@@ -7815,7 +7815,8 @@ void K_drawKartHUD(void)
 	K_initKartHUD();
 
 	// Draw that fun first person HUD! Drawn ASAP so it looks more "real".
-	if (!camera[viewnum].chase && !freecam)
+	// [ZE]: A first-person view looking back would show the kart's back, so it hides the overlay meanwhile.
+	if (!camera[viewnum].chase && !freecam && !P_FirstPersonLookback(viewnum))
 		K_drawKartFirstPerson();
 
 	if (mapreset)

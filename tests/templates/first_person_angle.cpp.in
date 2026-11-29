@@ -12,6 +12,7 @@
 #include "r_main.h"
 #include "g_demo.h"
 #include "k_bot.h"
+#include "k_kart.h"
 extern "C" {
 struct demovars_s demo;
 camera_t camera[MAXSPLITSCREENPLAYERS];
@@ -25,7 +26,14 @@ boolean K_PlayerUsesBotMovement(const player_t *player) { ++asked; return steere
 void P_ForceLocalAngle(player_t *, angle_t angle) { ++forces; forced = angle; }
 boolean P_MoveChaseCamera(player_t *, camera_t *, boolean) { ++chases; return true; }
 void K_EndCameraGC(void) {}
-tic_t gametic;
+tic_t gametic, leveltime, introtime;
+UINT8 modeattacking;
+INT16 gametype;
+gametype_t *gametypes[MAXGAMETYPES+1];
+static gametype_t circuit{};
+static UINT16 held;
+UINT16 K_GetKartButtons(const player_t *player) { return player == &players[3] ? held : 0; }
+enum viewcontext_e viewcontext = VIEWCONTEXT_PLAYER1;
 angle_t localangle[MAXSPLITSCREENPLAYERS];
 INT32 localaiming[MAXSPLITSCREENPLAYERS];
 }
@@ -33,12 +41,15 @@ INT32 localaiming[MAXSPLITSCREENPLAYERS];
 #undef FINECOSINE
 #define FINECOSINE(i) ((fixed_t)std::lround(std::cos((i) * (2 * M_PI / FINEANGLES)) * FRACUNIT))
 static viewvars_t view;
+static viewvars_t oldv;
 viewvars_t *newview = &view;
+void R_TurnOldView(angle_t angdiff) { oldv.angle += angdiff; } // the same one line as r_fps.cpp's, which needs its static oldview
 #ifdef __USE_C_FIXEDMUL__
 @@FIXED_MUL@@
 #endif
 @@HELPER@@
 @@SLOPE@@
+@@LOOKBACK@@
 @@AIM@@
 @@TICK@@
 // A first-person view pitches with the slope its kart stands on, by the slope's angle in the direction it faces.
@@ -154,6 +165,183 @@ static void SlopePitch()
 	localangle[0] = 0; localaiming[0] = 0;
 	puts("first person: the view pitches with the slope under the kart");
 }
+// Holding Look Back turns a first-person view to face behind the kart, unless the chase camera's own higher cases apply.
+static void LookBack()
+{
+	const angle_t steep = ANGLE_45, up = ANGLE_90 / 3;
+	const auto near = [](angle_t a, angle_t b, INT32 tolerance) { return std::abs((INT32)(a - b)) <= tolerance; };
+	const auto pass = [] { ++gametic; P_RunChaseCameras(); };
+	mobj_t mo{};
+	pslope_t slope{};
+	slope.zangle = steep;
+	slope.xydirection = up;
+	players[3] = player_t{};
+	players[3].mo = &mo;
+	displayplayers[0] = 3;
+	r_splitscreen = 0;
+	camera[0] = camera_t{};
+	demo.playback = false;
+	steered = false;
+	gametypes[0] = &circuit;
+	gametype = 0;
+	held = 0;
+	leveltime = 1000; introtime = 100; modeattacking = false;
+	gametic += 10;
+	pass();
+	assert(!P_FirstPersonLookback(0));
+
+	// Held: the view faces behind. Released: it faces forward again. Both in one tic
+	localangle[0] = 0x10000000;
+	localaiming[0] = 1000;
+	held = BT_LOOKBACK;
+	pass();
+	assert(P_FirstPersonLookback(0));
+	R_SetupAimingFrame(0);
+	assert(view.angle == localangle[0] + ANGLE_180 && view.aim == (angle_t)1000 + P_FirstPersonSlopePitch(0));
+	players[3].playerstate = PST_DEAD; // a dead player's view is the kart's, which is not looking back either
+	pass();
+	assert(!P_FirstPersonLookback(0));
+	players[3].playerstate = PST_LIVE;
+	pass();
+	assert(P_FirstPersonLookback(0));
+	demo.playback = true; // a replay turns the kart's own angle round
+	mo.angle = 0x30000000;
+	R_SetupAimingFrame(0);
+	assert(view.angle == mo.angle + ANGLE_180);
+	demo.playback = false;
+	held = 0;
+	pass();
+	assert(!P_FirstPersonLookback(0));
+	R_SetupAimingFrame(0);
+	assert(view.angle == localangle[0]);
+
+	// The chase camera's cases that win over looking back win here too
+	held = BT_LOOKBACK;
+	players[3].exiting = 1;
+	pass();
+	assert(!P_FirstPersonLookback(0));
+	players[3].exiting = 0;
+	leveltime = 50; // the intro, except in a time attack that is played rather than watched
+	pass();
+	assert(!P_FirstPersonLookback(0));
+	modeattacking = true;
+	pass();
+	assert(P_FirstPersonLookback(0));
+	demo.playback = true;
+	pass();
+	assert(!P_FirstPersonLookback(0));
+	demo.playback = false;
+	modeattacking = false;
+	leveltime = 1000;
+	players[3].pflags |= PF_NOCONTEST;
+	circuit.rules = GTR_CIRCUIT;
+	players[3].karthud[khud_timeovercam] = 1;
+	pass();
+	assert(!P_FirstPersonLookback(0));
+	players[3].karthud[khud_timeovercam] = 0;
+	pass();
+	assert(P_FirstPersonLookback(0));
+	players[3].pflags &= ~PF_NOCONTEST;
+	circuit.rules = 0;
+	players[3].mo = nullptr; // no kart, no look back
+	pass();
+	assert(!P_FirstPersonLookback(0));
+	players[3].mo = &mo;
+	pass();
+	assert(P_FirstPersonLookback(0));
+
+	// The slope is read in the direction the view faces, and the pitch snaps to it when the view turns round
+	mo.standingslope = &slope;
+	localangle[0] = up;
+	held = 0;
+	for (int i = 0; i < 100; ++i) pass();
+	assert(near(P_FirstPersonSlopePitch(0), steep, 4));
+	held = BT_LOOKBACK;
+	pass();
+	assert(near(P_FirstPersonSlopePitch(0), InvAngle(steep), 4));
+	held = 0;
+	pass();
+	assert(near(P_FirstPersonSlopePitch(0), steep, 4));
+	mo.standingslope = nullptr;
+
+	// The old view is turned with the new one when the state changes, once however often the view is set between
+	// copies, so the interpolated view never sweeps: new minus old stays what the kart's own turning made it
+	localangle[0] = 0x20000000;
+	held = 0;
+	pass();
+	R_SetupAimingFrame(0);
+	oldv = view; // R_UpdateViewInterpolation, at the start of a tic
+	localangle[0] += 0x01000000; // the kart turned a little this tic
+	held = BT_LOOKBACK;
+	pass();
+	for (int frames = 0; frames < 3; ++frames)
+	{
+		R_SetupAimingFrame(0);
+		assert(view.angle - oldv.angle == 0x01000000);
+	}
+	oldv = view;
+	held = 0;
+	pass();
+	R_SetupAimingFrame(0);
+	assert(view.angle - oldv.angle == 0); // and back: instantly, whatever the turn was
+	R_SetupAimingFrame(0);
+	assert(view.angle - oldv.angle == 0);
+	held = BT_LOOKBACK;
+	pass();
+	oldv = view;
+	R_SetupAimingFrame(0);
+	assert(view.angle - oldv.angle == 0); // still looking back: nothing to shift
+	// A view that stops being first person (chase camera, cut-away) forgets it, so it doesn't shift the next one
+	camera[0].chase = true;
+	pass();
+	camera[0].angle = 5;
+	R_SetupAimingFrame(0);
+	oldv = view;
+	camera[0].chase = false;
+	held = 0;
+	pass();
+	R_SetupAimingFrame(0);
+	assert(view.angle - oldv.angle == localangle[0] - 5);
+
+	// A state that nothing has set for a tic or more is stale: a view that went to the chase camera, or spectating,
+	// doesn't come back still looking behind
+	held = BT_LOOKBACK;
+	pass();
+	assert(P_FirstPersonLookback(0));
+	camera[0].chase = true;
+	pass();
+	++gametic;
+	P_RunChaseCameras();
+	assert(!P_FirstPersonLookback(0));
+	camera[0].chase = false;
+	held = 0;
+	pass();
+	assert(!P_FirstPersonLookback(0));
+	held = BT_LOOKBACK;
+	camera[0].chase = true;
+	pass();
+	camera[0].chase = false;
+	gametic += 3; // back in first person with the view not run for a while: it starts from not looking back
+	assert(!P_FirstPersonLookback(0));
+	pass();
+	assert(P_FirstPersonLookback(0));
+
+	// Each split-screen view looks back by its own player's button (only player 3's is held)
+	r_splitscreen = 1;
+	displayplayers[1] = 5;
+	players[5] = player_t{};
+	players[5].mo = &mo;
+	camera[1] = camera_t{};
+	pass();
+	assert(P_FirstPersonLookback(0) && !P_FirstPersonLookback(1)); // only player 3 holds it
+	held = 0;
+	pass();
+	assert(!P_FirstPersonLookback(0) && !P_FirstPersonLookback(1));
+	r_splitscreen = 0;
+	held = 0;
+	localangle[0] = 0; localaiming[0] = 0;
+	puts("first person: Look Back turns the view round");
+}
 int main()
 {
 	mobj_t mo{};
@@ -203,4 +391,5 @@ int main()
 	assert(forces == 2 && asked == 2 && chases == 2);
 	puts("first person: per-tic local angle follows game steering");
 	SlopePitch();
+	LookBack();
 }

@@ -133,6 +133,8 @@ void R_UpdateViewInterpolation(void);
 void R_ResetViewInterpolation(UINT8 p);
 // Update old view for seamless relative teleport
 void R_RelativeTeleportViewInterpolation(UINT8 p, fixed_t xdiff, fixed_t ydiff, fixed_t zdiff, angle_t angdiff);
+// [ZE]: Turn the current view context's old view, for a turn that shouldn't sweep (first-person Look Back)
+void R_TurnOldView(angle_t angdiff);
 // Set the current view context (the viewvars pointed to by newview)
 void R_SetViewContext(enum viewcontext_e _viewcontext);
 

@@ -3275,6 +3275,39 @@ void P_FirstPersonFollowKart(player_t *player, camera_t *thiscam)
 static angle_t firstpersonpitch[MAXSPLITSCREENPLAYERS];
 static tic_t firstpersonpitchtic[MAXSPLITSCREENPLAYERS];
 
+// Holding Look Back turns a first-person view to face behind the kart, as the chase camera swings round behind it.
+// It is view-only, like the pitch above: BT_LOOKBACK is already in the ticcmd, which this only reads, so nothing of the
+// game's state, a netgame, or a replay depends on it (a replay plays it back, since it reads the recorded buttons).
+// The state is set each tic by P_FirstPersonFollowLookback, which only runs for first-person views, so one that has
+// not been set last tic is stale (the view went to the chase camera or spectating since) and reads as not looking back.
+static boolean firstpersonlookback[MAXSPLITSCREENPLAYERS];
+static boolean firstpersonlookbackchanged[MAXSPLITSCREENPLAYERS];
+static tic_t firstpersonlookbacktic[MAXSPLITSCREENPLAYERS];
+
+boolean P_FirstPersonLookback(UINT8 num)
+{
+	return firstpersonlookback[num] && gametic - firstpersonlookbacktic[num] <= 1;
+}
+
+void P_FirstPersonFollowLookback(player_t *player, camera_t *thiscam)
+{
+	const UINT8 num = (UINT8)(thiscam - camera);
+	const boolean was = P_FirstPersonLookback(num);
+	boolean now = false;
+
+	// The chase camera's own cases that win over looking back: the time-over camera, the intro, and the finish
+	// (its loop zoom doesn't apply to first person)
+	if (player->mo && player->playerstate != PST_DEAD && (K_GetKartButtons(player) & BT_LOOKBACK)
+		&& !((player->pflags & PF_NOCONTEST) && (gametyperules & GTR_CIRCUIT) && player->karthud[khud_timeovercam] != 0)
+		&& !(leveltime < introtime && !(modeattacking && !demo.playback))
+		&& !player->exiting)
+		now = true;
+
+	firstpersonlookbackchanged[num] = (now != was);
+	firstpersonlookback[num] = now;
+	firstpersonlookbacktic[num] = gametic;
+}
+
 void P_FirstPersonFollowSlope(player_t *player, camera_t *thiscam)
 {
 	const UINT8 num = (UINT8)(thiscam - camera);
@@ -3285,14 +3318,17 @@ void P_FirstPersonFollowSlope(player_t *player, camera_t *thiscam)
 	if (mo && mo->standingslope)
 	{
 		// The angle R_SetupFrame gives a first-person view
-		const angle_t facing = (!demo.playback && player->playerstate != PST_DEAD) ? localangle[num] : mo->angle;
+		angle_t facing = (!demo.playback && player->playerstate != PST_DEAD) ? localangle[num] : mo->angle;
+		if (P_FirstPersonLookback(num)) // [ZE]: Looking back faces the other way along the slope.
+			facing += ANGLE_180;
 		pitch = (angle_t)FixedMul(FINECOSINE(((facing - mo->standingslope->xydirection) >> ANGLETOFINESHIFT) & FINEMASK),
 			(fixed_t)mo->standingslope->zangle);
 	}
 
-	// A view that wasn't in first person a tic ago starts on the slope as it is
+	// A view that wasn't in first person a tic ago starts on the slope as it is, and one that just turned round
+	// (or back) is already facing the other way, so its pitch for that way is not eased in from this way's
 	step = (INT32)(pitch - firstpersonpitch[num]) / 4;
-	if (!step || gametic - firstpersonpitchtic[num] > 1)
+	if (!step || gametic - firstpersonpitchtic[num] > 1 || firstpersonlookbackchanged[num])
 		firstpersonpitch[num] = pitch;
 	else
 		firstpersonpitch[num] += (angle_t)step;

@@ -1394,6 +1394,27 @@ R_SetupCommonFrame
 	R_InterpolateView(rendertimefrac_unpaused);
 }
 
+// [ZE]: Whether the last angle given to each view context (player views, then skybox views) was turned round to look back.
+static boolean r_lookbackapplied[VIEWCONTEXT_SKY4 + 1];
+
+// [ZE]: Turns a first-person view round to look back (see P_FirstPersonLookback), and moves the interpolation's old view
+// the same way when that changes. The view jumps to face the other way rather than sweeping through the frames
+// between this tic and the last. Done here, where the new angle is set, so it holds for every caller: the old view
+// is a copy of the last new view (R_UpdateViewInterpolation), so shifting it by what this changes in the new view
+// keeps the two matching however many times the view is set between copies (each rendered frame sets it again).
+static void R_SetFirstPersonLookback(boolean lookback)
+{
+	boolean *applied = &r_lookbackapplied[viewcontext];
+
+	if (lookback)
+		newview->angle += ANGLE_180;
+
+	if (lookback != *applied)
+		R_TurnOldView(ANGLE_180);
+
+	*applied = lookback;
+}
+
 static void R_SetupAimingFrame(int s)
 {
 	player_t *player = &players[displayplayers[s]];
@@ -1403,23 +1424,27 @@ static void R_SetupAimingFrame(int s)
 	{
 		newview->aim = player->awayview.mobj->pitch;
 		newview->angle = player->awayview.mobj->angle;
+		r_lookbackapplied[viewcontext] = false; // [ZE]: Not a first-person view.
 	}
 	else if (thiscam && thiscam->chase)
 	{
 		newview->aim = thiscam->aiming;
 		newview->angle = thiscam->angle;
+		r_lookbackapplied[viewcontext] = false; // [ZE]: Not a first-person view.
 	}
 	else if (!demo.playback && player->playerstate != PST_DEAD)
 	{
 		// [ZE]: Adds the slope pitch of a first-person view, so the view follows the slope under the kart.
 		newview->aim = localaiming[s] + P_FirstPersonSlopePitch(s);
 		newview->angle = localangle[s];
+		R_SetFirstPersonLookback(P_FirstPersonLookback(s)); // [ZE]: Looks back while Look Back is held.
 	}
 	else
 	{
 		// [ZE]: As above, for the view of a player.
 		newview->aim = player->aiming + P_FirstPersonSlopePitch(s);
 		newview->angle = player->mo->angle;
+		R_SetFirstPersonLookback(P_FirstPersonLookback(s)); // [ZE]: As above.
 	}
 }
 
