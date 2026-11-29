@@ -1165,6 +1165,27 @@ def generate(engine, output):
         "DRAW_SPRITES": hardware.function("HWR_DrawSprites"),
     }, output / "transparency.cpp")
 
+    # The sort's comparator and key fill, each with one mistake the test must notice
+    sprite_compare = hardware.function("CompareVisSpriteKeys")
+    sprite_fill = hardware.function("HWR_FillSpriteSortKey")
+    wrong_mixed = "\t\t\ttransparency1 = key1->mixedtransparency;"
+    wrong_precip = "HWR_SpriteSortTransparency((spr->precip ? 0 : spr->mobj->renderflags), spr->mobj->frame)"
+    if sprite_compare.count(wrong_mixed) != 1 or sprite_fill.count(wrong_precip) != 1:
+        raise ValueError("Could not inject the sprite sort negative controls")
+    render(templates / "sprite_sort.cpp.in", {
+        "BASELINE": Source(templates.parent / "fixtures/sprite-sort-baseline.c").section(
+            "// Frozen sprite sort", "\n// END"),
+        "KEY": hardware.section("// [ZE]: Upstream sorted gl_vsprorder directly", "// [ZE]: The comparator's transparency expression"),
+        "TRANSPARENCY": hardware.function("HWR_SpriteSortTransparency"),
+        "FILL": sprite_fill,
+        "COMPARE": sprite_compare,
+        "SORT": hardware.function("HWR_SortVisSprites"),
+        "BAD_COMPARE": sprite_compare.replace("CompareVisSpriteKeys(", "BadCompareVisSpriteKeys(")
+            .replace(wrong_mixed, "\t\t\ttransparency1 = key1->transparency;"),
+        "BAD_FILL": sprite_fill.replace("HWR_FillSpriteSortKey(", "BadFillSpriteSortKey(")
+            .replace(wrong_precip, "HWR_SpriteSortTransparency(spr->mobj->renderflags, spr->mobj->frame)"),
+    }, output / "sprite_sort.cpp")
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)

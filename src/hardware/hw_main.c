@@ -6852,10 +6852,66 @@ gl_vissprite_t* gl_vsprorder[MAXVISSPRITES];
 
 // Note: For more correct transparency the transparent sprites would need to be
 // sorted and drawn together with transparent surfaces.
-static int CompareVisSprites(const void *p1, const void *p2)
+
+// [ZE]: Upstream sorted gl_vsprorder directly with CompareVisSprites, which read both sprites' objects (flags2, tracer,
+// renderflags, frame, and the tracer's own) in every comparison. The sort now orders pointers to one key per sprite, filled
+// once with everything the comparator reads, so a comparison touches only keys. The comparator gives the same result for the
+// same pair of sprites, so the sort makes the same comparisons and swaps and ends in the same order.
+typedef struct
 {
-	gl_vissprite_t* spr1 = *(gl_vissprite_t*const*)p1;
-	gl_vissprite_t* spr2 = *(gl_vissprite_t*const*)p2;
+	gl_vissprite_t *spr;
+	const void *tracer; // spr->mobj->tracer if the sprite is "linkdraw" (see below), else NULL; only compared
+	float tz, tracertz;
+	INT32 dispoffset;
+	INT32 transparency; // from the sprite's own object, as an ordinary or same-tracer comparison takes it
+	INT32 mixedtransparency; // from the sprite's own object, as a linkdraw-versus-other comparison takes it
+	INT32 tracertransparency; // from the tracer (linkdraw sprites only)
+	boolean bbox;
+} hwr_spritesortkey_t;
+
+static hwr_spritesortkey_t hwr_spritesortkeys[MAXVISSPRITES];
+static hwr_spritesortkey_t *hwr_spritesortorder[MAXVISSPRITES];
+
+// [ZE]: The comparator's transparency expression, from CompareVisSprites.
+static INT32 HWR_SpriteSortTransparency(int renderflags, int frame)
+{
+	return (renderflags & RF_TRANSMASK) ?
+		((renderflags & RF_TRANSMASK)>>RF_TRANSSHIFT) :
+		((frame & FF_TRANSMASK)>>FF_TRANSSHIFT);
+}
+
+// [ZE]: Fills a key with what CompareVisSprites read from the sprite and its objects.
+static void HWR_FillSpriteSortKey(hwr_spritesortkey_t *key, gl_vissprite_t *spr)
+{
+	memset(key, 0, sizeof(*key));
+	key->spr = spr;
+	key->bbox = spr->bbox;
+
+	// bbox doesn't need to be sorted: the comparison returns before reading anything else
+	if (spr->bbox)
+		return;
+
+	key->tz = spr->tz;
+	key->tracertz = spr->tracertz;
+	key->dispoffset = spr->dispoffset;
+
+	// check for precip first, because then spr->mobj is actually a precipmobj_t and does not have flags2 or tracer
+	if (!spr->precip && (spr->mobj->flags2 & MF2_LINKDRAW) && spr->mobj->tracer)
+	{
+		key->tracer = spr->mobj->tracer;
+		key->tracertransparency = HWR_SpriteSortTransparency(spr->mobj->tracer->renderflags, spr->mobj->tracer->frame);
+	}
+
+	// The comparison of a linkdraw sprite with another kind takes a non-linkdraw sprite's renderflags from its object even
+	// for precipitation, while the other takes 0 for precipitation; both take its frame from the object.
+	key->mixedtransparency = HWR_SpriteSortTransparency(spr->mobj->renderflags, spr->mobj->frame);
+	key->transparency = HWR_SpriteSortTransparency((spr->precip ? 0 : spr->mobj->renderflags), spr->mobj->frame);
+}
+
+static int CompareVisSpriteKeys(const void *p1, const void *p2)
+{
+	const hwr_spritesortkey_t *key1 = *(hwr_spritesortkey_t*const*)p1;
+	const hwr_spritesortkey_t *key2 = *(hwr_spritesortkey_t*const*)p2;
 	int idiff;
 	float fdiff;
 	float tz1, tz2;
@@ -6869,93 +6925,89 @@ static int CompareVisSprites(const void *p1, const void *p2)
 	int transparency1;
 	int transparency2;
 
-	int renderflags1;
-	int renderflags2;
-
-	int frame1;
-	int frame2;
-
+	// [ZE]: Upstream also held each sprite's renderflags and frame here; the keys hold the transparencies instead.
 	int linkdraw1;
 	int linkdraw2;
 
 	// bbox doesn't need to be sorted
-	if (spr1->bbox || spr2->bbox)
+	// [ZE]: From the keys, as everything below.
+	if (key1->bbox || key2->bbox)
 		return 0;
 
-	// check for precip first, because then sprX->mobj is actually a precipmobj_t and does not have flags2 or tracer
-	linkdraw1 = !spr1->precip && (spr1->mobj->flags2 & MF2_LINKDRAW) && spr1->mobj->tracer;
-	linkdraw2 = !spr2->precip && (spr2->mobj->flags2 & MF2_LINKDRAW) && spr2->mobj->tracer;
+	// [ZE]: The key has a tracer only for a linkdraw sprite (upstream's test of the sprite and its object).
+	linkdraw1 = key1->tracer != NULL;
+	linkdraw2 = key2->tracer != NULL;
 
 	// ^ is the XOR operation
 	// if comparing a linkdraw and non-linkdraw sprite or 2 linkdraw sprites with different tracers, then use
 	// the tracer's properties instead of the main sprite's.
-	if ((linkdraw1 && linkdraw2 && spr1->mobj->tracer != spr2->mobj->tracer) || (linkdraw1 ^ linkdraw2))
+	// [ZE]: The tracers are compared through the keys.
+	if ((linkdraw1 && linkdraw2 && key1->tracer != key2->tracer) || (linkdraw1 ^ linkdraw2))
 	{
 		if (linkdraw1)
 		{
-			tz1 = spr1->tracertz;
-			renderflags1 = spr1->mobj->tracer->renderflags;
-			frame1 = spr1->mobj->tracer->frame;
+			// [ZE]: The tracer's transparency, which upstream worked out from its renderflags and frame here.
+			tz1 = key1->tracertz;
+			transparency1 = key1->tracertransparency;
 		}
 		else
 		{
-			tz1 = spr1->tz;
-			renderflags1 = spr1->mobj->renderflags;
-			frame1 = spr1->mobj->frame;
+			// [ZE]: The sprite's own, taking its renderflags from the object even for precipitation.
+			tz1 = key1->tz;
+			transparency1 = key1->mixedtransparency;
 		}
 		if (linkdraw2)
 		{
-			tz2 = spr2->tracertz;
-			renderflags2 = spr2->mobj->tracer->renderflags;
-			frame2 = spr2->mobj->tracer->frame;
+			// [ZE]: As for the first sprite.
+			tz2 = key2->tracertz;
+			transparency2 = key2->tracertransparency;
 		}
 		else
 		{
-			tz2 = spr2->tz;
-			renderflags2 = spr2->mobj->renderflags;
-			frame2 = spr2->mobj->frame;
+			// [ZE]: As for the first sprite.
+			tz2 = key2->tz;
+			transparency2 = key2->mixedtransparency;
 		}
 	}
 	else
 	{
-		tz1 = spr1->tz;
-		renderflags1 = (spr1->precip ? 0 : spr1->mobj->renderflags);
-		frame1 = spr1->mobj->frame;
-		tz2 = spr2->tz;
-		renderflags2 = (spr2->precip ? 0 : spr2->mobj->renderflags);
-		frame2 = spr2->mobj->frame;
+		// [ZE]: The sprite's own transparency, with no renderflags for precipitation.
+		tz1 = key1->tz;
+		transparency1 = key1->transparency;
+		tz2 = key2->tz;
+		transparency2 = key2->transparency;
 	}
 
 	// first compare transparency flags, then compare tz, then compare dispoffset
-
-	transparency1 = (renderflags1 & RF_TRANSMASK) ?
-		((renderflags1 & RF_TRANSMASK)>>RF_TRANSSHIFT) :
-		((frame1 & FF_TRANSMASK)>>FF_TRANSSHIFT);
-
-	transparency2 = (renderflags2 & RF_TRANSMASK) ?
-		((renderflags2 & RF_TRANSMASK)>>RF_TRANSSHIFT) :
-		((frame2 & FF_TRANSMASK)>>FF_TRANSSHIFT);
+	// [ZE]: Upstream worked out transparency1 and transparency2 from the renderflags and frames here (HWR_SpriteSortTransparency).
 
 	idiff = transparency1 - transparency2;
 	if (idiff != 0) return idiff;
 
 	fdiff = tz2 - tz1; // this order seems correct when checking with apitrace. Back to front.
 	if (fabsf(fdiff) < 1.0E-36f)
-		return spr1->dispoffset - spr2->dispoffset; // smallest dispoffset first if sprites are at (almost) same location.
+		return key1->dispoffset - key2->dispoffset; // [ZE]: From the keys. Smallest dispoffset first if sprites are at (almost) same location.
 	else if (fdiff > 0)
 		return 1;
 	else
 		return -1;
 }
 
+// [ZE]: Fills the keys, sorts pointers to them, and puts the sprites in gl_vsprorder in that order (upstream sorted gl_vsprorder
+// itself with CompareVisSprites).
 static void HWR_SortVisSprites(void)
 {
 	UINT32 i;
 	for (i = 0; i < gl_visspritecount; i++)
 	{
-		gl_vsprorder[i] = HWR_GetVisSprite(i);
+		// [ZE]: Upstream stored the sprite in gl_vsprorder here.
+		HWR_FillSpriteSortKey(&hwr_spritesortkeys[i], HWR_GetVisSprite(i));
+		hwr_spritesortorder[i] = &hwr_spritesortkeys[i];
 	}
-	qsort(gl_vsprorder, gl_visspritecount, sizeof(gl_vissprite_t*), CompareVisSprites);
+	qsort(hwr_spritesortorder, gl_visspritecount, sizeof(hwr_spritesortkey_t*), CompareVisSpriteKeys);
+	// [ZE]: The sorted sprites go to gl_vsprorder.
+	for (i = 0; i < gl_visspritecount; i++)
+		gl_vsprorder[i] = hwr_spritesortorder[i]->spr;
 }
 
 // A drawnode is something that points to a 3D floor, 3D side, or masked

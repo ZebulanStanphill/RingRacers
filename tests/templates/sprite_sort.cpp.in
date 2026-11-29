@@ -1,0 +1,208 @@
+#include <cassert>
+#include <cstddef>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <memory>
+#include <random>
+#include <vector>
+#include "doomdef.h"
+#include "p_mobj.h"
+#include "p_pspr.h"
+#include "r_defs.h"
+#include "r_things.h"
+#include "hardware/hw_glob.h"
+#undef min
+#undef max
+
+// Stand-ins for the sprite store: a scene fills testSprites and sets gl_visspritecount.
+static UINT32 gl_visspritecount;
+static gl_vissprite_t testSprites[MAXVISSPRITES];
+gl_vissprite_t *gl_vsprorder[MAXVISSPRITES];
+static gl_vissprite_t *HWR_GetVisSprite(UINT32 n) { assert(n < MAXVISSPRITES); return &testSprites[n]; }
+void I_Error(const char *, ...) { std::abort(); }
+
+@@BASELINE@@
+@@KEY@@
+@@TRANSPARENCY@@
+@@FILL@@
+@@COMPARE@@
+@@SORT@@
+// The same code with one mistake each, which the checks below must notice.
+@@BAD_COMPARE@@
+@@BAD_FILL@@
+
+// Every object a scene refers to; a precipitation sprite's object is a precipmobj_t, which is shorter than a mobj_t,
+// so reading its flags2 or tracer is a heap overflow that the address sanitizer reports.
+struct Scene {
+    std::vector<std::unique_ptr<mobj_t>> mobjs;
+    std::vector<std::unique_ptr<precipmobj_t>> precips;
+    std::vector<mobj_t *> tracers;
+};
+
+static const float kTz[] = {
+    0.0f, -0.0f, 1.0f, 1.0f, 2.0f, 2.0f, -3.5f, 100.0f,
+    // Differences below 1.0E-36f count as equal; one above it does not
+    5.0E-37f, -5.0E-37f, 2.0E-37f, 1.0E-36f, 2.5E-36f, 1.0E-30f,
+    std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(),
+    -std::numeric_limits<float>::infinity(), std::numeric_limits<float>::max(), -std::numeric_limits<float>::max(),
+};
+static const INT32 kDisp[] = {
+    0, 0, 1, -1, 2, -2, 7, INT32_MAX, INT32_MIN, INT32_MAX - 1, INT32_MIN + 1, 1 << 30, -(1 << 30),
+};
+
+struct Rng {
+    std::mt19937_64 engine;
+    explicit Rng(uint64_t seed) : engine(seed) {}
+    uint32_t below(uint32_t n) { return (uint32_t)(engine() % n); }
+    bool chance(uint32_t percent) { return below(100) < percent; }
+    float tz() {
+        if (chance(15)) return (float)(int)below(5) - 2.0f;
+        return kTz[below(sizeof(kTz) / sizeof(kTz[0]))];
+    }
+    INT32 dispoffset() {
+        if (chance(30)) return (INT32)below(5) - 2;
+        return kDisp[below(sizeof(kDisp) / sizeof(kDisp[0]))];
+    }
+    // Transparency bits in the render flags or the frame, as often absent as present, with other bits around them
+    UINT32 renderflags() {
+        UINT32 flags = (UINT32)engine() & 0x0FFFFFFFu;
+        if (chance(10)) flags &= 0x00000FFFu;
+        UINT32 trans = chance(50) ? 0 : below(16);
+        return flags | (trans << RF_TRANSSHIFT);
+    }
+    UINT32 frame() {
+        UINT32 frame = (UINT32)engine() & 0xFF00FFFFu;
+        if (chance(10)) frame &= 0x0000FFFFu;
+        UINT32 trans = chance(40) ? 0 : below(16);
+        return frame | (trans << FF_TRANSSHIFT);
+    }
+};
+
+static mobj_t *NewMobj(Scene &scene, Rng &rng)
+{
+    scene.mobjs.emplace_back(new mobj_t());
+    mobj_t *mo = scene.mobjs.back().get();
+    memset((void *)mo, 0, sizeof(*mo));
+    mo->renderflags = rng.renderflags();
+    mo->frame = rng.frame();
+    mo->flags2 = rng.chance(50) ? MF2_LINKDRAW : 0;
+    return mo;
+}
+
+// A scene of count sprites: ordinary, precipitation with arbitrary flags, bbox, linkdraw sprites that share tracers and
+// ones that don't, and sprites that carry a tracer without being linkdraw (no flag, or precipitation).
+static void MakeScene(Scene &scene, Rng &rng, UINT32 count)
+{
+    UINT32 pool = 1 + rng.below(4);
+    for (UINT32 i = 0; i < pool; i++) scene.tracers.push_back(NewMobj(scene, rng));
+    gl_visspritecount = count;
+    for (UINT32 i = 0; i < count; i++) {
+        gl_vissprite_t *spr = &testSprites[i];
+        memset((void *)spr, 0, sizeof(*spr));
+        spr->tz = rng.tz();
+        spr->tracertz = rng.tz();
+        spr->dispoffset = rng.dispoffset();
+        uint32_t kind = rng.below(100);
+        if (kind < 12) {
+            // bbox: the comparison must not read anything else, so its object is a dangling pointer
+            spr->bbox = true;
+            spr->mobj = rng.chance(50) ? nullptr : reinterpret_cast<mobj_t *>(uintptr_t(1) << 40);
+            spr->precip = rng.chance(50);
+        } else if (kind < 32) {
+            spr->precip = true;
+            scene.precips.emplace_back(new precipmobj_t());
+            precipmobj_t *pm = scene.precips.back().get();
+            memset((void *)pm, 0, sizeof(*pm));
+            pm->renderflags = rng.renderflags();
+            pm->frame = rng.frame();
+            // What a wrongly read flags2 would say; the tracer lies past the end of a precipmobj_t, where ASan watches
+            static_assert(offsetof(mobj_t, flags2) + sizeof(UINT32) <= sizeof(precipmobj_t), "flags2 is inside a precipmobj_t");
+            static_assert(offsetof(mobj_t, tracer) >= sizeof(precipmobj_t), "tracer is past the end of a precipmobj_t");
+            UINT32 linkflag = MF2_LINKDRAW;
+            memcpy(reinterpret_cast<char *>(pm) + offsetof(mobj_t, flags2), &linkflag, sizeof(linkflag));
+            spr->mobj = reinterpret_cast<mobj_t *>(pm);
+        } else {
+            mobj_t *mo = NewMobj(scene, rng);
+            if (kind < 60) {
+                // linkdraw: the flag and a tracer from the pool (so that sprites share them)
+                mo->flags2 |= MF2_LINKDRAW;
+                mo->tracer = scene.tracers[rng.below((uint32_t)scene.tracers.size())];
+            } else if (kind < 70) {
+                mo->flags2 |= MF2_LINKDRAW; // flag without a tracer
+            } else if (kind < 80) {
+                mo->flags2 &= ~(UINT32)MF2_LINKDRAW; // tracer without the flag
+                mo->tracer = scene.tracers[rng.below((uint32_t)scene.tracers.size())];
+            }
+            spr->mobj = mo;
+        }
+    }
+}
+
+static const char *Name(const char *what, int scene) { static char text[96]; snprintf(text, sizeof(text), "%s (scene %d)", what, scene); return text; }
+
+// The comparator the new sort uses, on the keys of two sprites made with fill.
+template<class Fill, class Compare>
+static int Mismatches(Fill fill, Compare compare, UINT32 count)
+{
+    std::vector<hwr_spritesortkey_t> keys(count);
+    for (UINT32 i = 0; i < count; i++) fill(&keys[i], &testSprites[i]);
+    int bad = 0;
+    for (UINT32 a = 0; a < count; a++) {
+        for (UINT32 b = 0; b < count; b++) {
+            gl_vissprite_t *oldA = &testSprites[a], *oldB = &testSprites[b];
+            hwr_spritesortkey_t *keyA = &keys[a], *keyB = &keys[b];
+            if (OldCompareVisSprites(&oldA, &oldB) != compare(&keyA, &keyB)) ++bad;
+        }
+    }
+    return bad;
+}
+
+int main()
+{
+    int pairsChecked = 0, scenes = 0;
+    int badCompareFound = 0, badFillFound = 0, mixedPairs = 0;
+    for (int scene = 0; scene < 600; scene++) {
+        Rng rng(0x5EED0000u + (uint64_t)scene);
+        Scene data;
+        // Mostly small scenes, whose every ordered pair is checked; a few with a few hundred sprites, and one that fills the store
+        UINT32 count = scene == 599 ? MAXVISSPRITES : scene % 50 == 49 ? 200 + rng.below(100) : rng.below(40);
+        MakeScene(data, rng, count);
+
+        // (i) The same int for every ordered pair, the sprite with itself included
+        int bad = Mismatches(HWR_FillSpriteSortKey, CompareVisSpriteKeys, count);
+        if (bad) { fprintf(stderr, "%s: %d ordered pairs compare differently\n", Name("comparator", scene), bad); return 1; }
+        pairsChecked += (int)(count * count);
+        // The control counts pairs that really take the mixed branch, and the mistakes must show up
+        for (UINT32 a = 0; a < count; a++)
+            for (UINT32 b = 0; b < count; b++) {
+                const gl_vissprite_t *x = &testSprites[a], *y = &testSprites[b];
+                if (x->bbox || y->bbox) continue;
+                bool linkX = !x->precip && (x->mobj->flags2 & MF2_LINKDRAW) && x->mobj->tracer;
+                bool linkY = !y->precip && (y->mobj->flags2 & MF2_LINKDRAW) && y->mobj->tracer;
+                if (linkX != linkY) ++mixedPairs;
+            }
+        badCompareFound += Mismatches(HWR_FillSpriteSortKey, BadCompareVisSpriteKeys, count) != 0;
+        badFillFound += Mismatches(BadFillSpriteSortKey, CompareVisSpriteKeys, count) != 0;
+
+        // (ii) The same final order, from the same starting order and the same sort call
+        std::vector<gl_vissprite_t *> expected(count + 1); // never empty: qsort takes no null array
+        OldSortVisSprites(expected.data());
+        for (UINT32 i = 0; i < MAXVISSPRITES; i++) gl_vsprorder[i] = nullptr;
+        HWR_SortVisSprites();
+        for (UINT32 i = 0; i < count; i++)
+            if (gl_vsprorder[i] != expected[i]) { fprintf(stderr, "%s: position %u differs\n", Name("order", scene), i); return 1; }
+        for (UINT32 i = count; i < MAXVISSPRITES; i++)
+            if (gl_vsprorder[i]) { fprintf(stderr, "%s: wrote past the count\n", Name("order", scene)); return 1; }
+        scenes++;
+    }
+    // Negative controls: a wrong own transparency in the mixed branch, and a precipitation transparency that reads its flags
+    if (!badCompareFound) { fprintf(stderr, "negative control: the wrong mixed-branch transparency was not noticed\n"); return 1; }
+    if (!badFillFound) { fprintf(stderr, "negative control: the wrong precipitation transparency was not noticed\n"); return 1; }
+    if (!mixedPairs) { fprintf(stderr, "no scene compared a linkdraw sprite with another kind\n"); return 1; }
+    printf("%d scenes, %d ordered pairs, %d mixed; controls caught in %d and %d scenes\n", scenes, pairsChecked, mixedPairs, badCompareFound, badFillFound);
+    return 0;
+}

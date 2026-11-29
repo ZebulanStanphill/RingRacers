@@ -701,6 +701,28 @@ Use the CTest filter under Running to select the cases below by name.
   polygon flags. A sort that ignores light table IDs produces a different
   permutation in the light table case.
 
+- **Sprite sort keys:** run `ctest -R '^sprite_sort'` to compare the production
+  sprite sort with the one it replaced, frozen in
+  `fixtures/sprite-sort-baseline.c` (the comparator that read both sprites'
+  objects in every comparison, and the sort that called it). The test extracts
+  the production key, key fill, comparator, and `HWR_SortVisSprites` from
+  `hw_main.c`. It builds 600 seeded scenes of up to 2,048 sprites: ordinary
+  ones, precipitation with arbitrary render flags and frame bits (each on an
+  object only as long as a `precipmobj_t`, so reading its tracer is a heap
+  overflow that the address sanitizer reports), bbox sprites on dangling
+  objects, linkdraw sprites sharing tracers or not, and sprites with a tracer
+  but no linkdraw flag, with equal, nearly equal (below and above
+  `1.0E-36f`), NaN, and infinite depths and `dispoffset` values at both ends
+  of the range. For every ordered pair of sprites in a scene, the key
+  comparator must return exactly the int the old comparator returns, and the
+  final `gl_vsprorder` must equal the old sort's, which is how the picture
+  stays the same: `qsort` makes the same comparisons and swaps when the count,
+  the element width, and every comparison result are the same. The test is
+  built with `-fwrapv`, since `dispoffset` differences overflow as they do in
+  the engine's builds. Two negative controls (the wrong own transparency in the
+  linkdraw-versus-other branch, and a precipitation sprite that takes its render
+  flags from its object) must each change a result in some scene.
+
 - **Sprite brightmaps:** run `ctest -R '^sprite_brightmap'` to check brightmap
   admission, rotation, cache lifetime, and binding. The test runs the shared
   Software lookup, real patch converters and pixel reader, production sprite
