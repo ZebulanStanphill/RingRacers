@@ -135,6 +135,9 @@ set_tests_properties(shared_brightmap_gl_update shared_brightmap_texture
 regression(sprite_fade sprite_fade)
 regression(sprite_height sprite_height)
 regression(sprite_slices sprite_slices)
+regression(console_slide console_slide)
+# A control without the stall clamp converts a float that overflows a fixed_t, which production's clamp prevents
+target_compile_options(console_slide PRIVATE -fno-sanitize=float-cast-overflow)
 regression(skybox_visibility_desktop skybox_visibility HWRENDER)
 regression(skybox_visibility_uwp skybox_visibility HWRENDER _UWP)
 regression(shadow_draw shadow_draw)

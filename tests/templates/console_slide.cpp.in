@@ -1,0 +1,310 @@
+// How fast the console slides open and shut (CON_MoveConsole and the part of CON_Drawer that decides when it is still,
+// src/console.c). Upstream moved it by renderdeltatics, the time of one game loop; a loop that took over a tic skips
+// drawing the next frame, and that frame's time was lost, so at low frame rates the console slid slower than its speed.
+// It now moves by the time since it last moved, whatever the frames in between: the first frame of a move still uses
+// the loop's time, an idle console forgets its last move so that the next one starts from the loop's time too, and a
+// long stall completes the move without overflowing the fixed-point time.
+//
+// The production functions run here as they are, with a clock the test sets. Each scenario drives a "game": it
+// advances the clock, sets the loop's time, and calls the drawer's decision. The negative controls are copies of the
+// production text with one piece changed; each must fail at least one check, or the checks aren't tight enough.
+//
+// A failed check prints its name and the program exits with 1, so a failing run neither aborts nor dumps core.
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include "doomdef.h"
+#include "console.h"
+#include "i_system.h"
+#include "r_main.h"
+#include "screen.h"
+
+// The clock: one tic is 1,000,000 units, so a time in tics is exact
+static const UINT64 kPrecision = (UINT64)TICRATE * 1000000;
+static double clockTics;
+precise_t I_GetPreciseTime(void) { return (precise_t)std::llround(clockTics * 1000000) + 1; }
+UINT64 I_GetPrecisePrecision(void) { return kPrecision; }
+viddef_t vid;
+fixed_t renderdeltatics;
+consvar_t cons_speed;
+
+INT32 con_destlines;
+static INT32 con_curlines;
+static tic_t con_tick;
+#define Lock_state()
+#define Unlock_state()
+
+@@FIXED_MUL@@
+namespace production {
+@@MOVETIME@@
+@@MOVE@@
+static void Drawer()
+{
+@@DRAWER@@
+}
+}
+namespace use_loop_time {
+@@USE_LOOP_TIME_MOVETIME@@
+@@USE_LOOP_TIME@@
+static void Drawer()
+{
+@@USE_LOOP_TIME_DRAWER@@
+}
+}
+namespace never_remembers_time {
+@@NEVER_REMEMBERS_TIME_MOVETIME@@
+@@NEVER_REMEMBERS_TIME@@
+static void Drawer()
+{
+@@NEVER_REMEMBERS_TIME_DRAWER@@
+}
+}
+namespace no_stall_clamp {
+@@NO_STALL_CLAMP_MOVETIME@@
+@@NO_STALL_CLAMP@@
+static void Drawer()
+{
+@@NO_STALL_CLAMP_DRAWER@@
+}
+}
+namespace short_stall_clamp {
+@@SHORT_STALL_CLAMP_MOVETIME@@
+@@SHORT_STALL_CLAMP@@
+static void Drawer()
+{
+@@SHORT_STALL_CLAMP_DRAWER@@
+}
+}
+namespace first_frame_stands_still {
+@@FIRST_FRAME_STANDS_STILL_MOVETIME@@
+@@FIRST_FRAME_STANDS_STILL@@
+static void Drawer()
+{
+@@FIRST_FRAME_STANDS_STILL_DRAWER@@
+}
+}
+namespace remembers_when_still {
+@@REMEMBERS_WHEN_STILL_MOVETIME@@
+@@REMEMBERS_WHEN_STILL@@
+static void Drawer()
+{
+@@REMEMBERS_WHEN_STILL_DRAWER@@
+}
+}
+namespace wrong_units {
+@@WRONG_UNITS_MOVETIME@@
+@@WRONG_UNITS@@
+static void Drawer()
+{
+@@WRONG_UNITS_DRAWER@@
+}
+}
+namespace same_instant_moves_nothing {
+@@SAME_INSTANT_MOVES_NOTHING_MOVETIME@@
+@@SAME_INSTANT_MOVES_NOTHING@@
+static void Drawer()
+{
+@@SAME_INSTANT_MOVES_NOTHING_DRAWER@@
+}
+}
+
+struct Impl
+{
+    const char *name;
+    void (*drawer)();
+    int failures;
+    std::string first;
+};
+#define IMPL(ns) {#ns, ns::Drawer, 0, ""}
+
+static void Fail(Impl &impl, const std::string &what)
+{
+    if (!impl.failures++)
+        impl.first = what;
+    if (!std::strcmp(impl.name, "production"))
+        std::fprintf(stderr, "FAIL %s\n", what.c_str());
+}
+
+// A console 200 lines high that is shut, with the given speed and screen scale, left still for a while so that it
+// doesn't remember a move from the scenario before
+static void Start(Impl &impl, int speed, int scale = 1)
+{
+    cons_speed.value = speed;
+    vid.fdupy = scale * FRACUNIT;
+    con_destlines = con_curlines = 0;
+    con_tick = 5;
+    clockTics += 1000;
+    impl.drawer();
+    clockTics += 1000;
+    impl.drawer();
+}
+// Opening or closing: the target changes, and the first frame of the move is the next call
+static void MoveTo(INT32 lines) { con_destlines = lines; }
+// One frame: the clock moves on by `elapsed` tics since the last frame, the game loop reports `loop` tics, and the
+// drawer runs
+static void Frame(Impl &impl, double elapsed, double loop)
+{
+    clockTics += elapsed;
+    renderdeltatics = (fixed_t)std::llround(loop * FRACUNIT);
+    impl.drawer();
+}
+static void Expect(Impl &impl, const char *name, INT32 lines, INT32 tolerance = 1)
+{
+    if (std::abs(con_curlines - lines) > tolerance)
+        Fail(impl, std::string(name) + ": the console is at " + std::to_string(con_curlines) + " lines, expected " + std::to_string(lines));
+}
+
+static void Cases(Impl &impl)
+{
+    // A frame every tic, each loop one tic: 8 lines a frame at speed 8
+    Start(impl, 8);
+    MoveTo(200);
+    for (int i = 0; i < 10; i++) Frame(impl, 1, 1);
+    Expect(impl, "a frame every tic", 80);
+
+    // The same wall-clock time with every other frame skipped: the loop reports one tic, the console moved for two
+    Start(impl, 8);
+    MoveTo(200);
+    Frame(impl, 1, 1); // the first frame of a move: the loop's time, 8 lines
+    for (int i = 0; i < 9; i++) Frame(impl, 2, 1);
+    Expect(impl, "every other frame skipped", 8 + 9 * 16);
+    Start(impl, 8);
+    MoveTo(200);
+    Frame(impl, 1, 1);
+    for (int i = 0; i < 9; i++) Frame(impl, 1, 1);
+    Expect(impl, "the same time without skipped frames", 80 + 0);
+
+    // The same time passes whether it passes in one frame or in many
+    Start(impl, 8);
+    MoveTo(200);
+    Frame(impl, 1, 1);
+    Frame(impl, 6, 1);
+    const INT32 oneFrame = con_curlines;
+    Start(impl, 8);
+    MoveTo(200);
+    Frame(impl, 1, 1);
+    for (int i = 0; i < 6; i++) Frame(impl, 1, 1);
+    if (std::abs(con_curlines - oneFrame) > 1)
+        Fail(impl, "six tics in one frame and in six frames differ: " + std::to_string(oneFrame) + " and " + std::to_string(con_curlines));
+
+    // Frames of irregular length, with loop times that have nothing to do with them
+    Start(impl, 8);
+    MoveTo(400);
+    {
+        const double gaps[] = {0.3, 2.7, 1.1, 0.01, 4.0, 0.5, 0.5, 3.2, 1.0};
+        const double loops[] = {1, 0.2, 1, 1, 0.3, 1, 0.02, 1, 1};
+        double total = 0.5;
+        Frame(impl, 1, 0.5);
+        for (int i = 0; i < 9; i++) { Frame(impl, gaps[i], loops[i]); total += gaps[i]; }
+        Expect(impl, "irregular frames", (INT32)std::floor(8 * total));
+    }
+
+    // Many frames shorter than a line's worth keep the fractions
+    Start(impl, 8);
+    MoveTo(200);
+    Frame(impl, 1, 0.1);
+    for (int i = 0; i < 49; i++) Frame(impl, 0.1, 0.1);
+    Expect(impl, "fifty frames of a tenth of a tic", 40);
+
+    // The screen's scale and the setting's speed
+    Start(impl, 8, 2);
+    MoveTo(400);
+    for (int i = 0; i < 10; i++) Frame(impl, 1, 1);
+    Expect(impl, "a screen scaled twice", 160);
+    Start(impl, 16);
+    MoveTo(400);
+    for (int i = 0; i < 10; i++) Frame(impl, 1, 1);
+    Expect(impl, "twice the speed", 160);
+
+    // Closing moves the same way, and the blinking cursor is hidden for good from its first frame; opening leaves it
+    Start(impl, 8);
+    MoveTo(200);
+    Frame(impl, 1, 1);
+    if (con_tick != 5) Fail(impl, "opening changed the cursor's blink");
+    con_curlines = 200;
+    Frame(impl, 1, 1);
+    MoveTo(0);
+    Frame(impl, 1, 1);
+    if (con_tick) Fail(impl, "closing: the cursor still blinks on a console that is being closed");
+    for (int i = 0; i < 4; i++) Frame(impl, 2, 1);
+    Expect(impl, "closing with skipped frames", 200 - 8 - 4 * 16);
+    for (int i = 0; i < 20; i++) Frame(impl, 2, 1);
+    Expect(impl, "closed", 0, 0);
+
+    // Stalls: the move completes, however long the pause is, and doesn't wrap around (a pause of ten minutes is 21,000
+    // tics, an hour is 126,000)
+    for (double stall : {64.0, 70.0, 5000.0, 21000.0, 126000.0, 8.0e6})
+    {
+        Start(impl, 8);
+        MoveTo(200);
+        Frame(impl, 1, 1);
+        Frame(impl, stall, 1);
+        Expect(impl, ("opening after a stall of " + std::to_string((long)stall) + " tics").c_str(), 200, 0);
+        Start(impl, 8);
+        con_curlines = 200; con_destlines = 200;
+        Frame(impl, 1, 1);
+        MoveTo(0);
+        Frame(impl, 1, 1);
+        Frame(impl, stall, 1);
+        Expect(impl, ("closing after a stall of " + std::to_string((long)stall) + " tics").c_str(), 0, 0);
+    }
+    // A pause that doesn't finish the move moves it by the time that passed
+    Start(impl, 8);
+    MoveTo(200);
+    Frame(impl, 1, 1);
+    Frame(impl, 10, 1);
+    Expect(impl, "a pause of ten tics", 8 + 80);
+
+    // A console that has been still forgets its last move: a long time after it came to rest, the first frame of the next
+    // move is the loop's time, not the time since the move before
+    Start(impl, 8);
+    MoveTo(200);
+    for (int i = 0; i < 40; i++) Frame(impl, 1, 1); // done
+    Expect(impl, "open", 200, 0);
+    for (int i = 0; i < 5; i++) Frame(impl, 50, 1); // still for 250 tics
+    MoveTo(0);
+    Frame(impl, 1, 1);
+    Expect(impl, "the first frame after a long rest", 192);
+
+    // A frame at the very instant of the last one moves by the loop's time
+    Start(impl, 8);
+    MoveTo(200);
+    Frame(impl, 1, 1);
+    Frame(impl, 0, 1);
+    Expect(impl, "two frames at one instant", 16);
+
+    // Instant
+    Start(impl, 0);
+    MoveTo(200);
+    Frame(impl, 1, 1);
+    Expect(impl, "with no speed the console is there at once", 200, 0);
+}
+
+int main()
+{
+    Impl impls[] = {IMPL(production), IMPL(use_loop_time), IMPL(never_remembers_time), IMPL(no_stall_clamp),
+        IMPL(short_stall_clamp), IMPL(first_frame_stands_still), IMPL(remembers_when_still), IMPL(wrong_units),
+        IMPL(same_instant_moves_nothing)};
+    for (Impl &impl : impls)
+        Cases(impl);
+    int status = 0;
+    if (impls[0].failures)
+    {
+        std::fprintf(stderr, "production: %d checks failed, first: %s\n", impls[0].failures, impls[0].first.c_str());
+        status = 1;
+    }
+    for (size_t i = 1; i < sizeof impls / sizeof *impls; i++)
+    {
+        if (!impls[i].failures)
+        {
+            std::fprintf(stderr, "negative control %s: no check failed\n", impls[i].name);
+            status = 1;
+        }
+        else
+            std::printf("negative control %s failed %d checks, first: %s\n", impls[i].name, impls[i].failures, impls[i].first.c_str());
+    }
+    if (!status)
+        std::puts("the console slides by elapsed time whatever frames were skipped, and each control fails");
+    return status;
+}

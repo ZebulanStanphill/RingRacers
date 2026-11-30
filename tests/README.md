@@ -1981,6 +1981,19 @@ in `generate.py`, and register its executable in `CMakeLists.txt`. Register extr
   text each and all fail: hiding marked things in every view, never, or in the skybox along with everything else,
   hiding by another flag, hiding the marked thing but still drawing its hitbox, drawing rain in the skybox, never
   drawing it, drawing it only in the skybox, never setting the flag, and never clearing it.
+- **Console slide:** `console_slide` runs the production `CON_MoveConsole`, and the part of `CON_Drawer` that decides
+  when the console is still, with a clock the test sets and a loop time (`renderdeltatics`) it sets separately, so
+  frames the game loop skipped can be told from time that passed. A frame every tic moves 8 lines at the default speed;
+  with every other frame skipped, the same wall-clock time gives the same position (the first frame of a move still uses the
+  loop's time); six tics in one frame or six frames agree; irregular frames with unrelated loop times, fifty frames of a
+  tenth of a tic (the fractions are kept), the screen's scale and the speed setting, closing (the cursor stops blinking
+  on its first frame, and opening leaves it), stalls of 64 tics to 8 million (the move completes and the time can't
+  overflow the fixed-point value), a console that was still for 250 tics (its next move starts from the loop's time),
+  two frames at one instant, and a speed of 0 (instant) each have a named check. The negative controls change one piece
+  of the production text each, and each fails: the loop's time always, the time never remembered, no clamp on a stall,
+  a clamp of one tic, a first frame that doesn't move, a still console that keeps its last move, the wrong time unit,
+  and no move for a frame at the very instant of the last. (This test builds without the float-conversion sanitizer,
+  since the control without the clamp converts a time too long for a `fixed_t`.)
 - **Crossed light slices of a sprite:** `sprite_slices` runs the production loop of `HWR_SplitSprite` over a sprite's
   light bands, and the piece after it, as they are, with the calls that light and draw a polygon stubbed, and checks
   every polygon handed to the renderer: at neither end is its bottom over its top, its texture coordinates stay

@@ -357,6 +357,31 @@ def generate(engine, output):
         "PRODUCTION": skybox_text,
         **{name: skybox_text.replace(original, replacement) for name, (original, replacement) in mutations.items()},
     }, output / "skybox_visibility.cpp")
+    console = Source(engine / "src/console.c")
+    slide = {
+        "MOVETIME": console.section("static precise_t con_movetime;", "\n\n"),
+        "MOVE": console.function("CON_MoveConsole"),
+        "DRAWER": console.section("\t// console movement\n", "\n\n\tif (con_curlines > 0)"),
+    }
+    # Each negative control changes one piece of how the console is moved by elapsed time.
+    mutations = {
+        "USE_LOOP_TIME": ("MOVE", "if (con_movetime && now > con_movetime)", "if (0)"),
+        "NEVER_REMEMBERS_TIME": ("MOVE", "\tcon_movetime = now;\n", ""),
+        "NO_STALL_CLAMP": ("MOVE", "tics < 64.0 ? tics : 64.0", "tics"),
+        "SHORT_STALL_CLAMP": ("MOVE", "tics < 64.0 ? tics : 64.0", "tics < 1.0 ? tics : 1.0"),
+        "FIRST_FRAME_STANDS_STILL": ("MOVE", "\telse\n\t\tdeltatics = renderdeltatics;", "\telse\n\t\tdeltatics = 0;"),
+        "REMEMBERS_WHEN_STILL": ("DRAWER", "con_movetime = 0;", "(void)0;"),
+        "WRONG_UNITS": ("MOVE", "* TICRATE / (double)I_GetPrecisePrecision()", "/ (double)I_GetPrecisePrecision()"),
+        "SAME_INSTANT_MOVES_NOTHING": ("MOVE", "now > con_movetime", "now >= con_movetime"),
+    }
+    parts = dict(slide, FIXED_MUL=Source(engine / "src/m_fixed.c").function("FixedMul"))
+    for name, (part, original, replacement) in mutations.items():
+        if slide[part].count(original) != 1:
+            raise ValueError(f"Could not inject the console slide {name} negative control")
+        for other in slide:
+            parts[f"{name}_{other}" if other != "MOVE" else name] = (
+                slide[other].replace(original, replacement) if other == part else slide[other])
+    render(templates / "console_slide.cpp.in", parts, output / "console_slide.cpp")
     shadow_hardware = Source(engine / "src/hardware/hw_main.c")
     shadow_software = Source(engine / "src/r_things.cpp")
     render(templates / "shadow_draw.cpp.in", {
