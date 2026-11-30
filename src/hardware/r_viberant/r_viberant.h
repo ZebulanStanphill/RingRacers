@@ -102,6 +102,18 @@ void VibeRant_BatchFatal(const char *message);
 
 boolean VibeRant_ApplyFadeMap(const UINT8 *table, size_t size, UINT32 tableId, UINT8 strength);
 void VibeRant_GetPresentTrace(INT32 *copied, INT32 *shown, UINT32 *copyframe, UINT32 *showframe);
+// The Xbox build's `UWP frame:` trace reads the present trace without making the main thread wait for the driver thread.
+// VibeRant_QueuePresentTrace queues the read after every command queued so far, so the driver thread runs it where the
+// main thread's VibeRant_GetPresentTrace would have waited, and keeps what it read. It returns false, reading nothing,
+// when there is no driver thread to run it (or VIBERANT_PRESENT_TRACES reads are already waiting to be taken), and the
+// caller then calls VibeRant_GetPresentTrace. VibeRant_TakePresentTrace hands over the oldest read the driver thread has
+// finished, or returns false if it hasn't finished one. VibeRant_WaitPresentTraces waits until it has finished all it was
+// given, and VibeRant_ForgetPresentTraces drops reads that will never finish (a driver thread abandoned after a hang).
+#define VIBERANT_PRESENT_TRACES 16
+boolean VibeRant_QueuePresentTrace(void);
+boolean VibeRant_TakePresentTrace(INT32 *copied, INT32 *shown, UINT32 *copyframe, UINT32 *showframe);
+void VibeRant_WaitPresentTraces(void);
+void VibeRant_ForgetPresentTraces(void);
 void VibeRant_LogPerf(double seconds);
 boolean VibeRant_CanRollSprite(void);
 

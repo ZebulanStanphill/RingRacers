@@ -412,6 +412,18 @@ static tic_t uwp_lastDrawTic;
 static INT32 uwp_lastPalette = INT32_MIN;
 static bool uwp_frameWanted, uwp_frameCaptured, uwp_worldDrawn;
 static INT32 uwp_frameWindow;
+#ifdef HAVE_VIBERANT
+// [UWP]: `UWP frame:` lines whose present slot the driver thread is still reading (see UWPTraceFinishFrame), oldest
+// first. Each holds the line up to its slot fields, which the main thread knows when the frame ends.
+static struct
+{
+	char head[640];
+	const char *present;
+} uwp_frameBacklog[VIBERANT_PRESENT_TRACES];
+static UINT32 uwp_backlogFirst, uwp_backlogCount;
+// Lines that waited for the driver thread because the backlog was full
+static UINT32 uwp_backlogSyncs;
+#endif
 static struct
 {
 	UINT32 frame;
@@ -486,8 +498,62 @@ void UWPTraceFade(const char *format, ...)
 	uwp_fadeLines++;
 }
 
+// [UWP]: The frame line, once its slot is known.
+static void UWPTraceEmitFrame(const char *head, const char *present, INT32 copied, INT32 shown, UINT32 copyframe, UINT32 showframe)
+{
+	char line[1024];
+	snprintf(line, sizeof line, "%sslot=%d/shown=%d copyf=%u/showf=%u present=%s\n",
+		head, copied, shown, copyframe, showframe, present);
+	I_OutputMsg("%s", line);
+}
+
+#ifdef HAVE_VIBERANT
+// [UWP]: Logs the backlog's lines whose slot the driver thread has read, oldest first. With wait, it first waits for the driver
+// thread to read them all, so nothing stays behind.
+static void UWPTraceDrainFrames(bool wait)
+{
+	if (!uwp_backlogCount)
+		return;
+	if (wait)
+		VibeRant_WaitPresentTraces();
+	bool abandoned = false;
+	while (uwp_backlogCount)
+	{
+		INT32 copied, shown;
+		UINT32 copyframe, showframe;
+		if (!VibeRant_TakePresentTrace(&copied, &shown, &copyframe, &showframe))
+		{
+			if (!wait)
+				return;
+			// The driver thread will never run the read (it was abandoned after a hang): log what the driver has now.
+			VibeRant_GetPresentTrace(&copied, &shown, &copyframe, &showframe);
+			abandoned = true;
+		}
+		UWPTraceEmitFrame(uwp_frameBacklog[uwp_backlogFirst].head, uwp_frameBacklog[uwp_backlogFirst].present,
+			copied, shown, copyframe, showframe);
+		uwp_backlogFirst = (uwp_backlogFirst + 1) % VIBERANT_PRESENT_TRACES;
+		uwp_backlogCount--;
+	}
+	if (abandoned)
+		VibeRant_ForgetPresentTraces();
+}
+#endif
+
+// [UWP]: Logs every frame line still waiting for its slot, for the places where waiting does no harm: before the driver shuts
+// down or the renderer changes, and the end of the game.
+void UWPTraceFlush(void)
+{
+#ifdef HAVE_VIBERANT
+	UWPTraceDrainFrames(true);
+#endif
+}
+
 void UWPTraceLevelLoad(boolean loaded)
 {
+#ifdef HAVE_VIBERANT
+	// [UWP]: A level load is a place to wait for the frame lines that still lack their slot.
+	UWPTraceDrainFrames(true);
+#endif
 	const precise_t now = UWPTraceNow();
 	if (uwp_traceState != (INT32)gamestate)
 		UWPTraceGamestate(uwp_traceState, (INT32)gamestate);
@@ -597,24 +663,53 @@ static void UWPTraceFinishFrame(bool wipe, bool presented)
 			UWPTraceFade("st_palette=%d->%d", uwp_lastPalette, st_palette);
 		uwp_lastPalette = st_palette;
 	}
+#ifdef HAVE_VIBERANT
+	// [UWP]: Log the lines the driver thread has finished. A frame that isn't traced means the window has closed (or
+	// hasn't opened), so there the main thread waits for the rest.
+	UWPTraceDrainFrames(!uwp_frameWanted);
+#endif
 	if (uwp_frameCaptured)
 	{
 		INT32 copied = -1, shown = -1;
 		UINT32 copyframe = 0, showframe = 0;
-#ifdef HAVE_VIBERANT
-		if (HWR_VibeRant() && presented && rendermode == render_opengl)
-			VibeRant_GetPresentTrace(&copied, &shown, &copyframe, &showframe);
-#endif
-		char line[640];
-		snprintf(line, sizeof line, "UWP frame: f=%u load=%u t=%.1f lt=%u tics=%u frac=%.3f mo=%d p=(%.1f,%.1f,%.1f) raw=(%.1f,%.1f,%.1f) view=(%.1f,%.1f,%.1f,%.1f) title=%u/%u slot=%d/shown=%d copyf=%u/showf=%u present=%s\n",
+		char head[640];
+		snprintf(head, sizeof head, "UWP frame: f=%u load=%u t=%.1f lt=%u tics=%u frac=%.3f mo=%d p=(%.1f,%.1f,%.1f) raw=(%.1f,%.1f,%.1f) view=(%.1f,%.1f,%.1f,%.1f) title=%u/%u ",
 			uwp_frame.frame, uwp_traceLoad, UWPTraceMs(uwp_frame.time - uwp_levelStart),
 			(UINT32)uwp_frame.lt, (UINT32)(uwp_frame.tic - uwp_lastDrawTic), FIXED_TO_FLOAT(uwp_frame.frac),
 			uwp_frame.hasMobj, FIXED_TO_FLOAT(uwp_frame.x), FIXED_TO_FLOAT(uwp_frame.y), FIXED_TO_FLOAT(uwp_frame.z),
 			FIXED_TO_FLOAT(uwp_frame.rawx), FIXED_TO_FLOAT(uwp_frame.rawy), FIXED_TO_FLOAT(uwp_frame.rawz),
 			FIXED_TO_FLOAT(uwp_frame.vx), FIXED_TO_FLOAT(uwp_frame.vy), FIXED_TO_FLOAT(uwp_frame.vz),
-			uwp_frame.va / (double)ANG1, (UINT32)lt_ticker, (UINT32)lt_lasttic, copied, shown,
-			copyframe, showframe, presented ? (wipe ? "wipe" : "normal") : "none");
-		I_OutputMsg("%s", line);
+			uwp_frame.va / (double)ANG1, (UINT32)lt_ticker, (UINT32)lt_lasttic);
+		const char *present = presented ? (wipe ? "wipe" : "normal") : "none";
+		bool queued = false;
+#ifdef HAVE_VIBERANT
+		if (HWR_VibeRant() && presented && rendermode == render_opengl)
+		{
+			// [UWP]: The slot is whatever the last present left, which the driver thread knows once it has run the frame's
+			// commands. With a driver thread, it reads the slot then, and a later frame logs the line. Waiting for it
+			// here took 23% of the HUD phase's time in 16-racer Joypolis. Without one, or with VIBERANT_PRESENT_TRACES
+			// lines waiting already, the line goes out here, after the older ones.
+			const bool full = uwp_backlogCount >= VIBERANT_PRESENT_TRACES;
+			if (!full && VibeRant_QueuePresentTrace())
+			{
+				const UINT32 at = (uwp_backlogFirst + uwp_backlogCount) % VIBERANT_PRESENT_TRACES;
+				memcpy(uwp_frameBacklog[at].head, head, sizeof head);
+				uwp_frameBacklog[at].present = present;
+				uwp_backlogCount++;
+				queued = true;
+			}
+			else
+			{
+				if (full)
+					I_OutputMsg("UWP frame backlog: %u lines waiting, so the line for f=%u waited for the driver thread (%u times)\n",
+						(UINT32)uwp_backlogCount, uwp_frame.frame, ++uwp_backlogSyncs);
+				UWPTraceDrainFrames(true);
+				VibeRant_GetPresentTrace(&copied, &shown, &copyframe, &showframe);
+			}
+		}
+#endif
+		if (!queued)
+			UWPTraceEmitFrame(head, present, copied, shown, copyframe, showframe);
 		uwp_frameLines[uwp_frameWindow]++;
 	}
 	// Count all actual world draws, including the gap between the two trace windows.

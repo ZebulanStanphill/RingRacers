@@ -399,7 +399,21 @@ Use the CTest filter under Running to select the cases below by name.
   player objects, unpresented frames, and that tracing
   leaves the player's object unchanged. One executable runs every case with
   Software and with the hardware renderer, which differ only in the present slot the trace
-  reports.
+  reports. With the hardware renderer, a fake driver thread runs queued commands in order but
+  several frames behind, and the present slot is read on it, behind each frame's present, so the
+  main thread never waits while a window is open. The checks: each line carries the slots its own
+  frame's present left and the lines come out in frame order; a window's closing frame, a level
+  load, and `UWPTraceFlush` (the renderer change and the shutdown) each wait once and log what is
+  left; the 17th waiting line (the driver module would take more) waits, logs the older lines first,
+  and says so; a module that refuses a read, a missing driver thread (one that stopped with lines
+  waiting too), and an abandoned thread (its lines come out with what the driver has, its reads
+  are forgotten) each keep the lines whole and in order; and lines count against the caps when
+  they are queued. Eleven negative controls (`trace_*_control`, generated from the production text
+  with one part broken: reading on the main thread, waiting every frame, not waiting at a window's
+  close or a level load, a flush that does nothing, newest line first, reading the slot when the line
+  is logged, an off-by-one in the backlog's room, no drain before a line with no thread, keeping
+  reads of an abandoned thread, and counting lines when they are logged) must each fail a check,
+  which prints `CHECK FAILED:` and exits with 1, never aborting.
 - **Add-on shader translation:** compile the production GLSL adapter, glslang
   parser/linker and SPIRV-Cross emitter from `r_viberant/`. Translate 36 shader/layout
   pairs with reordered varyings, uniforms/initializers, matrices and fragment

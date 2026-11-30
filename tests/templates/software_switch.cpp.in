@@ -39,6 +39,7 @@ INT32 setmodeneeded;
 static std::vector<std::string> calls;
 static bool displayStarted;
 #ifdef _UWP
+void UWPTraceFlush(void) { calls.push_back("trace flush"); }
 void VibeRant_ReleaseWindow(void) { calls.push_back("release window"); }
 #endif
 boolean I_SoftwareDisplayStarted(void) { return displayStarted; }

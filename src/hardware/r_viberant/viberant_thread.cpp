@@ -596,6 +596,75 @@ SYNC_DRIVER(boolean, ReadFitRectForTest, Test, (INT32 screenW, INT32 screenH, IN
 	(screenW, screenH, x, y, w, h, stride, dest))
 #undef SYNC_DRIVER
 
+// The Xbox build's `UWP frame:` trace reads the present trace here without waiting for anyone. The queued read runs on the driver
+// thread after the commands queued before it, so it sees what VibeRant_GetPresentTrace sees after its Sync. The reads
+// finish in the order they were queued, and VibeRant_TakePresentTrace hands them back in that order.
+namespace
+{
+
+struct PresentTraceRead
+{
+	INT32 copied, shown;
+	UINT32 copyframe, showframe;
+};
+
+std::mutex presentTraceLock;
+PresentTraceRead presentTraceReads[VIBERANT_PRESENT_TRACES];
+UINT32 presentTraceFirst = 0, presentTraceFinished = 0; // guarded by the lock
+UINT32 presentTraceQueued = 0; // queued and not yet taken or forgotten, which only the main thread changes
+
+void ReadPresentTrace()
+{
+	PresentTraceRead read;
+	impl::VibeRant_GetPresentTrace(&read.copied, &read.shown, &read.copyframe, &read.showframe);
+	std::lock_guard<std::mutex> lock(presentTraceLock);
+	// The main thread queues no more than the room it has, so there is always room
+	if (presentTraceFinished < VIBERANT_PRESENT_TRACES)
+	{
+		presentTraceReads[(presentTraceFirst + presentTraceFinished) % VIBERANT_PRESENT_TRACES] = read;
+		++presentTraceFinished;
+	}
+}
+
+} // namespace
+
+boolean VibeRant_QueuePresentTrace(void)
+{
+	if (!Queued() || presentTraceQueued >= VIBERANT_PRESENT_TRACES)
+		return false;
+	++presentTraceQueued;
+	Enqueue([] { ReadPresentTrace(); });
+	return true;
+}
+
+boolean VibeRant_TakePresentTrace(INT32 *copied, INT32 *shown, UINT32 *copyframe, UINT32 *showframe)
+{
+	std::lock_guard<std::mutex> lock(presentTraceLock);
+	if (!presentTraceFinished)
+		return false;
+	const PresentTraceRead &read = presentTraceReads[presentTraceFirst];
+	*copied = read.copied;
+	*shown = read.shown;
+	*copyframe = read.copyframe;
+	*showframe = read.showframe;
+	presentTraceFirst = (presentTraceFirst + 1) % VIBERANT_PRESENT_TRACES;
+	--presentTraceFinished;
+	--presentTraceQueued;
+	return true;
+}
+
+void VibeRant_WaitPresentTraces(void)
+{
+	Sync(SyncReason::Other);
+}
+
+void VibeRant_ForgetPresentTraces(void)
+{
+	std::lock_guard<std::mutex> lock(presentTraceLock);
+	presentTraceFirst = presentTraceFinished = 0;
+	presentTraceQueued = 0;
+}
+
 // Value-only commands share their direct and queued implementations.
 #define QUEUE_DRIVER(name, parameters, arguments) \
 	void VibeRant_##name parameters \

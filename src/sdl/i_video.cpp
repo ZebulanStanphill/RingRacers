@@ -97,6 +97,8 @@ extern "C" __declspec(dllimport) SDL_WinRT_DeviceFamily SDLCALL SDL_WinRTGetDevi
 #include "../hu_stuff.h"
 #include "../g_game.h"
 #include "../i_video.h"
+// [UWP]: UWPTraceFlush
+#include "i_uwptrace.h"
 #include "../console.h"
 #include "../command.h"
 #include "../r_main.h"
@@ -1589,7 +1591,13 @@ boolean VID_CheckRenderer(void)
 		// Software's frames; on the desktop on a child window or a window of its own, which has to go for Software's frames
 		// to show. Starting the driver again takes it again
 		if (HWR_VibeRant() && rendermode != render_opengl)
+		{
+// [UWP]: Log the frame lines that still wait for the driver thread, before it lets go of the window.
+#ifdef _UWP
+			UWPTraceFlush();
+#endif
 			VibeRant_ReleaseWindow();
+		}
 #endif
 
 		if (rendererchanged)
@@ -1995,6 +2003,10 @@ void I_ShutdownGraphics(void)
 
 #ifdef HWRENDER
 #ifdef HAVE_VIBERANT
+	// [UWP]: Log the frame lines that still wait for the driver thread, before it shuts down.
+#ifdef _UWP
+	UWPTraceFlush();
+#endif
 	// [UWP]: The VibeRant driver releases its swap chain and ANGLE's device while ANGLE's context exists
 	VibeRant_Shutdown();
 	// [ZE]: On a drain timeout, the worker may still be using the window.

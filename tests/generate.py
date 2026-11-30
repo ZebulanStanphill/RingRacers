@@ -477,10 +477,42 @@ def generate(engine, output):
     }, output / "menu.cpp")
 
     main = Source(engine / "src/d_main.cpp")
-    render(templates / "trace.cpp.in", {
-        "TRACE_IMPLEMENTATION": main.section("// Main-thread diagnostics only.", "\n#endif\n\nstatic bool D_Display"),
-        "FRAME_GATING": main.section("\tUWPTraceBeginFrame();", "\n#endif"),
-    }, output / "trace.cpp")
+    trace = main.section("// Main-thread diagnostics only.", "\n#endif\n\nstatic bool D_Display")
+    gating = main.section("\tUWPTraceBeginFrame();", "\n#endif")
+    render(templates / "trace.cpp.in", {"TRACE_IMPLEMENTATION": trace, "FRAME_GATING": gating}, output / "trace.cpp")
+    # Each negative control breaks one piece of the frame line's present trace handling, and the same test must fail on it.
+    full = "const bool full = uwp_backlogCount >= VIBERANT_PRESENT_TRACES;"
+    emit = "uwp_frameBacklog[uwp_backlogFirst].head, uwp_frameBacklog[uwp_backlogFirst].present"
+    newest = "uwp_frameBacklog[(uwp_backlogFirst + uwp_backlogCount - 1) % VIBERANT_PRESENT_TRACES]"
+    direct_read = "UWPTraceDrainFrames(true);\n\t\t\t\tVibeRant_GetPresentTrace(&copied, &shown, &copyframe, &showframe);\n\t\t\t}"
+    mutations = {
+        # The main thread reads the slot itself, which waits for the driver thread, as it did before
+        "READS_ON_MAIN_THREAD": ("if (!full && VibeRant_QueuePresentTrace())", "if (false)"),
+        # A traced frame waits for the driver thread whatever the window is doing
+        "WAITS_EVERY_FRAME": ("UWPTraceDrainFrames(!uwp_frameWanted);", "UWPTraceDrainFrames(true);"),
+        "NO_WAIT_AT_WINDOW_CLOSE": ("UWPTraceDrainFrames(!uwp_frameWanted);", "UWPTraceDrainFrames(false);"),
+        "NO_DRAIN_AT_LEVEL_LOAD": (
+            "\t// [UWP]: A level load is a place to wait for the frame lines that still lack their slot.\n"
+            "\tUWPTraceDrainFrames(true);\n", ""),
+        "FLUSH_DOES_NOTHING": (
+            "void UWPTraceFlush(void)\n{\n#ifdef HAVE_VIBERANT\n\tUWPTraceDrainFrames(true);\n#endif\n}",
+            "void UWPTraceFlush(void)\n{\n}"),
+        "NEWEST_LINE_FIRST": (emit, f"{newest}.head, {newest}.present"),
+        "READS_SLOT_WHEN_LOGGED": (
+            "if (!VibeRant_TakePresentTrace(&copied, &shown, &copyframe, &showframe))",
+            "if (VibeRant_GetPresentTrace(&copied, &shown, &copyframe, &showframe), false)"),
+        "BACKLOG_ROOM_OFF_BY_ONE": (full, full.replace(">=", ">")),
+        "NEWER_LINE_FIRST_WITHOUT_THREAD": (direct_read, direct_read.replace("UWPTraceDrainFrames(true);\n\t\t\t\t", "")),
+        "ABANDONED_READS_KEPT": ("\tif (abandoned)\n\t\tVibeRant_ForgetPresentTraces();\n", "\t(void)abandoned;\n"),
+        "COUNTS_WHEN_LOGGED": ("uwp_frameLines[uwp_frameWindow]++;", "if (!queued)\n\t\t\tuwp_frameLines[uwp_frameWindow]++;"),
+    }
+    for name, (original, _) in mutations.items():
+        if trace.count(original) != 1:
+            raise ValueError(f"Could not inject the frame trace {name} negative control")
+    for name, (original, replacement) in mutations.items():
+        render(templates / "trace.cpp.in", {
+            "TRACE_IMPLEMENTATION": trace.replace(original, replacement), "FRAME_GATING": gating,
+        }, output / f"trace_{name.lower()}.cpp")
 
     video = Source(engine / "src/v_video.cpp")
     draw = Source(engine / "src/hardware/hw_draw.c")

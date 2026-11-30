@@ -2,7 +2,10 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <deque>
+#include <functional>
 #include <string>
+#include <unistd.h>
 #include <vector>
 #include "doomdef.h"
 #include "hardware/hw_driver.h"
@@ -49,13 +52,81 @@ void R_InterpolateMobjState(mobj_t *mo, fixed_t frac, interpmobjstate_t *out) {
     out->z = mo->z;
 }
 boolean G_GamestateUsesLevel(void) { return gamestate == GS_LEVEL; }
-int presentQueries = 0;
+// A failed check must end the test with a message and a nonzero exit, never with an abort, so that a negative control
+// (the same test against a deliberately broken copy of the production text) fails cleanly and can't dump core.
+#undef assert
+#define assert(condition) ((condition) ? (void)0 : checkFailed(#condition, __LINE__))
+[[noreturn]] void checkFailed(const char *condition, int line) {
+    fprintf(stderr, "CHECK FAILED: %s (trace.cpp.in line %d)\n", condition, line);
+    fflush(stderr);
+    _exit(1);
+}
+
+// The driver thread, as the trace sees it: commands run in the order they were queued, but only as far as the thread
+// has got. `lag` is how many commands the thread may still have to run after each one the main thread queues.
+struct PresentSlots {
+    INT32 copied, shown;
+    UINT32 copyframe, showframe;
+};
+struct FakeDriver {
+    bool thread = true;      // a driver thread exists (or the main thread draws)
+    bool abandoned = false;  // the thread is stuck: its queue is discarded without running
+    size_t lag = 0;
+    size_t capacity = 1000;  // the reads the driver module accepts before it refuses
+    std::deque<std::function<void()>> work;
+    PresentSlots trace = {2, 1, 101, 100}; // what the last present left, which Present_GetTrace reads
+    std::deque<PresentSlots> finished;
+    size_t outstanding = 0;
+    unsigned queuedReads = 0, directReads = 0, waits = 0, forgets = 0;
+    void run(size_t keep) {
+        if (abandoned)
+            return;
+        while (work.size() > keep) {
+            work.front()();
+            work.pop_front();
+        }
+    }
+} driver;
 void VibeRant_GetPresentTrace(INT32 *copy, INT32 *shown, UINT32 *cf, UINT32 *sf) {
-    ++presentQueries;
-    *copy = 2;
-    *shown = 1;
-    *cf = 101;
-    *sf = 100;
+    ++driver.directReads;
+    if (driver.thread)
+        driver.run(0); // the driver thread's wrapper waits for it first
+    *copy = driver.trace.copied;
+    *shown = driver.trace.shown;
+    *cf = driver.trace.copyframe;
+    *sf = driver.trace.showframe;
+}
+boolean VibeRant_QueuePresentTrace(void) {
+    if (!driver.thread || driver.outstanding >= driver.capacity)
+        return false;
+    ++driver.outstanding;
+    ++driver.queuedReads;
+    driver.work.push_back([] { driver.finished.push_back(driver.trace); });
+    driver.run(driver.lag);
+    return true;
+}
+boolean VibeRant_TakePresentTrace(INT32 *copy, INT32 *shown, UINT32 *cf, UINT32 *sf) {
+    if (driver.finished.empty())
+        return false;
+    const PresentSlots s = driver.finished.front();
+    driver.finished.pop_front();
+    --driver.outstanding;
+    *copy = s.copied;
+    *shown = s.shown;
+    *cf = s.copyframe;
+    *sf = s.showframe;
+    return true;
+}
+void VibeRant_WaitPresentTraces(void) {
+    ++driver.waits;
+    driver.run(0);
+    if (driver.abandoned)
+        driver.work.clear(); // a discarded queue is consumed without running
+}
+void VibeRant_ForgetPresentTraces(void) {
+    ++driver.forgets;
+    driver.finished.clear();
+    driver.outstanding = 0;
 }
 
 @@TRACE_IMPLEMENTATION@@
@@ -71,11 +142,184 @@ size_t count(const char *prefix) {
             ++n;
     return n;
 }
+// Frame n's present leaves these slots in the driver, so the line for frame n must show exactly them.
+static PresentSlots presentOf(unsigned n) {
+    return {INT32(n % 3), INT32((n + 1) % 3), 1000 + n, 2000 + n};
+}
+static std::vector<UINT32> frameIds; // the trace's frame number of each frame drawn by drawFrame, in order
+static void openRaceWindow() {
+    lt_ticker = lt_endtime + TICRATE;
+    leveltime = 10 * TICRATE;
+    UWPTraceLevelLoad(false);
+    UWPTraceLevelLoad(true);
+    frameIds.clear();
+    logs.clear();
+}
+// One frame inside the window, as the main thread runs it: the driver is handed the frame's present, then the trace
+// finishes the frame.
+static void drawFrame(unsigned n) {
+    gametic += 2;
+    begin();
+    assert(uwp_frameWanted);
+    uwp_worldDrawn = true;
+    UWPTraceView();
+    frameIds.push_back(uwp_frame.frame);
+    const PresentSlots slots = presentOf(n);
+    driver.work.push_back([slots] { driver.trace = slots; });
+    if (!driver.thread)
+        driver.run(0); // the main thread presents
+    UWPTraceFinishFrame(false, true);
+}
+// The first frame after the window: nothing is traced, but the trace still finishes the frame.
+static void closeWindow() {
+    gametic += 2;
+    leveltime = 20 * TICRATE;
+    begin();
+    assert(!uwp_frameWanted);
+    uwp_worldDrawn = true;
+    UWPTraceView();
+    UWPTraceFinishFrame(false, true);
+    leveltime = 10 * TICRATE;
+}
+// The frame lines logged so far are those of the first `lines` frames drawn, in order, with the slots the driver had
+// after each of those frames' presents.
+static void checkLines(size_t lines) {
+    size_t seen = 0;
+    for (auto &line : logs) {
+        if (line.find("UWP frame: ") != 0)
+            continue;
+        assert(seen < frameIds.size());
+        char want[64];
+        snprintf(want, sizeof want, "UWP frame: f=%u load=", frameIds[seen]);
+        assert(line.find(want) == 0);
+        const PresentSlots s = presentOf(unsigned(seen + 1));
+        snprintf(want, sizeof want, " slot=%d/shown=%d copyf=%u/showf=%u present=normal\n", s.copied, s.shown, s.copyframe, s.showframe);
+        assert(line.find(want) != std::string::npos);
+        ++seen;
+    }
+    assert(seen == lines);
+}
+static void lagging() {
+    // The driver thread runs six commands (three frames) behind: its present and read of frame n come after the main
+    // thread has finished frames n+1 to n+3.
+    driver = FakeDriver();
+    driver.lag = 6;
+    openRaceWindow();
+    for (unsigned n = 1; n <= 12; n++) {
+        drawFrame(n);
+        // The main thread never waits or reads the slot itself while the window is open, so lines come later
+        assert(driver.waits == 0 && driver.directReads == 0 && driver.queuedReads == n);
+        assert(count("UWP frame: ") < n);
+        checkLines(count("UWP frame: "));
+    }
+    assert(count("UWP frame: ") > 0 && count("UWP frame: ") < 12 && uwp_backlogCount > 0);
+    assert(uwp_frameLines[1] == 12); // lines count when they are queued
+    closeWindow(); // the first frame after the window waits once, and every line is logged
+    assert(driver.waits == 1 && driver.directReads == 0 && uwp_backlogCount == 0);
+    checkLines(12);
+
+    // A level load logs the lines that wait.
+    driver = FakeDriver();
+    driver.lag = 6;
+    openRaceWindow();
+    for (unsigned n = 1; n <= 5; n++)
+        drawFrame(n);
+    assert(uwp_backlogCount > 0 && count("UWP frame: ") < 5);
+    UWPTraceLevelLoad(false);
+    assert(driver.waits == 1 && uwp_backlogCount == 0);
+    checkLines(5);
+    UWPTraceLevelLoad(true);
+
+    // So does a flush, which the renderer change and the shutdown make.
+    driver = FakeDriver();
+    driver.lag = 6;
+    openRaceWindow();
+    for (unsigned n = 1; n <= 5; n++)
+        drawFrame(n);
+    assert(uwp_backlogCount > 0 && count("UWP frame: ") < 5);
+    UWPTraceFlush();
+    assert(driver.waits == 1 && uwp_backlogCount == 0);
+    checkLines(5);
+    UWPTraceFlush(); // with nothing waiting it doesn't wait
+    assert(driver.waits == 1);
+
+    // A driver thread far behind: with 16 lines waiting, the next line waits for the driver, logs the older lines
+    // first and then itself, and says so. The driver module would take more reads here, so only the trace's own room
+    // keeps lines from being overwritten.
+    driver = FakeDriver();
+    driver.lag = 1000;
+    openRaceWindow();
+    for (unsigned n = 1; n <= 40; n++) {
+        drawFrame(n);
+        assert(uwp_backlogCount <= VIBERANT_PRESENT_TRACES);
+        checkLines(count("UWP frame: "));
+    }
+    assert(count("UWP frame backlog: ") == 2 && driver.waits == 2 && driver.directReads == 2);
+    closeWindow();
+    checkLines(40);
+    assert(count("UWP frame backlog: ") == 2);
+
+    // A driver module that refuses a read (it has no room, or no thread) gets the same treatment, without the message.
+    driver = FakeDriver();
+    driver.lag = 1000;
+    driver.capacity = 4;
+    openRaceWindow();
+    for (unsigned n = 1; n <= 40; n++) {
+        drawFrame(n);
+        checkLines(count("UWP frame: "));
+    }
+    closeWindow();
+    checkLines(40);
+    assert(count("UWP frame backlog: ") == 0 && driver.directReads == 8 && uwp_backlogCount == 0);
+
+    // Without a driver thread, a line is logged as its frame ends, from a direct read, as it was before.
+    driver = FakeDriver();
+    driver.thread = false;
+    openRaceWindow();
+    for (unsigned n = 1; n <= 5; n++) {
+        drawFrame(n);
+        assert(count("UWP frame: ") == n && uwp_backlogCount == 0);
+    }
+    checkLines(5);
+    assert(driver.queuedReads == 0 && driver.directReads == 5 && driver.waits == 0);
+
+    // A thread that stops with lines waiting (it runs everything first, as stopping it does) has them logged before the
+    // line that has no thread.
+    driver = FakeDriver();
+    driver.lag = 1000;
+    openRaceWindow();
+    for (unsigned n = 1; n <= 3; n++)
+        drawFrame(n);
+    assert(count("UWP frame: ") == 0 && uwp_backlogCount == 3);
+    driver.run(0);
+    driver.thread = false;
+    drawFrame(4);
+    assert(uwp_backlogCount == 0);
+    checkLines(4);
+
+    // A thread that was abandoned never runs its reads: the lines come out with what the driver has, the reads that never
+    // finished are forgotten, and the driver module takes reads again.
+    driver = FakeDriver();
+    driver.abandoned = true;
+    driver.capacity = 4;
+    openRaceWindow();
+    for (unsigned n = 1; n <= 3; n++)
+        drawFrame(n);
+    assert(count("UWP frame: ") == 0 && uwp_backlogCount == 3 && driver.outstanding == 3);
+    closeWindow();
+    assert(count("UWP frame: ") == 3 && uwp_backlogCount == 0 && driver.forgets == 1 && driver.outstanding == 0);
+    driver.abandoned = false;
+    drawFrame(4);
+    assert(driver.queuedReads == 4 && uwp_backlogCount == 1);
+    UWPTraceFlush();
+    assert(count("UWP frame: ") == 4);
+}
+
 // The extracted trace code is identical with and without hardware rendering; only the
 // renderer the trace reports and whether it queries the present slot differ at run time.
 static void run(rendermode_t mode) {
     rendermode = mode;
-    presentQueries = 0;
+    driver = FakeDriver();
     lt_ticker = leveltime = 0; // Start inside the title-card window, as a new load does.
     UWPTraceGamestate(GS_NULL, GS_TITLESCREEN);
     gamestate = GS_TITLESCREEN;
@@ -124,7 +368,9 @@ static void run(rendermode_t mode) {
         UWPTraceView();
         UWPTraceFinishFrame(false, true);
     }
-    assert(count("UWP frame: ") == 300);
+    // The 300th line made the window full, so the frame after it (the 301st) was not traced and logged what waited.
+    assert(count("UWP frame: ") == 300 && uwp_backlogCount == 0);
+    assert(driver.waits == (mode == render_opengl ? 1u : 0u));
     assert(!memcmp(&original, &mo, sizeof mo));
     // Outside either window: no frame trace, but previous world-draw tic still advances.
     lt_ticker = lt_endtime + TICRATE;
@@ -135,6 +381,7 @@ static void run(rendermode_t mode) {
     uwp_worldDrawn = true;
     UWPTraceView();
     UWPTraceFinishFrame(false, true);
+    assert(count("UWP frame: ") == 300 && uwp_backlogCount == 0);
     leveltime = 10 * TICRATE;
     gametic += 2;
     begin();
@@ -145,6 +392,7 @@ static void run(rendermode_t mode) {
     viewangle = 0;
     mo.x = 77 * FRACUNIT;
     UWPTraceFinishFrame(false, true);
+    UWPTraceFlush();
     assert(uwp_frame.x == captured.x && uwp_frame.vx == captured.vx && uwp_frame.va == captured.va);
     assert(logs.back().find("tics=2") != std::string::npos);
     for (int i = 1; i < 400; i++) {
@@ -154,12 +402,15 @@ static void run(rendermode_t mode) {
         UWPTraceView();
         UWPTraceFinishFrame(false, true);
     }
-    assert(count("UWP frame: ") == 600);
+    assert(count("UWP frame: ") == 600 && uwp_backlogCount == 0);
+    UWPTraceFlush();
     if (mode == render_opengl) {
-        assert(presentQueries == 600);
+        // Every line asked the driver thread to read the slot, and none of them waited for it. The waits were the frame
+        // after each window's 300th line and the flush after the first line of the second window.
+        assert(driver.queuedReads == 600 && driver.directReads == 0 && driver.waits == 3);
         assert(logs.back().find("slot=2/shown=1 copyf=101/showf=100") != std::string::npos);
     } else {
-        assert(presentQueries == 0);
+        assert(driver.queuedReads == 0 && driver.directReads == 0 && driver.waits == 0);
         assert(logs.back().find("slot=-1/shown=-1 copyf=0/showf=0") != std::string::npos);
     }
     UWPTraceLevelLoad(false);
@@ -184,14 +435,16 @@ static void run(rendermode_t mode) {
     assert(!wanted(afterTitle, 5 * TICRATE));
     // An unpresented frame has no slot query, and a missing player object must
     // produce an empty snapshot rather than dereferencing it.
-    int previousQueries = presentQueries;
+    if (mode == render_opengl)
+        lagging();
+    unsigned previousQueries = driver.queuedReads + driver.directReads;
     players[0].mo = nullptr;
     leveltime = 10 * TICRATE;
     begin();
     uwp_worldDrawn = true;
     UWPTraceView();
     UWPTraceFinishFrame(false, false);
-    assert(presentQueries == previousQueries);
+    assert(driver.queuedReads + driver.directReads == previousQueries);
     assert(logs.back().find("mo=0 p=(0.0,0.0,0.0)") != std::string::npos);
     assert(logs.back().find("slot=-1/shown=-1 copyf=0/showf=0 present=none") != std::string::npos);
 }
@@ -199,5 +452,7 @@ int main() {
     run(render_soft);
     run(render_opengl);
     puts("PASS (Software and Legacy GL): 200 events/10s; restart on transitions/loads; 20 title samples; "
-         "600 frame cap; no gap logging; tics across gap; camera/mobj snapshot; no mobj mutation");
+         "600 frame cap; no gap logging; tics across gap; camera/mobj snapshot; no mobj mutation; "
+         "present slots read on the driver thread in frame order without waiting; drains at window close, level load, and flush; "
+         "full backlog, refusing module, no thread, and abandoned thread");
 }

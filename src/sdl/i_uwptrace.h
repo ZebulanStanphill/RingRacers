@@ -14,6 +14,7 @@ void UWPTraceFade(const char *format, ...) FUNCPRINTF;
 void UWPTraceGamestate(INT32 oldstate, INT32 newstate);
 void UWPTraceLevelLoad(boolean loaded);
 void UWPTraceBeginFrame(void);
+void UWPTraceFlush(void);
 UINT32 UWPTraceFrameId(void);
 void UWPTraceView(void);
 void UWPTraceTitleLightFade(INT32 sector, INT32 light, INT32 source, INT32 dest, INT32 timer, INT32 step);
