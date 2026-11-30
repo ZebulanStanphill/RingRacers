@@ -56,7 +56,7 @@ every frame presents and that at most one present is outstanding.
 
 A desktop variant (built without `_UWP`) exists only where the extracted code
 differs under `_UWP`: it is the one check that the UWP changes stay off desktop
-builds. Those are `online_desktop_hw`, `menu_desktop`, `intro_desktop`, `transparency_desktop`, `front_bbox_desktop`, and `semibright_light_desktop`.
+builds. Those are `online_desktop_hw`, `menu_desktop`, `intro_desktop`, `transparency_desktop`, `front_bbox_desktop`, `semibright_light_desktop`, and `skybox_visibility_desktop`.
 Driver selection at run time also has `_both` variants: `transparency_both`, `front_bbox_both`,
 `semibright_light_both`, `sky_claim_both`, and `horizon_cache_both`.
 Where the preprocessed code is identical, one executable tests every runtime
@@ -1958,6 +1958,16 @@ in `generate.py`, and register its executable in `CMakeLists.txt`. Register extr
   `HWR_SplitSprite` that divides by the sprite's height: a sprite without
   height isn't drawn, and the thinnest one that has a height gets finite
   texture coordinates.
+- **Skybox visibility:** `skybox_visibility_desktop` and `skybox_visibility_uwp` run the production `HWR_AddSprites`,
+  `HWR_AddPrecipitationSprites`, and `HWR_RenderSkyboxView` (the last sets `gl_skyboxview` around the viewpoint it renders
+  and clears it afterwards) over a sector with a plain thing, a thing marked `RF_HIDEINSKYBOX`, and a thing with another
+  render flag, and a precipitation blockmap with a raindrop in each cell; projecting only records. The main view draws
+  everything, a skybox view draws the plain thing and the other-flag thing and their hitboxes but neither the marked
+  thing nor its hitbox nor any raindrop, and the main view after a skybox view (twice in a row) draws everything again.
+  A precipitation draw distance of 0 still draws no rain. The negative controls change one piece of the production
+  text each and all fail: hiding marked things in every view, never, or in the skybox along with everything else,
+  hiding by another flag, hiding the marked thing but still drawing its hitbox, drawing rain in the skybox, never
+  drawing it, drawing it only in the skybox, never setting the flag, and never clearing it.
 - **Crossed light slices of a sprite:** `sprite_slices` runs the production loop of `HWR_SplitSprite` over a sprite's
   light bands, and the piece after it, as they are, with the calls that light and draw a polygon stubbed, and checks
   every polygon handed to the renderer: at neither end is its bottom over its top, its texture coordinates stay

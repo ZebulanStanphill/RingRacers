@@ -1,0 +1,251 @@
+// What the hardware renderer leaves out of a skybox view (src/hardware/hw_main.c). The skybox is drawn by the same
+// traversal as the main view, with gl_skyboxview set while its viewpoint renders: precipitation isn't added at all
+// then (weather belongs to the main scene; upstream's Legacy GL drew rain in the skybox), and a thing marked
+// RF_HIDEINSKYBOX is skipped, its sprite and its hitbox both, as Software skips it. In the main view both are drawn.
+//
+// The production functions run here as they are: HWR_AddSprites over a sector's things, HWR_AddPrecipitationSprites over
+// the precipitation blockmap, and HWR_RenderSkyboxView, which sets the flag around the viewpoint it renders and clears
+// it afterwards. What they call is stubbed: projecting a thing or a raindrop only records it, and "rendering the
+// viewpoint" walks the same sector and blockmap, as the real one does through the BSP, so the flag is the one production
+// set. The negative controls are copies of the production text with one piece changed; each must fail at least one check,
+// or the checks aren't tight enough.
+//
+// A failed check prints its name and the program exits with 1, so a failing run neither aborts nor dumps core.
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+#include "doomdef.h"
+#include "doomstat.h"
+#include "r_defs.h"
+#include "r_main.h"
+#include "r_things.h"
+#include "p_mobj.h"
+#include "p_local.h"
+#include "hardware/hw_glob.h"
+
+// The scene the traversal walks, and what it projected
+static sector_t *scene;
+static std::vector<const void *> projected, hitboxes, raindrops;
+static int viewpoints;
+
+#ifdef HAVE_VIBERANT
+[[maybe_unused]] static boolean hwr_skydrawn;
+#endif
+[[maybe_unused]] static UINT8 sectorlight;
+boolean drawsky = true;
+size_t validcount = 1;
+static void HWR_PrefetchThing(const mobj_t *) {}
+static boolean HWR_SpringHidden(mobj_t *) { return false; }
+static void HWR_ProjectSprite(mobj_t *thing) { projected.push_back(thing); }
+static void HWR_ProjectBoundingBox(mobj_t *thing) { hitboxes.push_back(thing); }
+static void HWR_ProjectPrecipitationSprite(precipmobj_t *drop) { raindrops.push_back(drop); }
+boolean R_ThingWithinDist(mobj_t *, fixed_t) { return true; }
+boolean R_ThingVisible(mobj_t *) { return true; }
+boolean R_PrecipThingVisible(precipmobj_t *) { return true; }
+void R_GetRenderBlockMapDimensions(fixed_t, INT32 *xl, INT32 *xh, INT32 *yl, INT32 *yh) { *xl = *yl = 0; *xh = *yh = 1; }
+void R_SkyboxFrame(int) {}
+consvar_t cv_drawdist, cv_drawdist_precip;
+INT32 bmapwidth = 2;
+precipmobj_t **precipblocklinks;
+fixed_t mapobjectscale = FRACUNIT;
+
+// What rendering a viewpoint stands for: the traversal that adds the sector's things and the precipitation
+#define RR_VIEWPOINT \
+    static void HWR_AddSprites(sector_t *); \
+    static void HWR_AddPrecipitationSprites(void); \
+    static void HWR_RenderViewpoint(player_t *, boolean, boolean) \
+    { \
+        ++viewpoints; \
+        HWR_AddSprites(scene); \
+        HWR_AddPrecipitationSprites(); \
+    }
+// How the test starts a view: the main view is the traversal itself, a skybox view is production's function
+#define RR_ENTRY_POINTS(ns) \
+    static void MainView() { ++viewpoints; HWR_AddSprites(scene); HWR_AddPrecipitationSprites(); } \
+    static void SkyboxView() { player_t player = {}; ns::HWR_RenderSkyboxView(&player); }
+
+namespace production {
+RR_VIEWPOINT
+@@PRODUCTION@@
+RR_ENTRY_POINTS(production)
+}
+namespace hide_everywhere {
+RR_VIEWPOINT
+@@HIDE_EVERYWHERE@@
+RR_ENTRY_POINTS(hide_everywhere)
+}
+namespace hide_nothing {
+RR_VIEWPOINT
+@@HIDE_NOTHING@@
+RR_ENTRY_POINTS(hide_nothing)
+}
+namespace hide_all_in_skybox {
+RR_VIEWPOINT
+@@HIDE_ALL_IN_SKYBOX@@
+RR_ENTRY_POINTS(hide_all_in_skybox)
+}
+namespace hide_other_flag {
+RR_VIEWPOINT
+@@HIDE_OTHER_FLAG@@
+RR_ENTRY_POINTS(hide_other_flag)
+}
+namespace hide_keeps_hitbox {
+RR_VIEWPOINT
+@@HIDE_KEEPS_HITBOX@@
+RR_ENTRY_POINTS(hide_keeps_hitbox)
+}
+namespace precipitation_in_skybox {
+RR_VIEWPOINT
+@@PRECIPITATION_IN_SKYBOX@@
+RR_ENTRY_POINTS(precipitation_in_skybox)
+}
+namespace precipitation_in_main {
+RR_VIEWPOINT
+@@PRECIPITATION_IN_MAIN@@
+RR_ENTRY_POINTS(precipitation_in_main)
+}
+namespace precipitation_never {
+RR_VIEWPOINT
+@@PRECIPITATION_NEVER@@
+RR_ENTRY_POINTS(precipitation_never)
+}
+namespace flag_never_set {
+RR_VIEWPOINT
+@@FLAG_NEVER_SET@@
+RR_ENTRY_POINTS(flag_never_set)
+}
+namespace flag_never_cleared {
+RR_VIEWPOINT
+@@FLAG_NEVER_CLEARED@@
+RR_ENTRY_POINTS(flag_never_cleared)
+}
+
+struct Impl
+{
+    const char *name;
+    void (*mainView)();
+    void (*skyboxView)();
+    int failures;
+    std::string first;
+};
+#define IMPL(ns) {#ns, ns::MainView, ns::SkyboxView, 0, ""}
+
+static void Fail(Impl &impl, const std::string &what)
+{
+    if (!impl.failures++)
+        impl.first = what;
+    if (!std::strcmp(impl.name, "production"))
+        std::fprintf(stderr, "FAIL %s\n", what.c_str());
+}
+
+// A sector with a plain thing, a thing hidden in the skybox, and a thing with another render flag, and the
+// precipitation blockmap with a raindrop in each of its four cells
+static sector_t sec;
+static mobj_t plain, hidden, onTop;
+static precipmobj_t rain[4];
+static precipmobj_t *cells[4];
+
+static void Reset()
+{
+    std::memset(&sec, 0, sizeof sec);
+    std::memset(&plain, 0, sizeof plain);
+    std::memset(&hidden, 0, sizeof hidden);
+    std::memset(&onTop, 0, sizeof onTop);
+    std::memset(rain, 0, sizeof rain);
+    hidden.renderflags = RF_HIDEINSKYBOX;
+    onTop.renderflags = RF_ALWAYSONTOP;
+    plain.snext = &hidden;
+    hidden.snext = &onTop;
+    sec.thinglist = &plain;
+    // Each pass of the traversal visits the sector once
+    sec.validcount = 0;
+    ++validcount;
+    for (int i = 0; i < 4; i++)
+        cells[i] = &rain[i];
+    precipblocklinks = cells;
+    cv_drawdist_precip.value = 1000;
+    scene = &sec;
+    projected.clear();
+    hitboxes.clear();
+    raindrops.clear();
+    viewpoints = 0;
+}
+
+static bool Has(const std::vector<const void *> &list, const void *thing)
+{
+    for (const void *p : list)
+        if (p == thing)
+            return true;
+    return false;
+}
+
+static void Cases(Impl &impl)
+{
+    // The main view draws everything
+    Reset();
+    impl.mainView();
+    if (!Has(projected, &plain)) Fail(impl, "main view: the plain thing isn't drawn");
+    if (!Has(projected, &hidden)) Fail(impl, "main view: the thing marked RF_HIDEINSKYBOX isn't drawn");
+    if (!Has(projected, &onTop)) Fail(impl, "main view: the thing with another render flag isn't drawn");
+    if (!Has(hitboxes, &hidden)) Fail(impl, "main view: the hitbox of the RF_HIDEINSKYBOX thing isn't drawn");
+    if (raindrops.size() != 4) Fail(impl, "main view: " + std::to_string(raindrops.size()) + " raindrops drawn, expected 4");
+
+    // A skybox view leaves out the marked thing, its hitbox, and all precipitation, and nothing else
+    Reset();
+    impl.skyboxView();
+    if (viewpoints != 1) Fail(impl, "skybox view: the viewpoint was rendered " + std::to_string(viewpoints) + " times");
+    if (!Has(projected, &plain)) Fail(impl, "skybox view: the plain thing isn't drawn");
+    if (Has(projected, &hidden)) Fail(impl, "skybox view: the thing marked RF_HIDEINSKYBOX is drawn");
+    if (Has(hitboxes, &hidden)) Fail(impl, "skybox view: the hitbox of the RF_HIDEINSKYBOX thing is drawn");
+    if (!Has(projected, &onTop)) Fail(impl, "skybox view: the thing with another render flag isn't drawn");
+    if (!Has(hitboxes, &plain) || !Has(hitboxes, &onTop)) Fail(impl, "skybox view: a plain thing's hitbox isn't drawn");
+    if (!raindrops.empty()) Fail(impl, "skybox view: " + std::to_string(raindrops.size()) + " raindrops drawn, expected none");
+
+    // The flag ends with the skybox: the main view after it draws everything again, each frame
+    for (int frame = 0; frame < 2; frame++)
+    {
+        Reset();
+        impl.skyboxView();
+        projected.clear(); hitboxes.clear(); raindrops.clear();
+        sec.validcount = 0; ++validcount;
+        impl.mainView();
+        if (!Has(projected, &hidden)) Fail(impl, "main view after a skybox view: the thing marked RF_HIDEINSKYBOX isn't drawn");
+        if (raindrops.size() != 4) Fail(impl, "main view after a skybox view: " + std::to_string(raindrops.size()) + " raindrops drawn, expected 4");
+    }
+
+    // Precipitation is never drawn with no draw distance for it, in either view (the setting that turns it off)
+    Reset();
+    cv_drawdist_precip.value = 0;
+    impl.mainView();
+    if (!raindrops.empty()) Fail(impl, "main view without a precipitation draw distance: raindrops drawn");
+    cv_drawdist_precip.value = 1000;
+}
+
+int main()
+{
+    Impl impls[] = {IMPL(production), IMPL(hide_everywhere), IMPL(hide_nothing), IMPL(hide_all_in_skybox),
+        IMPL(hide_other_flag), IMPL(hide_keeps_hitbox), IMPL(precipitation_in_skybox), IMPL(precipitation_in_main),
+        IMPL(precipitation_never), IMPL(flag_never_set), IMPL(flag_never_cleared)};
+    for (Impl &impl : impls)
+        Cases(impl);
+    int status = 0;
+    if (impls[0].failures)
+    {
+        std::fprintf(stderr, "production: %d checks failed, first: %s\n", impls[0].failures, impls[0].first.c_str());
+        status = 1;
+    }
+    for (size_t i = 1; i < sizeof impls / sizeof *impls; i++)
+    {
+        if (!impls[i].failures)
+        {
+            std::fprintf(stderr, "negative control %s: no check failed\n", impls[i].name);
+            status = 1;
+        }
+        else
+            std::printf("negative control %s failed %d checks, first: %s\n", impls[i].name, impls[i].failures, impls[i].first.c_str());
+    }
+    if (!status)
+        std::puts("a skybox view leaves out precipitation and RF_HIDEINSKYBOX things, the main view draws both, and each control fails");
+    return status;
+}

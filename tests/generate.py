@@ -331,6 +331,32 @@ def generate(engine, output):
         "SLICES": slices,
         **{name: slices.replace(original, replacement) for name, (original, replacement) in mutations.items()},
     }, output / "sprite_slices.cpp")
+    skybox = Source(engine / "src/hardware/hw_main.c")
+    skybox_text = (skybox.section("static boolean gl_skyboxview = false;", "\n\n")
+        + skybox.function("HWR_AddSprites") + skybox.function("HWR_AddPrecipitationSprites")
+        + skybox.function("HWR_RenderSkyboxView"))
+    hidden = "if ((thing->renderflags & RF_HIDEINSKYBOX) && gl_skyboxview)"
+    drop_precipitation = "\tif (gl_skyboxview)\n\t{\n\t\treturn;\n\t}\n"
+    # Each negative control changes one piece of what leaves things out of a skybox view.
+    mutations = {
+        "HIDE_EVERYWHERE": (hidden, "if (thing->renderflags & RF_HIDEINSKYBOX)"),
+        "HIDE_NOTHING": (hidden, "if (0)"),
+        "HIDE_ALL_IN_SKYBOX": (hidden, "if (gl_skyboxview)"),
+        "HIDE_OTHER_FLAG": (hidden, hidden.replace("RF_HIDEINSKYBOX", "RF_ALWAYSONTOP")),
+        "HIDE_KEEPS_HITBOX": ("\t\t{\n\t\t\tcontinue;\n\t\t}\n", "\t\t{\n\t\t\tHWR_ProjectBoundingBox(thing);\n\t\t\tcontinue;\n\t\t}\n"),
+        "PRECIPITATION_IN_SKYBOX": (drop_precipitation, ""),
+        "PRECIPITATION_IN_MAIN": (drop_precipitation, drop_precipitation.replace("(gl_skyboxview)", "(!gl_skyboxview)")),
+        "PRECIPITATION_NEVER": (drop_precipitation, drop_precipitation.replace("(gl_skyboxview)", "(1)")),
+        "FLAG_NEVER_SET": ("\tgl_skyboxview = true;\n", ""),
+        "FLAG_NEVER_CLEARED": ("\tgl_skyboxview = false;\n", ""),
+    }
+    for name, (original, _) in mutations.items():
+        if skybox_text.count(original) != 1:
+            raise ValueError(f"Could not inject the skybox visibility {name} negative control")
+    render(templates / "skybox_visibility.cpp.in", {
+        "PRODUCTION": skybox_text,
+        **{name: skybox_text.replace(original, replacement) for name, (original, replacement) in mutations.items()},
+    }, output / "skybox_visibility.cpp")
     shadow_hardware = Source(engine / "src/hardware/hw_main.c")
     shadow_software = Source(engine / "src/r_things.cpp")
     render(templates / "shadow_draw.cpp.in", {

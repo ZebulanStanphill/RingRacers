@@ -134,6 +134,8 @@ set_tests_properties(shared_brightmap_gl_update shared_brightmap_texture
 regression(sprite_fade sprite_fade)
 regression(sprite_height sprite_height)
 regression(sprite_slices sprite_slices)
+regression(skybox_visibility_desktop skybox_visibility HWRENDER)
+regression(skybox_visibility_uwp skybox_visibility HWRENDER _UWP)
 regression(shadow_draw shadow_draw)
 regression(drop_shadow_color drop_shadow_color)
 regression(overlay_blend overlay_blend)
