@@ -1,0 +1,304 @@
+// The light slices of a sprite (HWR_SplitSprite in src/hardware/hw_main.c). A sector with 3D floors lights a sprite in
+// bands, and a band's edge can be a slope: the sprite is cut along it, one polygon per band, each from the top the band
+// above left off at to the band's boundary. Where a sloped boundary crosses the sprite diagonally, above the sprite's top
+// at one end and inside it at the other, the band's bottom there would lie over its top and the polygon would be a
+// bow-tie whose inverted half pokes out of the sprite, with texture coordinates past the patch. Production ends the
+// slice at the sprite's top instead.
+//
+// The production loop over the light list, and the piece after it, run here as they are, with the calls that draw and
+// light a polygon stubbed. Every polygon it hands to the renderer is checked on a grid of boundaries (above, on, inside,
+// and below the sprite at each end, on a level and a tilted sprite, with the patch's texture running either way), and
+// the explicit case from Metropolis's bumpers has exact numbers. The negative controls are copies of the production text
+// with one piece changed; each must fail at least one check, or the checks aren't tight enough.
+//
+// A failed check prints its name and the program exits with 1, so a failing run neither aborts nor dumps core.
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+#include "doomdef.h"
+#include "hardware/hw_glob.h"
+#include "hardware/hw_main.h"
+
+consvar_t cv_glspritebillboarding{};
+
+// What the stubs stand in for: the polygons the renderer was handed, the light boundaries, and the sprite's end points
+struct Polygon { FOutVector v[4]; };
+static std::vector<Polygon> polygons;
+static const lightlist_t *lightBase;
+static fixed_t boundaryAtV1[4], boundaryAtV2[4];
+static fixed_t boundaryV1X;
+
+static boolean R_ThingIsFullBright(mobj_t *) { return false; }
+static boolean R_ThingIsPaperSprite(mobj_t *) { return false; }
+boolean P_SectorUsesDirectionalLighting(const sector_t *) { return false; }
+void HWR_SemiBrightLight(FSurfaceInfo *, mobj_t *) {}
+void HWR_ObjectLightLevelPost(gl_vissprite_t *, const sector_t *, INT32 *, boolean) {}
+void HWR_Lighting(FSurfaceInfo *, INT32, extracolormap_t *, const boolean) {}
+static void HWR_FadeSplitSprite(gl_vissprite_t *, const lightlist_t *, boolean, INT32 *) {}
+// A light boundary's height at one end of the sprite: the end is told apart by its x, which production passes as the
+// sprite's own coordinates
+static fixed_t P_GetLightZAt(const lightlist_t *light, fixed_t x, fixed_t)
+{
+    const size_t at = light - lightBase;
+    return x == boundaryV1X ? boundaryAtV1[at] : boundaryAtV2[at];
+}
+static void HWR_ProcessSpritePolygon(FSurfaceInfo *, FOutVector *quad, FBITFIELD, INT32, gl_vissprite_t *)
+{
+    Polygon p;
+    std::memcpy(p.v, quad, sizeof p.v);
+    polygons.push_back(p);
+}
+
+// One sprite lit by sector->numlights bands. The prologue declares what HWR_SplitSprite has at the loop, set the way the
+// function sets it before the loop (the sprite's four corners, its top and bottom at each end, and how far its texture
+// runs), and the production text that follows is the rest of the function, so the closing brace is the function's.
+struct Scene
+{
+    int numlights;
+    float top, bottom, endTop, endBottom; // the sprite's height at its left and right end
+    float t0, t1; // the texture coordinate at the top and at the bottom
+    bool billboard;
+};
+#define RR_PROLOGUE \
+    static void run(const Scene &scene) \
+    { \
+        mobj_t mobj = {}; \
+        gl_vissprite_t sprite = {}; \
+        gl_vissprite_t *spr = &sprite; \
+        spr->mobj = &mobj; \
+        spr->x1 = 0; spr->x2 = 64; spr->z1 = 0; spr->z2 = 32; \
+        sector_t sec = {}; \
+        lightlist_t lights[4] = {}; \
+        INT16 lightvalue = 100; \
+        extracolormap_t *nomap = nullptr; \
+        for (lightlist_t &l : lights) { l.lightlevel = &lightvalue; l.extra_colormap = &nomap; } \
+        sec.lightlist = lights; \
+        sec.numlights = scene.numlights; \
+        lightBase = lights; \
+        const sector_t *sector = &sec; \
+        const lightlist_t *list = sector->lightlist; \
+        FOutVector wallVerts[4], baseWallVerts[4] = {}; \
+        FSurfaceInfo Surf = {}; \
+        extracolormap_t *colormap = nullptr; \
+        INT32 lightlevel = 100, i; \
+        [[maybe_unused]] boolean lightset = true; \
+        FBITFIELD blend = 0; \
+        INT32 shader = SHADER_DEFAULT; \
+        UINT8 alpha = 255; \
+        float realtop, realbot, top, bot, ttop, tbot, tmult, bheight, realheight, heightmult; \
+        float endrealtop, endrealbot, endtop, endbot, endbheight, endrealheight; \
+        fixed_t temp; \
+        fixed_t v1x, v1y, v2x, v2y; \
+        v1x = FLOAT_TO_FIXED(spr->x1); v1y = FLOAT_TO_FIXED(spr->z1); \
+        v2x = FLOAT_TO_FIXED(spr->x2); v2y = FLOAT_TO_FIXED(spr->z2); \
+        boundaryV1X = v1x; \
+        baseWallVerts[0].x = baseWallVerts[3].x = spr->x1; \
+        baseWallVerts[2].x = baseWallVerts[1].x = spr->x2; \
+        baseWallVerts[0].z = baseWallVerts[3].z = spr->z1; \
+        baseWallVerts[1].z = baseWallVerts[2].z = spr->z2; \
+        baseWallVerts[3].y = scene.top; baseWallVerts[2].y = scene.endTop; \
+        baseWallVerts[0].y = scene.bottom; baseWallVerts[1].y = scene.endBottom; \
+        baseWallVerts[3].t = baseWallVerts[2].t = scene.t0; \
+        baseWallVerts[0].t = baseWallVerts[1].t = scene.t1; \
+        cv_glspritebillboarding.value = scene.billboard; \
+        realtop = top = baseWallVerts[3].y; \
+        realbot = bot = baseWallVerts[0].y; \
+        ttop = baseWallVerts[3].t; \
+        tbot = baseWallVerts[0].t; \
+        tmult = (tbot - ttop) / (top - bot); \
+        endrealtop = endtop = baseWallVerts[2].y; \
+        endrealbot = endbot = baseWallVerts[1].y; \
+        std::memcpy(wallVerts, baseWallVerts, sizeof(baseWallVerts)); \
+        (void)bheight; (void)endbheight; (void)temp; (void)lightlevel; (void)colormap; (void)realheight; (void)heightmult; \
+        (void)endrealheight; (void)blend; (void)shader; (void)alpha; (void)v1y; (void)v2y; (void)Surf; (void)list;
+
+// The production loop and the piece after it, and a copy of both for each negative control
+namespace production { RR_PROLOGUE
+@@SLICES@@
+}
+}
+namespace no_clamp_at_start { RR_PROLOGUE
+@@NO_CLAMP_AT_START@@
+}
+}
+namespace no_clamp_at_end { RR_PROLOGUE
+@@NO_CLAMP_AT_END@@
+}
+}
+namespace no_clamp { RR_PROLOGUE
+@@NO_CLAMP@@
+}
+}
+namespace swapped_start { RR_PROLOGUE
+@@SWAPPED_START@@
+}
+}
+namespace swapped_end { RR_PROLOGUE
+@@SWAPPED_END@@
+}
+}
+namespace start_by_end { RR_PROLOGUE
+@@START_BY_END@@
+}
+}
+namespace end_by_start { RR_PROLOGUE
+@@END_BY_START@@
+}
+}
+namespace clamp_to_boundary { RR_PROLOGUE
+@@CLAMP_TO_BOUNDARY@@
+}
+}
+
+struct Impl
+{
+    const char *name;
+    void (*run)(const Scene &);
+    int failures;
+    std::string first;
+};
+#define IMPL(ns) {#ns, ns::run, 0, ""}
+
+static const float eps = 1e-4f;
+static bool Near(float a, float b) { return std::fabs(a - b) <= eps * (1 + std::fabs(b)); }
+
+static void Fail(Impl &impl, const std::string &what)
+{
+    if (!impl.failures++)
+        impl.first = what;
+    if (!std::strcmp(impl.name, "production"))
+        std::fprintf(stderr, "FAIL %s\n", what.c_str());
+}
+
+// Runs one sprite through one implementation, and hands back the polygons it drew
+static void Run(Impl &impl, const Scene &scene, fixed_t (&atV1)[4], fixed_t (&atV2)[4])
+{
+    polygons.clear();
+    for (int i = 0; i < 4; i++) { boundaryAtV1[i] = atV1[i]; boundaryAtV2[i] = atV2[i]; }
+    impl.run(scene);
+}
+
+// What every polygon must satisfy, whatever the boundaries: nothing inverted at either end, the texture inside the
+// patch and running the way the patch does, and the polygons end to end from the sprite's top to its bottom
+static void CheckPolygons(Impl &impl, const std::string &name, const Scene &scene)
+{
+    const float lo = std::fmin(scene.t0, scene.t1), hi = std::fmax(scene.t0, scene.t1);
+    const bool down = scene.t1 >= scene.t0;
+    if (polygons.empty())
+        return Fail(impl, name + ": no polygon drawn");
+    for (size_t k = 0; k < polygons.size(); k++)
+    {
+        const FOutVector *v = polygons[k].v;
+        const std::string at = name + ", polygon " + std::to_string(k) + ": ";
+        // v[3] and v[2] are the top at the left and the right end, v[0] and v[1] the bottom
+        if (v[0].y > v[3].y + eps) Fail(impl, at + "bottom over top at the left end");
+        if (v[1].y > v[2].y + eps) Fail(impl, at + "bottom over top at the right end");
+        for (int c = 0; c < 4; c++)
+        {
+            if (!(v[c].t >= lo - eps && v[c].t <= hi + eps)) Fail(impl, at + "texture coordinate outside the patch");
+            if (!std::isfinite(v[c].x) || !std::isfinite(v[c].y) || !std::isfinite(v[c].z))
+                Fail(impl, at + "vertex isn't finite");
+        }
+        if (down ? (v[3].t > v[0].t + eps || v[2].t > v[1].t + eps) : (v[3].t < v[0].t - eps || v[2].t < v[1].t - eps))
+            Fail(impl, at + "texture runs against the patch");
+        if (k && (!Near(v[3].y, polygons[k - 1].v[0].y) || !Near(v[2].y, polygons[k - 1].v[1].y)))
+            Fail(impl, at + "doesn't start where the polygon above ends");
+    }
+    const FOutVector *first = polygons.front().v, *last = polygons.back().v;
+    if (!Near(first[3].y, scene.top) || !Near(first[2].y, scene.endTop)) Fail(impl, name + ": doesn't start at the sprite's top");
+    if (!Near(last[0].y, scene.bottom) || !Near(last[1].y, scene.endBottom)) Fail(impl, name + ": doesn't end at the sprite's bottom");
+}
+
+static fixed_t F(float x) { return FLOAT_TO_FIXED(x); }
+
+static void Cases(Impl &impl)
+{
+    // The case from Metropolis's bumpers: a boundary at 150 above the sprite's top (100) at the left end and at 60 inside
+    // it at the right end, with two bands. The first band's polygon is a triangle that ends at the top at the left end
+    // and at the boundary on the right. The second one runs from there down to the bottom.
+    {
+        Scene scene = {2, 100, 0, 100, 0, 0, 0.75f, false};
+        fixed_t atV1[4] = {0, F(150), 0, 0}, atV2[4] = {0, F(60), 0, 0};
+        Run(impl, scene, atV1, atV2);
+        CheckPolygons(impl, "Metropolis bumper", scene);
+        if (polygons.size() != 2)
+            Fail(impl, "Metropolis bumper: " + std::to_string(polygons.size()) + " polygons, expected 2");
+        else
+        {
+            const FOutVector *a = polygons[0].v, *b = polygons[1].v;
+            if (!Near(a[3].y, 100) || !Near(a[0].y, 100) || !Near(a[2].y, 100) || !Near(a[1].y, 60))
+                Fail(impl, "Metropolis bumper: the first polygon isn't the triangle from the top to the boundary");
+            if (!Near(a[0].t, 0) || !Near(a[3].t, 0) || !Near(a[2].t, 0) || !Near(a[1].t, 0.3f))
+                Fail(impl, "Metropolis bumper: the first polygon's texture coordinates are wrong");
+            if (!Near(b[3].y, 100) || !Near(b[2].y, 60) || !Near(b[0].y, 0) || !Near(b[1].y, 0))
+                Fail(impl, "Metropolis bumper: the second polygon isn't the rest of the sprite");
+        }
+    }
+    // The same, mirrored: inside at the left end, above the top at the right end
+    {
+        Scene scene = {2, 100, 0, 100, 0, 0, 0.75f, false};
+        fixed_t atV1[4] = {0, F(60), 0, 0}, atV2[4] = {0, F(150), 0, 0};
+        Run(impl, scene, atV1, atV2);
+        CheckPolygons(impl, "Metropolis bumper, mirrored", scene);
+        if (polygons.size() != 2 || !Near(polygons[0].v[0].y, 60) || !Near(polygons[0].v[1].y, 100) || !Near(polygons[0].v[2].y, 100))
+            Fail(impl, "Metropolis bumper, mirrored: the first polygon isn't the triangle from the boundary to the top");
+    }
+
+    // The grid: heights from above the sprite to below it, at both ends, for one boundary, and for two that don't cross
+    const float heights[] = {-30, 0, 40, 100, 140};
+    for (int tilt = 0; tilt < 2; tilt++)
+    for (int flip = 0; flip < 2; flip++)
+    for (int billboard = 0; billboard < 2; billboard++)
+    {
+        // A tilted sprite is lower at its right end by 10 units: the same height, the same texture
+        Scene scene = {2, 100, 0, tilt ? 90.0f : 100.0f, tilt ? -10.0f : 0.0f, flip ? 0.75f : 0.0f, flip ? 0.0f : 0.75f, billboard != 0};
+        const std::string tag = std::string(tilt ? "tilted" : "level") + (flip ? ", flipped" : "") + (billboard ? ", billboarding" : "");
+        for (float a1 : heights) for (float e1 : heights)
+        {
+            fixed_t atV1[4] = {0, F(a1), 0, 0}, atV2[4] = {0, F(e1), 0, 0};
+            Run(impl, scene, atV1, atV2);
+            CheckPolygons(impl, tag + ", boundary " + std::to_string((int)a1) + "/" + std::to_string((int)e1), scene);
+            scene.numlights = 3;
+            for (float a2 : heights) for (float e2 : heights)
+            {
+                if (a2 > a1 || e2 > e1)
+                    continue;
+                fixed_t two1[4] = {0, F(a1), F(a2), 0}, two2[4] = {0, F(e1), F(e2), 0};
+                Run(impl, scene, two1, two2);
+                CheckPolygons(impl, tag + ", boundaries " + std::to_string((int)a1) + "/" + std::to_string((int)e1) + " and "
+                    + std::to_string((int)a2) + "/" + std::to_string((int)e2), scene);
+            }
+            scene.numlights = 2;
+        }
+    }
+}
+
+int main()
+{
+    Impl impls[] = {IMPL(production), IMPL(no_clamp_at_start), IMPL(no_clamp_at_end), IMPL(no_clamp), IMPL(swapped_start),
+        IMPL(swapped_end), IMPL(start_by_end), IMPL(end_by_start), IMPL(clamp_to_boundary)};
+    for (Impl &impl : impls)
+        Cases(impl);
+    int status = 0;
+    if (impls[0].failures)
+    {
+        std::fprintf(stderr, "production: %d checks failed, first: %s\n", impls[0].failures, impls[0].first.c_str());
+        status = 1;
+    }
+    for (size_t i = 1; i < sizeof impls / sizeof *impls; i++)
+    {
+        if (!impls[i].failures)
+        {
+            std::fprintf(stderr, "negative control %s: no check failed\n", impls[i].name);
+            status = 1;
+        }
+        else
+            std::printf("negative control %s failed %d checks, first: %s\n", impls[i].name, impls[i].failures, impls[i].first.c_str());
+    }
+    if (!status)
+        std::puts("every light slice of a sprite crossed by a sloped boundary ends at the sprite's top, and each control fails");
+    return status;
+}

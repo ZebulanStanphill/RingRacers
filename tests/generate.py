@@ -309,6 +309,28 @@ def generate(engine, output):
         "HEIGHT": function_section(fade, "HWR_SplitSprite", "\trealtop = top = baseWallVerts[3].y;",
             "\n\tendrealtop = endtop = baseWallVerts[2].y;").replace("return;", "return false;"),
     }, output / "sprite_height.cpp")
+    slices = function_section(fade, "HWR_SplitSprite",
+        "\tfor (i = 0; i < sector->numlights; i++)\n\t{\n\t\tif (endtop < endrealbot", "\n}")
+    clamp = "\t\tif (bot > top)\n\t\t\tbot = top;\n\t\tif (endbot > endtop)\n\t\t\tendbot = endtop;\n"
+    start, end = "\t\tif (bot > top)\n\t\t\tbot = top;\n", "\t\tif (endbot > endtop)\n\t\t\tendbot = endtop;\n"
+    # Each negative control changes one piece of the clamp that ends a slice at the sprite's top.
+    mutations = {
+        "NO_CLAMP_AT_START": (start, ""),
+        "NO_CLAMP_AT_END": (end, ""),
+        "NO_CLAMP": (clamp, ""),
+        "SWAPPED_START": (start, start.replace("bot > top", "bot < top")),
+        "SWAPPED_END": (end, end.replace("endbot > endtop", "endbot < endtop")),
+        "START_BY_END": (start, start.replace("bot > top", "bot > endtop").replace("bot = top", "bot = endtop")),
+        "END_BY_START": (end, end.replace("endbot > endtop", "endbot > top").replace("endbot = endtop", "endbot = top")),
+        "CLAMP_TO_BOUNDARY": (clamp, clamp.replace("bot = top", "bot = bheight").replace("endbot = endtop", "endbot = endbheight")),
+    }
+    for name, (original, _) in mutations.items():
+        if slices.count(original) != 1:
+            raise ValueError(f"Could not inject the sprite slice {name} negative control")
+    render(templates / "sprite_slices.cpp.in", {
+        "SLICES": slices,
+        **{name: slices.replace(original, replacement) for name, (original, replacement) in mutations.items()},
+    }, output / "sprite_slices.cpp")
     shadow_hardware = Source(engine / "src/hardware/hw_main.c")
     shadow_software = Source(engine / "src/r_things.cpp")
     render(templates / "shadow_draw.cpp.in", {

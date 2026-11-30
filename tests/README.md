@@ -1958,6 +1958,17 @@ in `generate.py`, and register its executable in `CMakeLists.txt`. Register extr
   `HWR_SplitSprite` that divides by the sprite's height: a sprite without
   height isn't drawn, and the thinnest one that has a height gets finite
   texture coordinates.
+- **Crossed light slices of a sprite:** `sprite_slices` runs the production loop of `HWR_SplitSprite` over a sprite's
+  light bands, and the piece after it, as they are, with the calls that light and draw a polygon stubbed, and checks
+  every polygon handed to the renderer: at neither end is its bottom over its top, its texture coordinates stay
+  inside the patch and run the way the patch does, each polygon starts where the one above ends, and together they run
+  from the sprite's top to its bottom. A grid of sloped boundaries (below, at the bottom of, inside, at the top of, and
+  above the sprite at each end, alone and in pairs that don't cross) is tried on a level and a tilted sprite, with the
+  texture running either way and billboarding on and off, and the case from Metropolis's bumpers (a boundary above the
+  top at one end and inside the sprite at the other, in both directions) has exact vertices and texture coordinates.
+  The negative controls are copies of the production loop with the clamp removed at the left end, at the right end, and
+  at both, with its comparison swapped at either end, applied to the wrong end (each end clamped by the other's top),
+  or clamped to the boundary instead of the top; each fails.
 - **Split fullbright colormap fading:** `sprite_fade` executes the production
   split-sprite lighting block and fade helper with real engine types and
   brightness predicates. Check fullbright/ordinary sprites, flagged/unflagged
