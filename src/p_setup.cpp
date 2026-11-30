@@ -164,6 +164,8 @@ sector_t *sectors;
 subsector_t *subsectors;
 node_t *nodes;
 node_walk_t *nodewalk; // [ZE]: Compact copy of nodes[] for R_PointInSubsector's walk, built by P_BuildNodeWalk.
+UINT32 *sightfirst; // [ZE]: Per-subsector start in sightlines[], built by P_BuildSightLines.
+sightline_t *sightlines; // [ZE]: Packed non-GL segs of every subsector for P_CrossSubsector.
 line_t *lines;
 linecheck_t *linechecks; // [ZE]: Level-local linedef iteration data.
 side_t *sides;
@@ -4117,6 +4119,81 @@ static void P_BuildNodeWalk(void)
 	}
 }
 
+// [ZE]: Packs the line and seg index of each non-GL seg that P_CrossSubsector would visit, subsector by subsector, so a
+// sight check reads 8 bytes per seg instead of the 144-byte seg_t. Called at the end of P_LoadMapBSP, once segs[] and
+// subsectors[] are final (nothing writes a seg's linedef or glseg, or a subsector's firstline or numlines, after the BSP
+// loaders; Lua can't write them, and the arrays are PU_LEVEL). The loop upstream runs is
+//   for (seg = segs + firstline, count = numlines; --count >= 0; seg++) { if (seg->glseg) continue; line = seg->linedef; ... }
+// so the segs visited are exactly firstline to firstline + numlines - 1 (numlines is not reduced when the extended node
+// loaders move firstline past leading GL segs, so this can run into the next subsector's segs; that range is kept), in that
+// order, minus the GL segs. When any of them would make upstream read outside segs[] or lines[] (invalid map data), nothing
+// is built, sightfirst and sightlines stay NULL, and P_CrossSubsector runs upstream's loop on this level.
+static void P_BuildSightLines(void)
+{
+	size_t total = 0;
+
+	sightfirst = NULL;
+	sightlines = NULL;
+
+	// First pass: check that every subsector's range is a valid one, and count the entries.
+	for (size_t i = 0; i < numsubsectors; i++)
+	{
+		const INT32 count = subsectors[i].numlines;
+
+		if (count <= 0)
+			continue; // upstream's loop doesn't run
+
+		if (static_cast<size_t>(subsectors[i].firstline) + count > numsegs)
+			return; // upstream reads past segs[]
+
+		for (INT32 j = 0; j < count; j++)
+		{
+			const seg_t *seg = &segs[subsectors[i].firstline + j];
+
+			if (seg->glseg)
+				continue;
+
+			const uintptr_t offset = reinterpret_cast<uintptr_t>(seg->linedef) - reinterpret_cast<uintptr_t>(lines);
+			if (!seg->linedef || offset % sizeof(*lines) || offset / sizeof(*lines) >= numlines)
+				return; // upstream reads linechecks[] outside its array
+
+			total++;
+		}
+	}
+
+	if (total > UINT32_MAX || numsegs > UINT32_MAX)
+		return;
+
+	UINT32 *first = static_cast<UINT32*>(Z_Calloc((numsubsectors + 1) * sizeof(*first), PU_LEVEL, NULL));
+	sightline_t *entries = static_cast<sightline_t*>(Z_Calloc((total ? total : 1) * sizeof(*entries), PU_LEVEL, NULL));
+	size_t n = 0;
+
+	// Second pass: the same walk, storing what it counted.
+	for (size_t i = 0; i < numsubsectors; i++)
+	{
+		const INT32 count = subsectors[i].numlines;
+
+		first[i] = static_cast<UINT32>(n);
+
+		for (INT32 j = 0; j < count; j++)
+		{
+			const size_t k = static_cast<size_t>(subsectors[i].firstline) + j;
+			const seg_t *seg = &segs[k];
+
+			if (seg->glseg)
+				continue;
+
+			entries[n].line = static_cast<UINT32>(seg->linedef - lines);
+			entries[n].seg = static_cast<UINT32>(k);
+			n++;
+		}
+	}
+	first[numsubsectors] = static_cast<UINT32>(n);
+
+	sightfirst = first;
+	sightlines = entries;
+}
+
 static void P_LoadMapBSP(const virtres_t *virt)
 {
 	UINT8 *nodedata = NULL;
@@ -4165,6 +4242,8 @@ static void P_LoadMapBSP(const virtres_t *virt)
 	}
 	// [ZE]: Build the compact walk table once nodes[] is final. Not reached by the early returns above, which load no nodes.
 	P_BuildNodeWalk();
+	// [ZE]: And the sight line lists, once segs[] and subsectors[] are final. Not reached by the early returns above either.
+	P_BuildSightLines();
 	return;
 }
 
@@ -8536,6 +8615,9 @@ void P_FreeLevelState(void)
 	Patch_FreeTag(PU_PATCH_LOWPRIORITY);
 	Patch_FreeTag(PU_PATCH_ROTATED);
 	Z_FreeTags(PU_LEVEL, PU_PURGELEVEL - 1);
+	// [ZE]: The sight line lists were PU_LEVEL; a level that doesn't build them must not find the last level's.
+	sightfirst = NULL;
+	sightlines = NULL;
 
 	R_InitMobjInterpolators();
 	R_InitializeLevelInterpolators();

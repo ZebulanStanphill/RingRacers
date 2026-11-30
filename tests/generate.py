@@ -29,6 +29,26 @@ def render(template, parts, output):
     output.write_text(text, encoding="utf-8")
 
 
+def check_sight_lifetime(free_level_state, build_sight_lines):
+    """The sight line lists must be NULL whenever a level didn't build them.
+
+    P_CrossSubsector walks the packed lists when sightlines isn't NULL. A level whose BSP isn't loaded (P_LoadMapBSP
+    loads nothing) must run upstream's loop, so a pointer left from the last level, whose PU_LEVEL memory is freed,
+    must never survive: P_FreeLevelState clears both after freeing the level, and P_BuildSightLines clears both before
+    its first way out. Comments are stripped first, so a commented-out assignment doesn't count."""
+    from source import syntax
+    clearing = [re.compile(rf"\b{name}\s*=\s*NULL\s*;") for name in ("sightfirst", "sightlines")]
+    free = syntax(free_level_state)
+    build = syntax(build_sight_lines)
+    for pattern in clearing:
+        if len(pattern.findall(free)) != 1:
+            raise ValueError(f"P_FreeLevelState must clear the sight line lists once: {pattern.pattern}")
+        if len(pattern.findall(build)) != 1:
+            raise ValueError(f"P_BuildSightLines must clear the sight line lists once: {pattern.pattern}")
+        if not (pattern.search(build) and pattern.search(build).start() < build.index("return")):
+            raise ValueError(f"P_BuildSightLines must clear the sight line lists before its first return: {pattern.pattern}")
+
+
 def function_section(source, name, first, after):
     """Extract a bounded part of one function, retaining production line numbers."""
     code = source.function(name).split("\n", 1)[1].rstrip("\n")
@@ -1259,6 +1279,72 @@ def generate(engine, output):
             .replace(copy_dx, "nodewalk[i].dx = nodes[i].dy;"),
         "REFERENCE": (templates.parent / "fixtures/node-walk-baseline.inc").read_text(encoding="utf-8"),
     }, output / "node_walk.cpp")
+
+    sight = Source(engine / "src/p_sight.c")
+    sight_build = setup.function("P_BuildSightLines")
+    sight_cross = sight.function("P_CrossSubsector")
+    sight_line = sight.function("P_CrossSubsectorLine")
+    # The lists must be NULL for any level that didn't build them. Each negative control removes, or comments out, one of the
+    # four clearing statements (two in P_FreeLevelState, two at the start of P_BuildSightLines), and the check must refuse it.
+    free_level_state = setup.function("P_FreeLevelState")
+    check_sight_lifetime(free_level_state, sight_build)
+    for site, text in (("P_FreeLevelState", free_level_state), ("P_BuildSightLines", sight_build)):
+        for name in ("sightfirst", "sightlines"):
+            statement = f"{name} = NULL;"
+            if text.count(statement) != 1:
+                raise ValueError(f"Could not inject the sight line lifetime negative controls: {site} {statement}")
+            for how, replacement in (("removed", ""), ("commented out", f"// {statement}")):
+                mutated = text.replace(statement, replacement)
+                try:
+                    check_sight_lifetime(*((mutated, sight_build) if text is free_level_state else (free_level_state, mutated)))
+                except ValueError:
+                    continue
+                raise ValueError(f"The sight line lifetime check let through {site} with {statement} {how}")
+    count_text = "const INT32 count = subsectors[i].numlines;"
+    glseg_test = "if (seg->glseg)"
+    entry_seg = "const size_t k = static_cast<size_t>(subsectors[i].firstline) + j;"
+    first_pass_seg = "const seg_t *seg = &segs[subsectors[i].firstline + j];"
+    store_seg = "entries[n].seg = static_cast<UINT32>(k);"
+    second_pass = "first[i] = static_cast<UINT32>(n);\n\n\t\tfor (INT32 j = 0; j < count; j++)"
+    check_and_stamp = (
+        "\t// [ZE]: Already checked the other side?\n"
+        "\tif (linechecks[line - lines].validcount == validcount)\n\t\treturn true;\n\n"
+        "\t// [ZE]: Record the subsector line visit in the shared table so later sight checks can skip duplicates.\n"
+        "\tlinechecks[line - lines].validcount = validcount;\n")
+    for text, part, times in ((sight_build, count_text, 2), (sight_build, glseg_test, 2), (sight_build, entry_seg, 1), (sight_build, first_pass_seg, 1),
+                              (sight_build, store_seg, 1), (sight_build, second_pass, 1), (sight_line, check_and_stamp, 1)):
+        if text.count(part) != times:
+            raise ValueError("Could not inject the sight line negative controls: " + part)
+    def sight_build_control(name, old, new):
+        return sight_build.replace("P_BuildSightLines", name).replace(old, new)
+    swapped_line = sight_line.replace("P_CrossSubsectorLine", "SwappedLine").replace(
+        check_and_stamp, "\tlinechecks[line - lines].validcount = validcount;\n"
+        "\tif (linechecks[line - lines].validcount == validcount)\n\t\treturn true;\n")
+    # The walk's call into the line function is the one place its name occurs besides its definition.
+    swapped_cross = sight_cross.replace("P_CrossSubsectorLine", "SwappedLine").replace(
+        "P_CrossSubsector", "SwappedCrossSubsector")
+    render(templates / "sight_lines.cpp.in", {
+        "TYPES": sight.section("typedef struct\n{\n\tfixed_t sightzstart", "\nstatic INT32 sightcounts[2];"),
+        "DIVLINE": sight.function("P_DivlineSide") + sight.function("P_DivlineCrossed"),
+        "POLY": sight.function("P_CrossSubsecPolyObj"),
+        "LINE": sight_line,
+        "CROSS": sight_cross,
+        "BUILD": sight_build,
+        "REFERENCE": (templates.parent / "fixtures/sight-lines-baseline.c").read_text(encoding="utf-8"),
+        "BUILD_WITH_GLSEGS": sight_build_control("BuildWithGlsegs", glseg_test, "if (false)"),
+        "BUILD_REVERSED": sight_build_control("BuildReversed", entry_seg,
+            "const size_t k = static_cast<size_t>(subsectors[i].firstline) + (count - 1 - j);"),
+        "BUILD_DROPS_LAST": sight_build_control("BuildDropsLast", second_pass,
+            "first[i] = static_cast<UINT32>(n);\n\n\t\tfor (INT32 j = 0; j < count - 1; j++)"),
+        "BUILD_WRONG_SEG": sight_build_control("BuildWrongSeg", store_seg, "entries[n].seg = static_cast<UINT32>(k + 1);"),
+        "BUILD_SHORT": sight_build_control("BuildShort", count_text, "const INT32 count = subsectors[i].numlines - 1;"),
+        # A builder that keeps firstline + j in 16 bits, in both of its passes (so what it counts is what it stores).
+        "BUILD_TRUNCATED": sight_build_control("BuildTruncated", entry_seg,
+            "const size_t k = static_cast<UINT16>(subsectors[i].firstline + j);").replace(
+            first_pass_seg, "const seg_t *seg = &segs[static_cast<UINT16>(subsectors[i].firstline + j)];"),
+        "LINE_SWAPPED": swapped_line,
+        "CROSS_SWAPPED": swapped_cross,
+    }, output / "sight_lines.cpp")
 
     shader = Source(engine / "src/hardware/r_viberant/shaders.hlsl").function("PSWipeFull")
     shader = shader.replace(" : SV_Target", "")

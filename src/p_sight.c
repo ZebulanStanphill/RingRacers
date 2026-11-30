@@ -467,6 +467,47 @@ static boolean P_CanWaypointTraverse(seg_t *seg, divline_t *divl, register los_t
 	return (los->traversed < TRAVERSE_MAX);
 }
 
+// [ZE]: One line of a subsector: upstream's loop body from the duplicate test to the validate call, unchanged, as a function
+// so the packed list and upstream's seg loop below share it. Returns false when validate does, true to go on to the next line.
+// Forced inline: left alone, clang judges it too costly to inline into either caller, and every line would then pay a call,
+// register saves, and reloads of linechecks, lines, and validcount.
+FUNCINLINE static ATTRINLINE boolean P_CrossSubsectorLine(line_t *line, seg_t *seg, register los_t *los, register los_funcs_t *funcs)
+{
+	const vertex_t *v1, *v2;
+	divline_t divl;
+
+	// [ZE]: Already checked the other side?
+	if (linechecks[line - lines].validcount == validcount)
+		return true;
+
+	// [ZE]: Record the subsector line visit in the shared table so later sight checks can skip duplicates.
+	linechecks[line - lines].validcount = validcount;
+
+	// OPTIMIZE: killough 4/20/98: Added quick bounding-box rejection test
+	const fixed_t *linebox = P_LineBox(line); // [ZE]
+	if (linebox[BOXLEFT  ] > los->bbox[BOXRIGHT ] ||
+		linebox[BOXRIGHT ] < los->bbox[BOXLEFT  ] ||
+		linebox[BOXBOTTOM] > los->bbox[BOXTOP   ] ||
+		linebox[BOXTOP]    < los->bbox[BOXBOTTOM])
+		return true;
+
+	v1 = line->v1;
+	v2 = line->v2;
+
+	// line isn't crossed?
+	if (P_DivlineCrossed(v1->x, v1->y, v2->x, v2->y, &los->strace))
+		return true;
+
+	divl.dx = v2->x - (divl.x = v1->x);
+	divl.dy = v2->y - (divl.y = v1->y);
+
+	// line isn't crossed?
+	if (P_DivlineCrossed(los->strace.x, los->strace.y, los->t2x, los->t2y, &divl))
+		return true;
+
+	return funcs->validate(seg, &divl, los) != false;
+}
+
 //
 // P_CrossSubsector
 //
@@ -506,48 +547,31 @@ static boolean P_CrossSubsector(size_t num, register los_t *los, register los_fu
 		}
 	}
 
+	// [ZE]: The packed list holds, in order, the (line, seg) of each seg of this subsector that isn't a GL seg: the same ones,
+	// in the same order, that the loop below would go on to check, so the checks and the stamps are the same. It was built
+	// from data that doesn't change after the level loads (P_BuildSightLines). Without it (invalid map data), upstream's loop.
+	if (sightlines != NULL)
+	{
+		const sightline_t *entry = sightlines + sightfirst[num];
+		const sightline_t *const end = sightlines + sightfirst[num + 1];
+
+		for (; entry < end; entry++)
+		{
+			if (!P_CrossSubsectorLine(lines + entry->line, segs + entry->seg, los, funcs))
+				return false;
+		}
+
+		return true;
+	}
+
+	// [ZE]: Upstream's loop, with its body in P_CrossSubsectorLine.
 	for (count = subsectors[num].numlines; --count >= 0; seg++)  // check lines
 	{
-		line_t *line = seg->linedef;
-		const vertex_t *v1, *v2;
-		divline_t divl;
-
 		if (seg->glseg)
 			continue;
 
-		// [ZE]: Already checked the other side?
-		if (linechecks[line - lines].validcount == validcount)
-			continue;
-
-		// [ZE]: Record the subsector line visit in the shared table so later sight checks can skip duplicates.
-		linechecks[line - lines].validcount = validcount;
-
-		// OPTIMIZE: killough 4/20/98: Added quick bounding-box rejection test
-		const fixed_t *linebox = P_LineBox(line); // [ZE]
-		if (linebox[BOXLEFT  ] > los->bbox[BOXRIGHT ] ||
-			linebox[BOXRIGHT ] < los->bbox[BOXLEFT  ] ||
-			linebox[BOXBOTTOM] > los->bbox[BOXTOP   ] ||
-			linebox[BOXTOP]    < los->bbox[BOXBOTTOM])
-			continue;
-
-		v1 = line->v1;
-		v2 = line->v2;
-
-		// line isn't crossed?
-		if (P_DivlineCrossed(v1->x, v1->y, v2->x, v2->y, &los->strace))
-			continue;
-
-		divl.dx = v2->x - (divl.x = v1->x);
-		divl.dy = v2->y - (divl.y = v1->y);
-
-		// line isn't crossed?
-		if (P_DivlineCrossed(los->strace.x, los->strace.y, los->t2x, los->t2y, &divl))
-			continue;
-
-		if (funcs->validate(seg, &divl, los) == false)
-		{
+		if (!P_CrossSubsectorLine(seg->linedef, seg, los, funcs)) // [ZE]
 			return false;
-		}
 	}
 
 	// passed the subsector ok

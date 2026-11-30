@@ -1,0 +1,511 @@
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <algorithm>
+#include <random>
+#include <vector>
+#include <unistd.h>
+#include "doomdef.h"
+#include "doomdata.h"
+#include "m_fixed.h"
+#include "m_bbox.h"
+#include "r_defs.h"
+#include "r_state.h"
+#include "r_main.h"
+#include "p_maputl.h"
+#include "p_polyobj.h"
+#include "z_zone.h"
+
+// A failing check ends the process with a status and no core dump, like the other tests that run deliberate failures.
+extern "C" void __assert_fail(const char *expr, const char *file, unsigned line, const char *) noexcept
+{
+	std::fflush(stdout);
+	std::fprintf(stderr, "%s:%u: assertion failed: %s\n", file, line, expr);
+	_exit(1);
+}
+
+// A synthetic level stands in for a loaded one. P_BuildSightLines, P_CrossSubsector and the helpers it calls are production code.
+size_t numsegs = 0, numsubsectors = 0, numlines = 0;
+seg_t *segs = nullptr;
+subsector_t *subsectors = nullptr;
+line_t *lines = nullptr;
+linecheck_t *linechecks = nullptr;
+UINT32 *sightfirst = nullptr;
+sightline_t *sightlines = nullptr;
+size_t validcount = 0;
+
+void I_Error(const char *, ...) { std::fprintf(stderr, "I_Error\n"); _exit(1); }
+static void CONS_Debug(int, const char *, ...) {}
+#define DBG_RENDER 0
+char *sizeu1(size_t) { static char text[] = "fixture"; return text; }
+char *sizeu2(size_t) { static char text[] = "fixture"; return text; }
+
+static std::vector<void *> zoneBlocks;
+void *Z_Calloc2(size_t size, INT32, void *, INT32, const char *, INT32)
+{
+	void *block = std::calloc(1, size ? size : 1);
+	zoneBlocks.push_back(block);
+	return block;
+}
+static void FreeZone()
+{
+	for (void *block : zoneBlocks)
+		std::free(block);
+	zoneBlocks.clear();
+}
+
+// The engine's C code still has the register keyword.
+#define register
+@@TYPES@@
+@@DIVLINE@@
+@@POLY@@
+@@LINE@@
+@@CROSS@@
+@@BUILD@@
+@@REFERENCE@@
+@@BUILD_WITH_GLSEGS@@
+@@BUILD_REVERSED@@
+@@BUILD_DROPS_LAST@@
+@@BUILD_WRONG_SEG@@
+@@BUILD_SHORT@@
+@@BUILD_TRUNCATED@@
+@@LINE_SWAPPED@@
+@@CROSS_SWAPPED@@
+#undef register
+
+static std::mt19937 rng(11);
+static uint32_t roll(uint32_t n) { return (uint32_t)(rng() % n); }
+// A small area, so that traces cross many lines.
+static fixed_t RandCoord() { return (fixed_t)((int32_t)roll(17) - 8) * FRACUNIT + (roll(4) == 0 ? (int32_t)roll(FRACUNIT) : 0); }
+
+// What the stubs record: every call to validate and validatePolyobj with what it was given.
+struct Call
+{
+	int kind; // 0 seg, 1 polyobject
+	ptrdiff_t index;
+	fixed_t x, y, dx, dy;
+	bool operator==(const Call &o) const
+	{
+		return kind == o.kind && index == o.index && x == o.x && y == o.y && dx == o.dx && dy == o.dy;
+	}
+};
+static std::vector<Call> calls;
+static size_t segCalls, polyCalls, stopSeg, stopPoly;
+static polyobj_t *polys;
+
+static boolean ValidateSeg(seg_t *seg, divline_t *divl, los_t *)
+{
+	calls.push_back({0, seg - segs, divl->x, divl->y, divl->dx, divl->dy});
+	return segCalls++ != stopSeg;
+}
+static boolean ValidatePoly(polyobj_t *po, divline_t *divl, los_t *)
+{
+	calls.push_back({1, po - polys, divl->x, divl->y, divl->dx, divl->dy});
+	return polyCalls++ != stopPoly;
+}
+
+typedef boolean (*CrossFn)(size_t, los_t *, los_funcs_t *);
+typedef void (*BuildFn)(void);
+
+struct Level
+{
+	std::vector<vertex_t> verts;
+	std::vector<size_t> startStamps, startPolyStamps;
+	size_t numPolys = 0;
+	size_t polyListHeads = 0;
+	std::vector<line_t *> polyLines;
+};
+static Level level;
+static const size_t Padding = 80; // segs the generator makes past numsegs, so a range that runs out of segs[] is still defined
+static std::vector<size_t> sequence;
+static los_t trace;
+static bool havePolyFunc;
+
+static void MakeBox(line_t *ld, linecheck_t *check)
+{
+	const vertex_t *a = ld->v1, *b = ld->v2;
+	if (roll(10) < 7)
+	{
+		check->bbox[BOXLEFT] = std::min(a->x, b->x);
+		check->bbox[BOXRIGHT] = std::max(a->x, b->x);
+		check->bbox[BOXBOTTOM] = std::min(a->y, b->y);
+		check->bbox[BOXTOP] = std::max(a->y, b->y);
+	}
+	else
+	{
+		fixed_t x1 = RandCoord(), x2 = RandCoord(), y1 = RandCoord(), y2 = RandCoord();
+		check->bbox[BOXLEFT] = std::min(x1, x2);
+		check->bbox[BOXRIGHT] = std::max(x1, x2);
+		check->bbox[BOXBOTTOM] = std::min(y1, y2);
+		check->bbox[BOXTOP] = std::max(y1, y2);
+	}
+}
+
+// Kinds of level: 0 ordinary, 1 a subsector's range runs past numsegs, 2 a non-GL seg has no line, 3 a seg's line is outside lines[],
+// 4 a seg's line pointer is not on a line_t boundary. Only the first two are defined for upstream's loop to run.
+// A large level has more than 65,536 segs, so that its subsectors' ranges run across seg 65,536: firstline is 16 bits, a range
+// starts at most at seg 65,535, and numlines carries it past. Everything it reaches past that is only reachable by adding.
+static const size_t LargeSegs = 65536;
+static void NewLevel(int kind, bool large = false)
+{
+	FreeZone();
+	std::free(lines); std::free(linechecks); std::free(segs); std::free(subsectors); std::free(polys);
+	sightfirst = nullptr;
+	sightlines = nullptr;
+
+	numlines = 20 + roll(120);
+	numsegs = 1 + roll(160);
+	numsubsectors = 1 + roll(30);
+	if (large)
+		numsegs = LargeSegs + (kind == 1 ? roll(2) : 20 + roll(100)); // kind 1 below ends its last range past this
+	level.verts.assign(2 * numlines, vertex_t{});
+	lines = (line_t *)std::calloc(numlines, sizeof(line_t));
+	linechecks = (linecheck_t *)std::calloc(numlines, sizeof(linecheck_t));
+	segs = (seg_t *)std::calloc(numsegs + Padding, sizeof(seg_t));
+	subsectors = (subsector_t *)std::calloc(numsubsectors, sizeof(subsector_t));
+
+	for (size_t i = 0; i < numlines; i++)
+	{
+		level.verts[2 * i].x = RandCoord();
+		level.verts[2 * i].y = RandCoord();
+		level.verts[2 * i + 1].x = RandCoord();
+		level.verts[2 * i + 1].y = RandCoord();
+		lines[i].v1 = &level.verts[2 * i];
+		lines[i].v2 = &level.verts[2 * i + 1];
+		MakeBox(&lines[i], &linechecks[i]);
+	}
+
+	for (size_t i = 0; i < numsegs + Padding; i++)
+	{
+		seg_t &seg = segs[i];
+		seg.glseg = roll(10) < 3;
+		seg.side = roll(2);
+		// Loaders give GL segs no line; some here have one, which only the GL flag keeps out of the checks.
+		if (!seg.glseg || roll(10) < 4)
+			seg.linedef = &lines[roll((uint32_t)numlines)];
+	}
+
+	for (size_t i = 0; i < numsubsectors; i++)
+	{
+		// The first segs of a large level start at the top of what firstline can hold, or are anywhere in it.
+		const size_t first = large && roll(3) ? LargeSegs - 1 - roll(14) : roll((uint32_t)(large ? LargeSegs : numsegs));
+		INT32 count = (INT32)roll(14);
+		if (roll(25) == 0)
+			count = -(INT32)roll(4); // numlines is signed; upstream's loop doesn't run for it
+		if (kind != 1)
+			count = std::min<INT32>(count, (INT32)(numsegs - first));
+		subsectors[i].firstline = (UINT16)first;
+		subsectors[i].numlines = (INT16)count;
+	}
+	if (large && kind != 1)
+	{
+		// Two subsectors with ranges that cross seg 65,536 for certain, from the very last seg firstline can name.
+		subsectors[0].firstline = (UINT16)(LargeSegs - 1);
+		subsectors[0].numlines = (INT16)(2 + roll(12));
+		if (numsubsectors > 1)
+		{
+			const size_t before = 1 + roll(10);
+			subsectors[1].firstline = (UINT16)(LargeSegs - before);
+			subsectors[1].numlines = (INT16)(before + 1 + roll(10));
+		}
+	}
+	if (kind == 1)
+	{
+		// One subsector's range ends past numsegs, as for the last subsector of a map with leading GL segs. Upstream
+		// then reads whatever follows segs[]; here that is the padding.
+		const size_t last = large ? LargeSegs - 1 : numsegs - 1;
+		subsectors[numsubsectors - 1].firstline = (UINT16)last;
+		subsectors[numsubsectors - 1].numlines = (INT16)(large ? 3 + roll(5) : 2 + roll(5));
+	}
+	else if (kind >= 2)
+	{
+		// A non-GL seg that the first subsector checks has a line that upstream's loop can't use.
+		subsectors[0].firstline = (UINT16)roll((uint32_t)numsegs);
+		subsectors[0].numlines = 1;
+		seg_t &bad = segs[subsectors[0].firstline];
+		bad.glseg = false;
+		if (kind == 2)
+			bad.linedef = nullptr;
+		else if (kind == 3)
+			bad.linedef = (line_t *)((uintptr_t)lines + (numlines + roll(3)) * sizeof(line_t));
+		else
+			bad.linedef = (line_t *)((uintptr_t)lines + sizeof(line_t) / 2);
+	}
+
+	// Polyobjects and their links into subsectors.
+	level.numPolys = roll(4);
+	polys = (polyobj_t *)std::calloc(level.numPolys + 1, sizeof(polyobj_t));
+	level.polyLines.clear();
+	std::vector<size_t> polyLineStart;
+	for (size_t i = 0; i < level.numPolys; i++)
+	{
+		polyLineStart.push_back(level.polyLines.size());
+		const size_t n = 1 + roll(4);
+		for (size_t j = 0; j < n; j++)
+			level.polyLines.push_back(&lines[roll((uint32_t)numlines)]);
+		polys[i].numLines = n;
+	}
+	for (size_t i = 0; i < level.numPolys; i++)
+		polys[i].lines = &level.polyLines[polyLineStart[i]];
+	for (size_t i = 0; i < numsubsectors; i++)
+	{
+		polyobj_t *head = nullptr, *tail = nullptr;
+		for (size_t p = 0; p < level.numPolys; p++)
+		{
+			if (roll(3))
+				continue;
+			polys[p].link.next = nullptr;
+			if (tail)
+				tail->link.next = (mdllistitem_t *)&polys[p];
+			else
+				head = &polys[p];
+			tail = &polys[p];
+		}
+		subsectors[i].polyList = head;
+	}
+}
+
+// One random trace and the starting stamps, remembered so the old and new runs start from the same state.
+static void NewTrace()
+{
+	validcount = 1 + roll(1000);
+	const fixed_t x1 = RandCoord(), y1 = RandCoord(), x2 = RandCoord(), y2 = RandCoord();
+	trace.strace.x = x1;
+	trace.strace.y = y1;
+	trace.strace.dx = x2 - x1;
+	trace.strace.dy = y2 - y1;
+	trace.t2x = x2;
+	trace.t2y = y2;
+	fixed_t left = std::min(x1, x2), right = std::max(x1, x2), bottom = std::min(y1, y2), top = std::max(y1, y2);
+	if (roll(4) == 0)
+		left += (fixed_t)roll(20 * FRACUNIT), right -= (fixed_t)roll(20 * FRACUNIT), bottom += (fixed_t)roll(20 * FRACUNIT), top -= (fixed_t)roll(20 * FRACUNIT);
+	trace.bbox[BOXLEFT] = left;
+	trace.bbox[BOXRIGHT] = right;
+	trace.bbox[BOXBOTTOM] = bottom;
+	trace.bbox[BOXTOP] = top;
+
+	for (size_t i = 0; i < numlines; i++)
+	{
+		switch (roll(8))
+		{
+			case 0: linechecks[i].validcount = validcount; break; // already checked from the other side
+			case 1: linechecks[i].validcount = validcount - 1; break;
+			default: linechecks[i].validcount = roll(1200); break;
+		}
+	}
+	for (size_t p = 0; p < level.numPolys; p++)
+		polys[p].validcount = roll(4) == 0 ? validcount : roll(1200);
+
+	sequence.clear();
+	const size_t count = 1 + roll(16);
+	for (size_t i = 0; i < count; i++)
+		sequence.push_back(roll(20) == 0 ? numsubsectors + roll(3) : roll((uint32_t)numsubsectors));
+
+	havePolyFunc = roll(4) != 0;
+	stopSeg = roll(2) == 0 ? roll(10) : SIZE_MAX;
+	stopPoly = roll(5) == 0 ? roll(4) : SIZE_MAX;
+}
+
+struct Outcome
+{
+	std::vector<boolean> returns;
+	std::vector<Call> calls;
+	std::vector<size_t> stamps, polyStamps;
+	bool operator==(const Outcome &o) const
+	{
+		return returns == o.returns && calls == o.calls && stamps == o.stamps && polyStamps == o.polyStamps;
+	}
+};
+
+static Outcome Run(CrossFn cross, const std::vector<size_t> &startStamps, const std::vector<size_t> &startPoly)
+{
+	for (size_t i = 0; i < numlines; i++)
+		linechecks[i].validcount = startStamps[i];
+	for (size_t p = 0; p < level.numPolys; p++)
+		polys[p].validcount = startPoly[p];
+	calls.clear();
+	segCalls = polyCalls = 0;
+
+	los_funcs_t funcs{nullptr, ValidateSeg, havePolyFunc ? ValidatePoly : nullptr};
+	Outcome out;
+	for (size_t num : sequence)
+	{
+		boolean result = cross(num, &trace, &funcs);
+		out.returns.push_back(result);
+		if (!result)
+			break; // as the BSP walk does
+	}
+	out.calls = calls;
+	for (size_t i = 0; i < numlines; i++)
+		out.stamps.push_back(linechecks[i].validcount);
+	for (size_t p = 0; p < level.numPolys; p++)
+		out.polyStamps.push_back(polys[p].validcount);
+	return out;
+}
+
+struct Totals
+{
+	size_t cases = 0, built = 0, notBuilt = 0, differs = 0, calls = 0, polyCalls = 0, stopped = 0, entries = 0, highCalls = 0;
+};
+
+// Run the old and the new walk on one level and trace; true when they agree.
+static bool Same(BuildFn build, CrossFn cross, int kind, Totals &totals, bool large = false)
+{
+	NewLevel(kind, large);
+	build();
+	NewTrace();
+	if (large)
+		sequence.insert(sequence.begin(), {0, numsubsectors > 1 ? (size_t)1 : 0}); // the ones that cross seg 65,536
+	std::vector<size_t> stamps, polyStamps;
+	for (size_t i = 0; i < numlines; i++)
+		stamps.push_back(linechecks[i].validcount);
+	for (size_t p = 0; p < level.numPolys; p++)
+		polyStamps.push_back(polys[p].validcount);
+	totals.cases++;
+	if (sightlines)
+	{
+		totals.built++;
+		totals.entries += sightfirst[numsubsectors];
+	}
+	else
+		totals.notBuilt++;
+
+	if (kind >= 2)
+	{
+		// Upstream's own loop would read outside lines[] here. The builder must not have built anything, so the game
+		// runs upstream's loop, wherever that goes.
+		assert(!sightlines && !sightfirst);
+		return true;
+	}
+
+	Outcome old = Run(OriginalCrossSubsector, stamps, polyStamps);
+	for (auto &call : old.calls)
+	{
+		call.kind ? totals.polyCalls++ : totals.calls++;
+		if (!call.kind && (size_t)call.index >= LargeSegs)
+			totals.highCalls++;
+	}
+	for (boolean r : old.returns)
+		if (!r)
+			totals.stopped++;
+	Outcome now = Run(cross, stamps, polyStamps);
+	if (!(old == now))
+	{
+		totals.differs++;
+		return false;
+	}
+	return true;
+}
+
+static Totals RunCases(BuildFn build, CrossFn cross, size_t cases)
+{
+	Totals totals;
+	for (size_t i = 0; i < cases; i++)
+		Same(build, cross, i % 9 == 4 ? 1 : 0, totals);
+	return totals;
+}
+
+// Levels with more than 65,536 segs, whose subsectors' ranges cross seg 65,536, which firstline can't name.
+static Totals RunLargeCases(BuildFn build, CrossFn cross, size_t cases)
+{
+	Totals totals;
+	for (size_t i = 0; i < cases; i++)
+		Same(build, cross, i % 9 == 4 ? 1 : 0, totals, true);
+	return totals;
+}
+
+int main()
+{
+	static_assert(sizeof(sightline_t) == 8, "packed entry");
+
+	// The production walk and builder against the frozen walk: every return value, validate call, and stamp.
+	Totals total = RunCases(P_BuildSightLines, P_CrossSubsector, 100000);
+	assert(total.differs == 0);
+	assert(total.built > 0 && total.notBuilt > 0); // both the list and upstream's loop were run
+	std::printf("sight_lines: %zu cases (%zu with the list, %zu without), %zu seg and %zu polyobject validate calls, "
+		"%zu early stops, %zu entries\n", total.cases, total.built, total.notBuilt, total.calls, total.polyCalls,
+		total.stopped, total.entries);
+	assert(total.calls > 100000 && total.polyCalls > 10000 && total.stopped > 5000);
+
+	// Levels upstream's loop can't run on leave the list unbuilt.
+	for (int kind = 2; kind <= 4; kind++)
+	{
+		Totals refused;
+		for (int i = 0; i < 400; i++)
+			Same(P_BuildSightLines, P_CrossSubsector, kind, refused);
+		assert(refused.notBuilt == refused.cases);
+	}
+
+	// A level that runs out of segs[] is left on upstream's loop too, and gives its results.
+	{
+		Totals kindOne;
+		for (int i = 0; i < 2000; i++)
+		{
+			Same(P_BuildSightLines, P_CrossSubsector, 1, kindOne);
+			assert(!sightlines);
+		}
+		assert(kindOne.differs == 0 && kindOne.notBuilt == kindOne.cases);
+	}
+
+	// A level whose last range ends at numsegs is built.
+	{
+		FreeZone();
+		std::free(segs); std::free(subsectors); std::free(lines); std::free(linechecks);
+		numlines = 1; numsegs = 3; numsubsectors = 1;
+		level.verts.assign(2, vertex_t{});
+		lines = (line_t *)std::calloc(1, sizeof(line_t));
+		linechecks = (linecheck_t *)std::calloc(1, sizeof(linecheck_t));
+		segs = (seg_t *)std::calloc(3, sizeof(seg_t));
+		subsectors = (subsector_t *)std::calloc(1, sizeof(subsector_t));
+		for (int i = 0; i < 3; i++)
+			segs[i].linedef = &lines[0];
+		segs[1].glseg = true;
+		subsectors[0].firstline = 0;
+		subsectors[0].numlines = 3;
+		P_BuildSightLines();
+		assert(sightlines && sightfirst[0] == 0 && sightfirst[1] == 2);
+		assert(sightlines[0].seg == 0 && sightlines[1].seg == 2 && sightlines[0].line == 0 && sightlines[1].line == 0);
+	}
+
+	// Levels with more than 65,536 segs: the entries past seg 65,535 are reached only as firstline + j, so a builder that
+	// keeps that sum in 16 bits fails here and nowhere above. Levels that run out of segs[] are still left on upstream's loop.
+	{
+		Totals large = RunLargeCases(P_BuildSightLines, P_CrossSubsector, 270);
+		assert(large.differs == 0);
+		assert(large.built > 0 && large.notBuilt > 0);
+		assert(large.highCalls > 100); // validate was called for segs numbered 65,536 and up
+		std::printf("sight_lines (more than 65,536 segs): %zu cases (%zu with the list), %zu validate calls, %zu of them for segs past 65,535\n",
+			large.cases, large.built, large.calls, large.highCalls);
+	}
+
+	// Negative controls: each of these builders or walks is wrong in one way and must be caught.
+	const struct { const char *name; BuildFn build; CrossFn cross; } controls[] = {
+		{"GL segs included", BuildWithGlsegs, P_CrossSubsector},
+		{"entries reversed within a subsector", BuildReversed, P_CrossSubsector},
+		{"last entry of each subsector dropped", BuildDropsLast, P_CrossSubsector},
+		{"wrong seg passed to validate", BuildWrongSeg, P_CrossSubsector},
+		{"stamp made before the duplicate check", P_BuildSightLines, SwappedCrossSubsector},
+		{"built from numlines - 1", BuildShort, P_CrossSubsector},
+	};
+	for (auto &control : controls)
+	{
+		Totals t = RunCases(control.build, control.cross, 20000);
+		assert(t.differs > 0);
+		std::printf("Control (%s): the comparison failed in %zu of %zu cases.\n", control.name, t.differs, t.cases);
+	}
+
+	// A list that keeps a seg's index in 16 bits agrees on every level of up to 65,536 segs, so only large levels catch it.
+	{
+		Totals small = RunCases(BuildTruncated, P_CrossSubsector, 20000);
+		assert(small.differs == 0);
+		Totals large = RunLargeCases(BuildTruncated, P_CrossSubsector, 270);
+		assert(large.differs > 0);
+		std::printf("Control (seg index truncated to 16 bits): agreed on %zu small levels, the comparison failed in %zu of %zu large ones.\n",
+			small.cases, large.differs, large.cases);
+	}
+
+	std::puts("sight_lines: ok");
+	return 0;
+}

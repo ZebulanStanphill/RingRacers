@@ -89,6 +89,19 @@ extern node_t *nodes;
 // [ZE]: Compact copy of nodes[] for R_PointInSubsector's walk, in the same zone tag. See node_walk_t.
 extern node_walk_t *nodewalk;
 
+// [ZE]: One entry of a subsector's sight line list (P_BuildSightLines): the line and the seg of one of its non-GL segs.
+typedef struct
+{
+	UINT32 line; // seg->linedef - lines
+	UINT32 seg;  // seg - segs
+} sightline_t;
+
+// [ZE]: The segs P_CrossSubsector checks, packed so it never reads a seg_t. Entry sightfirst[n] to sightfirst[n + 1] of
+// sightlines[] belong to subsector n, in seg order. Both are NULL when the level couldn't be built this way; the loop then
+// walks the segs as upstream does.
+extern UINT32 *sightfirst;
+extern sightline_t *sightlines;
+
 extern size_t numlines;
 extern line_t *lines;
 

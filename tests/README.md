@@ -999,6 +999,29 @@ untouched padding.
   also feeds that check made-up databases: it must accept one with the resource script, and reject five (no flag, all
   but one file, in the `arguments` form, too few files, no file of the game target). Only the Xbox build gets the flag: MSVC, which builds the official
   game, wraps signed overflow anyway, and other builds are not claimed to.
+- **Sight line lists:** `sight_lines` compiles the production `P_BuildSightLines`, `P_CrossSubsector`, and the line
+  function and helpers it calls, and compares them with a frozen copy of the earlier walk over `seg_t`
+  (`fixtures/sight-lines-baseline.c`). Each of the 100,000 random levels has 20 to 139 lines (shared by segs on
+  either side, some with boxes that don't match their vertices), up to 160 segs (some GL segs with a line, some
+  without), subsectors whose ranges overlap, are empty, or have a negative `numlines`, and 0 to 3 polyobjects
+  linked into subsectors. A trace visits one to 16 subsectors (or a number past the last) with earlier stamps
+  set, and `validate` and `validatePolyobj` record each call and fail at a chosen one. The old and new walks
+  must give the same return values, the same calls with the same seg, polyobject, and divline, and the same
+  stamps. Levels where a subsector's range runs past `numsegs` must stay unbuilt and still agree, and levels where
+  a non-GL seg has no line, or a line outside or not on a boundary of `lines[]`, must stay unbuilt (upstream
+  reads outside its arrays there, so there is nothing to compare). Levels with more than 65,536 segs (65,556 to
+  65,655, with subsectors that start at or near seg 65,535, the last one `firstline` can name, and run across seg
+  65,536, plus some whose range runs past `numsegs`) are compared too: segs past 65,535 are reached only as
+  `firstline + j`, and the test asserts that `validate` is called for some. Seven negative controls must fail
+  in-process: GL segs included, entries reversed within a subsector, the last entry of each subsector dropped, the
+  next seg passed to `validate`, the stamp made before the duplicate test, a list built from `numlines - 1`, and
+  a list that keeps `firstline + j` in 16 bits, which agrees on every small level and must fail the large ones. A
+  failed check ends the test with a nonzero status and no core dump.
+  `generate.py` also checks the text of the lists' lifetime, with comments stripped: `P_FreeLevelState` and the
+  start of `P_BuildSightLines` (before its first `return`) must each clear `sightfirst` and `sightlines`, which keeps
+  a level whose BSP isn't loaded on upstream's loop instead of the last level's freed lists. It runs eight controls
+  on the production text (each of the four statements removed, and commented out) and fails generation if any of
+  them is let through.
 - **Extraction safeguards:** ensure comments, strings, nested blocks and prototypes
   do not truncate extracted functions; reject missing/ambiguous definitions.
 - **VibeRant without `_UWP`:** `python3 tests/check-viberant-desktop.py build/ninja-release/compile_commands.json`
