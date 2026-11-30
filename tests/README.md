@@ -56,7 +56,7 @@ every frame presents and that at most one present is outstanding.
 
 A desktop variant (built without `_UWP`) exists only where the extracted code
 differs under `_UWP`: it is the one check that the UWP changes stay off desktop
-builds. Those are `online_desktop_hw`, `menu_desktop`, `intro_desktop`, `transparency_desktop`, `front_bbox_desktop`, `semibright_light_desktop`, and `skybox_visibility_desktop`.
+builds. Those are `online_desktop_hw`, `menu_desktop`, `intro_desktop`, `transparency_desktop`, `front_bbox_desktop`, `semibright_light_desktop`, `skybox_visibility_desktop`, and `software_switch_desktop`.
 Driver selection at run time also has `_both` variants: `transparency_both`, `front_bbox_both`,
 `semibright_light_both`, `sky_claim_both`, and `horizon_cache_both`.
 Where the preprocessed code is identical, one executable tests every runtime
@@ -1981,6 +1981,18 @@ in `generate.py`, and register its executable in `CMakeLists.txt`. Register extr
   text each and all fail: hiding marked things in every view, never, or in the skybox along with everything else,
   hiding by another flag, hiding the marked thing but still drawing its hitbox, drawing rain in the skybox, never
   drawing it, drawing it only in the skybox, never setting the flag, and never clearing it.
+- **Switching to Software:** `software_switch_desktop` and `software_switch_uwp` run the production
+  `VID_CheckRenderer` (`src/sdl/i_video.cpp`) with every call it makes stubbed and logged. A game that started in a hardware
+  renderer has never run Software's `I_StartDisplayUpdate`, which makes the state Software's frames are shown with, and
+  the switch happens in a frame whose call did nothing; `VID_CheckRenderer` therefore starts the display itself when it has
+  just switched to Software and the state doesn't exist. The checks: from hardware to Software it is started exactly once,
+  after the context was made and before the frame's mode and buffer setup, Software's draw functions are set, the switch
+  is no longer queued, and the renderer is reported changed; with the state already there (a second switch to Software, or
+  none to a hardware renderer) it isn't started again; switching to hardware doesn't start it; no queued switch and a
+  dedicated server do nothing. Five negative controls change one piece of the production text (no call, a call whether or
+  not the state exists, a call for any renderer, a call before the context, a call only when the state exists), and each
+  fails. This doesn't create the state: that needs SDL, a window, and OpenGL ES, and is covered by the Linux map sweep, which
+  starts in Software; no native test can switch a game that began in a hardware renderer.
 - **Console slide:** `console_slide` runs the production `CON_MoveConsole`, and the part of `CON_Drawer` that decides
   when the console is still, with a clock the test sets and a loop time (`renderdeltatics`) it sets separately, so
   frames the game loop skipped can be told from time that passed. A frame every tic moves 8 lines at the default speed;

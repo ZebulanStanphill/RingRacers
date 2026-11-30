@@ -1,0 +1,216 @@
+// Switching to Software in a game that started in a hardware renderer (VID_CheckRenderer, src/sdl/i_video.cpp). Software
+// shows its frames with state that I_StartDisplayUpdate makes at the start of its first frame, and a game that began in
+// a hardware renderer never ran one: the switch happens in the middle of a frame whose I_StartDisplayUpdate did nothing,
+// since the renderer was not Software then, and the rest of that frame crashed without the state. VID_CheckRenderer
+// now starts the display itself when it has just switched to Software and the display isn't started, after it has made
+// the context the state needs and before the frame's drawing.
+//
+// The production function runs here as it is. What it calls is stubbed, and each stub writes down that it was called, so
+// the order of the calls and their number can be checked: creating the state itself (the render hardware interface, reached
+// through SDL and OpenGL ES) can't run without a window, and the check is that production asks for it at the right time.
+// The negative controls are copies of the production text with one piece changed; each must fail at least one check, or
+// the checks aren't tight enough.
+//
+// A failed check prints its name and the program exits with 1, so a failing run neither aborts nor dumps core.
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+#include "doomdef.h"
+#include "doomstat.h"
+#include "d_clisrv.h"
+#include "i_video.h"
+#include "screen.h"
+#include "v_video.h"
+#include "hardware/hw_main.h"
+
+typedef int SDL_bool;
+#define SDL_TRUE 1
+#define SDL_FALSE 0
+#define USE_FULLSCREEN 0
+
+rendermode_t rendermode;
+viddef_t vid;
+boolean dedicated;
+UINT8 setrenderneeded;
+INT32 setmodeneeded;
+
+// What the stubs were asked, in order, and whether the display state exists
+static std::vector<std::string> calls;
+static bool displayStarted;
+#ifdef _UWP
+void VibeRant_ReleaseWindow(void) { calls.push_back("release window"); }
+#endif
+boolean I_SoftwareDisplayStarted(void) { return displayStarted; }
+void I_StartDisplayUpdate(void)
+{
+    calls.push_back("start display");
+    // Production's function makes the state only for Software
+    if (rendermode == render_soft)
+        displayStarted = true;
+}
+void SCR_SetDrawFuncs(void) { calls.push_back("draw functions"); }
+void HWR_Switch(void) { calls.push_back("hardware switch"); }
+void V_SetPalette(INT32) { calls.push_back("palette"); }
+void M_RefreshAdvancedVideoOptions(void) {}
+void VID_StartupOpenGL(void)
+{
+    calls.push_back("start OpenGL");
+    vid.glstate = VID_GL_LIBRARY_LOADED;
+}
+static SDL_bool Impl_CreateContext(void) { calls.push_back("context"); return SDL_TRUE; }
+static void Impl_VideoSetupBuffer(void) { calls.push_back("buffer"); }
+static void SDLSetMode(int, int, SDL_bool, SDL_bool) { calls.push_back("mode"); }
+#ifdef HAVE_VIBERANT
+void HWR_StartDriver(boolean, boolean) { calls.push_back("start driver"); }
+#endif
+
+namespace production {
+@@PRODUCTION@@
+}
+namespace no_start {
+@@NO_START@@
+}
+namespace always_start {
+@@ALWAYS_START@@
+}
+namespace start_for_hardware {
+@@START_FOR_HARDWARE@@
+}
+namespace start_before_context {
+@@START_BEFORE_CONTEXT@@
+}
+namespace start_only_if_started {
+@@START_ONLY_IF_STARTED@@
+}
+
+struct Impl
+{
+    const char *name;
+    boolean (*check)(void);
+    int failures;
+    std::string first;
+};
+#define IMPL(ns) {#ns, ns::VID_CheckRenderer, 0, ""}
+
+static void Fail(Impl &impl, const std::string &what)
+{
+    if (!impl.failures++)
+        impl.first = what;
+    if (!std::strcmp(impl.name, "production"))
+        std::fprintf(stderr, "FAIL %s\n", what.c_str());
+}
+
+static int Count(const char *what)
+{
+    int n = 0;
+    for (const std::string &call : calls)
+        n += call == what;
+    return n;
+}
+static int At(const char *what)
+{
+    for (size_t i = 0; i < calls.size(); i++)
+        if (calls[i] == what)
+            return (int)i;
+    return -1;
+}
+
+// One switch: the game runs in `from`, the display state exists or not, and the setting `to` is waiting
+static bool Switch(Impl &impl, rendermode_t from, bool started, UINT8 to)
+{
+    calls.clear();
+    rendermode = from;
+    displayStarted = started;
+    setrenderneeded = to;
+    setmodeneeded = 0;
+    vid.glstate = VID_GL_LIBRARY_NOTLOADED;
+    dedicated = false;
+    return impl.check() != 0;
+}
+
+static void Cases(Impl &impl)
+{
+    // A game that started in a hardware renderer, switched to Software: the state is made, once, after the context and
+    // before the frame's own setup
+    for (rendermode_t from : {render_opengl})
+    {
+        const bool changed = Switch(impl, from, false, render_soft);
+        if (!changed) Fail(impl, "hardware to Software: the renderer wasn't reported changed");
+        if (rendermode != render_soft) Fail(impl, "hardware to Software: the renderer isn't Software");
+        if (setrenderneeded) Fail(impl, "hardware to Software: the switch is still queued");
+        if (Count("start display") != 1) Fail(impl, "hardware to Software: the display was started " + std::to_string(Count("start display")) + " times, expected 1");
+        if (!displayStarted) Fail(impl, "hardware to Software: the display state doesn't exist");
+        if (At("context") < 0 || At("start display") < At("context")) Fail(impl, "hardware to Software: the display was started before the context was made");
+        if (At("start display") > At("mode") || At("start display") > At("buffer")) Fail(impl, "hardware to Software: the display was started after the frame's setup");
+        if (Count("draw functions") != 1) Fail(impl, "hardware to Software: Software's draw functions weren't set");
+    }
+
+    // The state is made once: a second switch to Software finds it
+    {
+        Switch(impl, render_opengl, true, render_soft);
+        if (Count("start display")) Fail(impl, "hardware to Software with the display started: it was started again");
+        Switch(impl, render_soft, true, render_soft);
+        if (Count("start display")) Fail(impl, "Software to Software with the display started: it was started again");
+    }
+
+    // Switching to hardware doesn't start Software's display, and loads OpenGL
+    {
+        const bool changed = Switch(impl, render_soft, true, render_opengl);
+        if (!changed) Fail(impl, "Software to hardware: the renderer wasn't reported changed");
+        if (rendermode != render_opengl) Fail(impl, "Software to hardware: the renderer isn't hardware");
+        if (Count("start display")) Fail(impl, "Software to hardware: Software's display was started");
+        if (Count("start OpenGL") != 1 || Count("hardware switch") != 1) Fail(impl, "Software to hardware: the hardware renderer wasn't started once");
+        Switch(impl, render_soft, false, render_opengl);
+        if (Count("start display")) Fail(impl, "Software to hardware without a display state: Software's display was started");
+    }
+
+    // Nothing queued: nothing changes
+    {
+        const bool changed = Switch(impl, render_opengl, false, 0);
+        if (changed) Fail(impl, "no switch queued: the renderer was reported changed");
+        if (Count("start display") || Count("context")) Fail(impl, "no switch queued: a renderer was started");
+        Switch(impl, render_soft, false, 0);
+        if (Count("start display")) Fail(impl, "no switch queued in Software: the display was started");
+    }
+
+    // A dedicated server has no renderer
+    {
+        calls.clear();
+        rendermode = render_opengl;
+        displayStarted = false;
+        setrenderneeded = render_soft;
+        dedicated = true;
+        const bool changed = impl.check() != 0;
+        if (changed || !calls.empty() || rendermode != render_opengl)
+            Fail(impl, "dedicated server: something was done");
+        dedicated = false;
+    }
+}
+
+int main()
+{
+    Impl impls[] = {IMPL(production), IMPL(no_start), IMPL(always_start), IMPL(start_for_hardware),
+        IMPL(start_before_context), IMPL(start_only_if_started)};
+    for (Impl &impl : impls)
+        Cases(impl);
+    int status = 0;
+    if (impls[0].failures)
+    {
+        std::fprintf(stderr, "production: %d checks failed, first: %s\n", impls[0].failures, impls[0].first.c_str());
+        status = 1;
+    }
+    for (size_t i = 1; i < sizeof impls / sizeof *impls; i++)
+    {
+        if (!impls[i].failures)
+        {
+            std::fprintf(stderr, "negative control %s: no check failed\n", impls[i].name);
+            status = 1;
+        }
+        else
+            std::printf("negative control %s failed %d checks, first: %s\n", impls[i].name, impls[i].failures, impls[i].first.c_str());
+    }
+    if (!status)
+        std::puts("a switch to Software starts the display state once, after the context, and each control fails");
+    return status;
+}

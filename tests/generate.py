@@ -382,6 +382,23 @@ def generate(engine, output):
             parts[f"{name}_{other}" if other != "MOVE" else name] = (
                 slide[other].replace(original, replacement) if other == part else slide[other])
     render(templates / "console_slide.cpp.in", parts, output / "console_slide.cpp")
+    check_renderer = Source(engine / "src/sdl/i_video.cpp").function("VID_CheckRenderer")
+    start = "\t\t\tif (rendermode == render_soft && !I_SoftwareDisplayStarted())\n\t\t\t\tI_StartDisplayUpdate();\n"
+    # Each negative control changes one piece of how a switch to Software makes the state Software's frames need.
+    mutations = {
+        "NO_START": (start, ""),
+        "ALWAYS_START": ("render_soft && !I_SoftwareDisplayStarted()", "render_soft"),
+        "START_FOR_HARDWARE": ("rendermode == render_soft && !I_SoftwareDisplayStarted()", "!I_SoftwareDisplayStarted()"),
+        "START_BEFORE_CONTEXT": ("\t\t\tImpl_CreateContext();\n", start + "\t\t\tImpl_CreateContext();\n"),
+        "START_ONLY_IF_STARTED": ("render_soft && !I_SoftwareDisplayStarted()", "render_soft && I_SoftwareDisplayStarted()"),
+    }
+    for name, (original, _) in mutations.items():
+        if check_renderer.count(original) != 1:
+            raise ValueError(f"Could not inject the switch to Software {name} negative control")
+    render(templates / "software_switch.cpp.in", {
+        "PRODUCTION": check_renderer,
+        **{name: check_renderer.replace(original, replacement) for name, (original, replacement) in mutations.items()},
+    }, output / "software_switch.cpp")
     shadow_hardware = Source(engine / "src/hardware/hw_main.c")
     shadow_software = Source(engine / "src/r_things.cpp")
     render(templates / "shadow_draw.cpp.in", {
