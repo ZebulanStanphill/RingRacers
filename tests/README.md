@@ -972,6 +972,19 @@ untouched padding.
   overflow wraps (`-fwrapv`, and the overflow sanitizer is off for these two tests) so that extreme coordinates run.
   Three negative controls must fail in-process: a copy that swaps the children, a copy that puts `dy` in `dx`, and a
   copy made before `nodes[]` changes.
+- **The game is compiled with `-fwrapv`:** the tests above that overflow compile with the flag themselves, so they
+  can't notice it disappear from the Xbox build. `wrapv_flag` runs `tests/check-wrapv.py selftest`: the production
+  `if(SRB2_CONFIG_UWP)` block of `src/CMakeLists.txt` is configured, as written there, in a small project with a stand-in
+  for the game target, and the compile options CMake gives it must contain `/clang:-fwrapv` (clang-cl's spelling for a
+  clang flag). Five negative controls change one piece of that block (the line removed, the flag changed or passed
+  without the `/clang:` prefix, the compiler test pointing at GNU, the UWP switch renamed), and each must lose the flag.
+  The same script checks what CMake writes for the real build: the Build workflow runs
+  `check-wrapv.py compile-commands` over the UWP preset's `compile_commands.json` after it configures and builds, and
+  fails if any C or C++ file of the `SRB2SDL2` target is compiled without the flag (or fewer than 100 are found); the
+  target's Windows resource script, which the resource compiler builds, has no such flag and is skipped. The self-test
+  also feeds that check made-up databases: it must accept one with the resource script, and reject five (no flag, all
+  but one file, in the `arguments` form, too few files, no file of the game target). Only the Xbox build gets the flag: MSVC, which builds the official
+  game, wraps signed overflow anyway, and other builds are not claimed to.
 - **Extraction safeguards:** ensure comments, strings, nested blocks and prototypes
   do not truncate extracted functions; reject missing/ambiguous definitions.
 - **VibeRant without `_UWP`:** `python3 tests/check-viberant-desktop.py build/ninja-release/compile_commands.json`

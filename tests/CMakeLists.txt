@@ -69,6 +69,7 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     "${RR_SOURCE_DIR}/src/r_plane.cpp"
     "${RR_SOURCE_DIR}/src/r_textures.cpp"
     "${RR_SOURCE_DIR}/src/p_slopes.c"
+    "${RR_SOURCE_DIR}/src/CMakeLists.txt" check-wrapv.py
     "${RR_SOURCE_DIR}/src/taglist.c"
     "${RR_SOURCE_DIR}/src/tables.c"
     "${RR_SOURCE_DIR}/src/t_fsin.c"
@@ -441,6 +442,14 @@ regression(horizon_cache horizon_cache _UWP HWRENDER)
 regression(horizon_cache_both horizon_cache HWRENDER HAVE_VIBERANT)
 
 regression(plane_polygon_loops plane_polygon_loops HWRENDER)
+
+# The Xbox build (clang-cl, SRB2_CONFIG_UWP) must compile the game with -fwrapv, which the harnesses above can't notice,
+# since they compile with it themselves (CHANGES.md, "Overflowing math matches the PC game"). This runs the production
+# UWP block of src/CMakeLists.txt in a small project, and the same block with each piece of it changed, which must lose
+# the flag; the Build workflow checks the compile commands CMake writes for the real build.
+add_test(NAME wrapv_flag COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/check-wrapv.py" selftest
+    "${CMAKE_CXX_COMPILER}" --source "${RR_SOURCE_DIR}/src/CMakeLists.txt")
+set_tests_properties(wrapv_flag PROPERTIES TIMEOUT 120)
 
 # Image comparison tooling needs NumPy and Pillow; CI installs the pinned requirements.
 execute_process(COMMAND "${Python3_EXECUTABLE}" -c "import numpy; import PIL"

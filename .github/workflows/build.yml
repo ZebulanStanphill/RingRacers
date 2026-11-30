@@ -77,6 +77,15 @@ jobs:
           RR_PGO: ${{ inputs.pgo_generate && 'generate' || 'auto' }}
         run: ./uwp/build.ps1
 
+      # CHANGES.md, "Overflowing math matches the PC game": every file of the game compiles with -fwrapv, which
+      # clang-cl takes as /clang:-fwrapv. This reads what CMake configured, since a harness that compiles with the flag
+      # itself can't notice it disappear from the game's build; tests.yml runs the same script's self-test.
+      - name: Check that the game is compiled with -fwrapv
+        shell: pwsh
+        run: |
+          python tests/check-wrapv.py compile-commands build/ninja-x64_windows_uwp_vcpkg-release/compile_commands.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       # Sign with a throwaway certificate matching the manifest's Publisher. An Xbox in Developer Mode installs the
       # package without it; a Windows PC needs the .cer from the artifact trusted first.
       - name: Package
