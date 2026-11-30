@@ -451,12 +451,18 @@ add_test(NAME wrapv_flag COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOU
     "${CMAKE_CXX_COMPILER}" --source "${RR_SOURCE_DIR}/src/CMakeLists.txt")
 set_tests_properties(wrapv_flag PROPERTIES TIMEOUT 120)
 
-# Image comparison tooling needs NumPy and Pillow; CI installs the pinned requirements.
+# Image comparison tooling needs NumPy and Pillow; CI installs the pinned requirements. Without them the test is left
+# out, which a run can't tell from a pass, so CI sets RR_REQUIRE_MAP_SWEEP_TESTS and a missing module stops the
+# configuration instead.
+option(RR_REQUIRE_MAP_SWEEP_TESTS "Fail the configuration instead of leaving out the map sweep's Python tests" OFF)
 execute_process(COMMAND "${Python3_EXECUTABLE}" -c "import numpy; import PIL"
-    RESULT_VARIABLE map_sweep_python)
+    RESULT_VARIABLE map_sweep_python ERROR_VARIABLE map_sweep_python_error)
 if(map_sweep_python EQUAL 0)
     add_test(NAME map_sweep COMMAND "${Python3_EXECUTABLE}" -m unittest discover
         -s "${CMAKE_CURRENT_SOURCE_DIR}/map-sweep" -p "test_*.py")
+elseif(RR_REQUIRE_MAP_SWEEP_TESTS)
+    message(FATAL_ERROR "The map sweep's Python tests need NumPy and Pillow, and ${Python3_EXECUTABLE} can't import "
+        "them: pip install -r tests/map-sweep/requirements.txt\n${map_sweep_python_error}")
 else()
     message(STATUS "Map sweep Python tests disabled: install tests/map-sweep/requirements.txt")
 endif()

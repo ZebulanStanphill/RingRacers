@@ -55,12 +55,23 @@ jobs:
             build/regression/legacy-shader-libs
           key: native-shader-tools-${{ runner.os }}-${{ runner.arch }}-${{ env.RR_IMAGE_VERSION }}-${{ hashFiles('src/hardware/r_viberant/custom_shaders.cmake', 'tests/CMakeLists.txt', '.github/workflows/tests.yml') }}
 
+      # The map sweep's own unit tests (CTest map_sweep) need NumPy and Pillow. Without them the configuration leaves the
+      # test out and the run is green, so they are installed here (pinned, as in map-sweep.yml) and required below.
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Install the map sweep tests' Python packages
+        run: pip install -r tests/map-sweep/requirements.txt
+
       - name: Configure
         run: >-
           cmake -S tests -B build/regression
           -DCMAKE_CXX_COMPILER=clang++
           -DCMAKE_BUILD_TYPE=RelWithDebInfo
           -DRR_SANITIZERS=ON
+          -DRR_REQUIRE_MAP_SWEEP_TESTS=ON
+          -DPython3_ROOT_DIR="$pythonLocation"
           -DFETCHCONTENT_FULLY_DISCONNECTED=${{ steps.native-tools-cache.outputs.cache-hit == 'true' && 'ON' || 'OFF' }}
 
       - name: Build tests

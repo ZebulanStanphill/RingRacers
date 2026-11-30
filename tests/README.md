@@ -2198,6 +2198,9 @@ and one more `baseline-metal` upload step in the report job. Adding `('vulkan', 
 
 The ghost list, shard planning, comparer, and report generator are in `tests/map-sweep` and have unit tests there
 (`python -m unittest discover -s tests/map-sweep`; NumPy and Pillow from `requirements.txt`), which the workflow runs
-before every sweep and CTest registers as `map_sweep` when both are installed. Regenerate the ghost list and schedules from
+before every sweep and CTest registers as `map_sweep` when both are installed. Without them the test is left out of
+the configuration, which a run can't tell from a pass (a run without them has one test fewer), so the Tests workflow
+installs the pinned packages and configures with `-DRR_REQUIRE_MAP_SWEEP_TESTS=ON`: a Python that can't import them
+then stops the configuration with the import error instead. Locally the option is off by default. Regenerate the ghost list and schedules from
 a copy of the official `staffghosts.pk3` with `python3 tests/map-sweep/ghosts.py staffghosts.pk3 > ghosts.txt` and
 `--schedules > schedules.json`.
