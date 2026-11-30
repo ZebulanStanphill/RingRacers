@@ -99,11 +99,10 @@ You need:
 2. Create a folder named `ringracers` at the top of the drive.
 3. Extract `Dr.Robotnik.s-Ring-Racers-v2.4-Assets.zip` from the [official v2.4 release](https://github.com/KartKrewDev/RingRacers/releases/tag/v2.4) into that folder, so that you have `ringracers\bios.pk3` and `ringracers\data\`. Files from other versions of the game won't load.
 4. Give Xbox apps access to the drive.
-   - On Windows, open a Command Prompt as administrator and run these two commands, with `X:` replaced by the drive's letter. On a large drive they take a while.
+   - On Windows, open a Command Prompt as administrator and run this command, with `X:` replaced by the drive's letter. On a large drive it takes a while.
 
      ```
      icacls X:\ /grant "*S-1-15-2-1:(OI)(CI)F" /t /c
-     icacls X:\ /grant "*S-1-5-11:(OI)(CI)M" /t /c
      ```
    - On a Mac or Linux PC, use **Prepare for Xbox** in Xbox Media Drive Helper.
 5. Plug the drive into the Xbox. If the Xbox asks how to use it, choose **Use for media**. **Format storage device** would erase it and turn it into storage for installed games, after which PCs see it as unformatted. The Xbox only asks about drives of at least 128 GB on USB 3.0 or later.
@@ -120,10 +119,10 @@ The Xbox calls the drive `E:`, so the game looks for its files in `E:\ringracers
 
 Give both Xbox apps and the account they run under access to the drive. Every Xbox app runs in a sandbox, and Windows checks both sets of permissions before letting it open a file.
 
-- The first command allows the app, through the group "ALL APPLICATION PACKAGES" (`S-1-15-2-1`). A drive formatted by Windows doesn't have this.
-- The second allows the user, through "Authenticated Users" (`S-1-5-11`). A drive formatted by Windows already has this, but a drive formatted another way may not. The game couldn't open a drive that had only the first grant until the second was added.
+- The command allows the app, through the group "ALL APPLICATION PACKAGES" (`S-1-15-2-1`). A drive formatted by Windows doesn't have this.
+- The user is allowed through "Authenticated Users" (`S-1-5-11`). A drive formatted by Windows already has this, so it needs nothing more. A drive formatted on a Mac or Linux PC may not have it, and the game couldn't open one until it was added. Prepare such a drive with Xbox Media Drive Helper, or format it again on Windows.
 
-`(OI)(CI)` makes files added later get the same access. Xbox Media Drive Helper makes both grants, skips the second where the drive already has it, and saves a journal that can undo them. The Xbox can't do this part for you. The only formatting it does is **Format storage device**, which turns a drive into storage for installed games. A drive used for media is left exactly as it is, permissions included.
+`(OI)(CI)` makes files added later get the same access. Xbox Media Drive Helper grants both groups, skips Authenticated Users where the drive already has it, and saves a journal that can undo them. The Xbox can't do this part for you. The only formatting it does is **Format storage device**, which turns a drive into storage for installed games. A drive used for media is left exactly as it is, permissions included.
 
 Files copied onto the drive on Windows inherit these permissions. Files copied from a Mac or Linux PC through NTFS-3G don't: they get NTFS-3G's own default, which leaves out ALL APPLICATION PACKAGES. After copying files that way, give Xbox apps access to the drive again (in Xbox Media Drive Helper, prepare the drive again and add to the existing journal).
 
