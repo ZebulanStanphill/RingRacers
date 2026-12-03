@@ -430,9 +430,31 @@ waypoint_t *K_GetBestWaypointForMobj(mobj_t *const mobj, waypoint_t *const hint)
 				return;
 			}
 
-			checkdist = P_AproxDistance(
-				(mobj->x / FRACUNIT) - (checkwaypoint->mobj->x / FRACUNIT),
-				(mobj->y / FRACUNIT) - (checkwaypoint->mobj->y / FRACUNIT));
+			// [ZE]: Upstream measured the distance (two square roots) and walked the hint's links for every waypoint
+			// before reading closestdist or the radius. Neither branch below can be taken when the planar distance's
+			// lower bound already fails both of their distance tests, so those waypoints return here instead. See
+			// the commit message and CHANGES.md for why the bound is exact.
+			const fixed_t dx = (mobj->x / FRACUNIT) - (checkwaypoint->mobj->x / FRACUNIT);
+			const fixed_t dy = (mobj->y / FRACUNIT) - (checkwaypoint->mobj->y / FRACUNIT);
+
+			{
+				// dx and dy are between -65,535 and 65,535, so neither negation overflows, and FixedHypot of
+				// two such values is never below the larger one (its result is the larger one divided by a
+				// sine between 0.70 and 1, or the larger one itself when the other is zero). The z part only
+				// makes checkdist larger.
+				const fixed_t adx = (dx < 0) ? -dx : dx;
+				const fixed_t ady = (dy < 0) ? -dy : dy;
+				const fixed_t lowdist = (adx > ady) ? adx : ady;
+				const fixed_t lowrad = (checkwaypoint->mobj->radius / FRACUNIT);
+
+				if (!((closestdist <= lowrad && lowdist <= lowrad && finishline != NULL)
+					|| (lowdist < closestdist && bestfindist == INT32_MAX)))
+				{
+					return;
+				}
+			}
+
+			checkdist = P_AproxDistance(dx, dy);
 
 			UINT8 zMultiplier = 4; // Heavily weight z distance, for the sake of overlapping paths
 

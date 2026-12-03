@@ -111,6 +111,27 @@ Use the CTest filter under Running to select the cases below by name.
   `-DK_FINISH_DISTANCE_VERIFY` also runs the real search on every hit and
   checks the guarded values when the pass ends.
 
+- **Waypoint distance bound:** `waypoint_best` compiles the production
+  `K_GetBestWaypointForMobj`, `K_GetWaypointIsEnabled`, and `FixedHypot` (with the
+  engine's own sine and arctangent tables) and compares the function with a frozen copy
+  of the earlier one (`fixtures/waypoint-best-baseline.inc`). The sight check and the
+  finish line comparison it calls are deterministic stand-ins that record every call.
+  40,000 random levels of up to 40 waypoints (coordinates near the player, across the
+  whole 32-bit range, on a grid, with the player and many waypoints at one place, and with
+  waypoints at the same position as another) have enabled, removed, and disabled waypoint
+  mobjs, radii that are zero, negative (whole and fractional), default, near the distances
+  the positions give, or extreme, shortcuts, links to the hint, a hint outside the heap or
+  none, and a finish line or none. The old and new functions must return the same waypoint
+  and make the same calls with the same arguments in the same order, and the new one must
+  measure fewer than three quarters as many distances in total. A first part checks, for
+  the engine's real tables, that the divisor `FixedHypot` uses is between 46,340 and
+  65,536 for every one of the 2,049 table indexes, and that `FixedHypot` is never below its
+  larger argument for sampled pairs over the range the bound uses (every pair up to 65,535
+  was checked once outside the test: 2,147,516,416 of them, none below). Six generated
+  negative controls (a radius test one step too strict, a closest-distance test one step too
+  strict, only the first branch considered, only the second, a bound that sums the two
+  distances, and a radius rounded down instead of toward zero) must each be caught.
+
 - **Blockmap line walks:** `block_lines` compares the production walks and the
   three callback rejection prefixes against a frozen pre-table walk. The
   production walks are the per-cell line table (`P_BuildLineCells`), the batch

@@ -1,0 +1,339 @@
+// Checks K_GetBestWaypointForMobj's distance lower bound against a frozen copy of the function without it
+// (fixtures/waypoint-best-baseline.inc). The production function, K_GetWaypointIsEnabled, and FixedHypot (with the engine's
+// own sine and arctangent tables) are extracted from the engine; what the function calls around them is a deterministic stand-in
+// that records every call, so the two versions must return the same waypoint and make the same calls in the same order.
+#include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <vector>
+#include <unistd.h>
+#include "doomdef.h"
+#include "tables.h"
+#include "m_fixed.h"
+#include "k_waypoint.h"
+#undef min
+#undef max
+
+// A failing check ends the process with a status and no core dump, like the other tests that run deliberate failures.
+extern "C" void __assert_fail(const char *expr, const char *file, unsigned line, const char *) noexcept
+{
+	std::fflush(stdout);
+	std::fprintf(stderr, "%s:%u: assertion failed: %s\n", file, line, expr);
+	_exit(1);
+}
+
+extern "C" void I_Error(const char *, ...) { std::fprintf(stderr, "I_Error\n"); _exit(1); }
+extern "C" void CONS_Debug(UINT32, const char *, ...) {}
+// A mobj with no thinker function reads as removed, as upstream's check reads one that is no longer thinking.
+boolean P_MobjWasRemoved(const mobj_t *mobj) { return !(mobj && mobj->thinker.function.acp1 != nullptr); }
+
+#include "t_fsin.c"
+#include "t_tan2a.c"
+@@FIXED_DIV2@@
+@@HYPOT@@
+@@ENABLED@@
+
+// What the production function reads as the file's own statics.
+static waypoint_t *waypointheap = nullptr;
+static waypoint_t *finishline = nullptr;
+static size_t numwaypoints = 0;
+
+static unsigned hypotCalls;
+static fixed_t CountedHypot(fixed_t x, fixed_t y)
+{
+	++hypotCalls;
+	return FixedHypot(x, y);
+}
+#define P_AproxDistance(dx, dy) CountedHypot(dx, dy)
+
+// The stand-ins for the sight check and the finish line comparison. Each depends only on its arguments, and records itself.
+struct Call
+{
+	int kind; // 0 sight check, 1 overlap comparison
+	ptrdiff_t index;
+	ptrdiff_t best;
+	bool operator==(const Call &o) const { return kind == o.kind && index == o.index && best == o.best; }
+};
+static std::vector<Call> calls;
+static std::vector<char> shortcut;
+static std::vector<UINT32> finishdist;
+static std::vector<char> pathfound;
+static uint32_t sightSalt;
+
+// A waypoint outside the heap (the hint may be one) gets the spare slot after the last.
+static size_t Slot(const waypoint_t *w)
+{
+	return (w >= waypointheap && w < waypointheap + numwaypoints) ? (size_t)(w - waypointheap) : numwaypoints;
+}
+
+static ptrdiff_t IndexOf(const waypoint_t *w)
+{
+	return w ? (ptrdiff_t)Slot(w) : -1;
+}
+
+boolean K_GetWaypointIsShortcut(waypoint_t *w)
+{
+	return w && shortcut[Slot(w)];
+}
+
+static boolean P_TraceWaypointTraversal(mobj_t *t1, mobj_t *t2)
+{
+	uint32_t h = sightSalt;
+	for (fixed_t v : {t1->x, t1->y, t1->z, t2->x, t2->y, t2->z})
+		h = (h ^ (uint32_t)v) * 2654435761u + 12345u;
+	calls.push_back({0, (ptrdiff_t)(h % 1000), 0});
+	return (h >> 7) % 10 < 7;
+}
+
+static void K_CompareOverlappingWaypoint(waypoint_t *const checkwaypoint, waypoint_t **const bestwaypoint, fixed_t *const bestfindist)
+{
+	calls.push_back({1, IndexOf(checkwaypoint), IndexOf(*bestwaypoint)});
+	if (K_GetWaypointIsShortcut(*bestwaypoint) == false && K_GetWaypointIsShortcut(checkwaypoint) == true)
+		return;
+	const size_t i = Slot(checkwaypoint);
+	if (pathfound[i])
+	{
+		if ((INT32)finishdist[i] < *bestfindist)
+		{
+			*bestwaypoint = checkwaypoint;
+			*bestfindist = (fixed_t)finishdist[i];
+		}
+	}
+}
+
+@@REFERENCE@@
+@@PRODUCTION@@
+@@MUTANTS@@
+
+struct World
+{
+	std::vector<mobj_t *> mobjs;
+	std::vector<waypoint_t> heap;
+	std::vector<std::vector<waypoint_t *>> nexts, prevs;
+	mobj_t player;
+	waypoint_t extra; // a hint that isn't in the heap
+	std::vector<waypoint_t *> extraNext;
+	mobj_t extraMobj;
+	waypoint_t *hint = nullptr;
+	waypoint_t *finish = nullptr;
+	~World() { for (mobj_t *m : mobjs) std::free(m); }
+};
+
+static std::mt19937_64 rng(7);
+static uint32_t roll(uint32_t n) { return (uint32_t)(rng() % n); }
+static fixed_t anyFixed()
+{
+	switch (roll(4))
+	{
+		case 0: return (fixed_t)(uint32_t)rng();
+		case 1: return roll(2) ? INT32_MAX : INT32_MIN;
+		case 2: return (fixed_t)((int32_t)roll(1000) - 500) * FRACUNIT + (fixed_t)roll(FRACUNIT);
+		default: return (fixed_t)((int32_t)roll(21) - 10) * FRACUNIT;
+	}
+}
+
+static void Thinks(mobj_t *) {}
+
+static mobj_t *NewMobj(World &w, fixed_t x, fixed_t y, fixed_t z, fixed_t radius, bool enabled, bool removed)
+{
+	mobj_t *m = (mobj_t *)std::calloc(1, sizeof(mobj_t));
+	m->x = x; m->y = y; m->z = z;
+	m->radius = radius;
+	m->extravalue1 = enabled ? 1 : 0;
+	m->thinker.function.acp1 = removed ? nullptr : (actionf_p1)Thinks;
+	w.mobjs.push_back(m);
+	return m;
+}
+
+enum { LOCAL = 0, WIDE = 1, GRID = 2, MIXED = 3, TINY = 4, MODES = 5 };
+
+static void Build(World &w, int mode)
+{
+	const size_t n = roll(5) == 0 ? 0 : 1 + roll(40);
+	w.heap.assign(n, waypoint_t{});
+	w.nexts.assign(n, {});
+	w.prevs.assign(n, {});
+	std::memset(&w.player, 0, sizeof w.player);
+	w.player.thinker.function.acp1 = (actionf_p1)Thinks;
+
+	auto coord = [&]() -> fixed_t
+	{
+		switch (mode)
+		{
+			case LOCAL: return (fixed_t)((int32_t)roll(2001) - 1000) * (FRACUNIT / 4);
+			case WIDE: return anyFixed();
+			case GRID: return (fixed_t)((int32_t)roll(13) - 6) * FRACUNIT;
+			case TINY: return (fixed_t)roll(2) * FRACUNIT; // the player and many waypoints at the same place
+			default: return roll(3) ? (fixed_t)((int32_t)roll(41) - 20) * FRACUNIT : anyFixed();
+		}
+	};
+	w.player.x = coord(); w.player.y = coord(); w.player.z = coord();
+
+	for (size_t i = 0; i < n; ++i)
+	{
+		// Radii include zero, negative, the default 384, ones near the planar distances the grid gives, and extremes.
+		fixed_t radius;
+		switch (roll(9))
+		{
+			case 0: radius = 0; break;
+			case 1: radius = -(fixed_t)roll(5) * FRACUNIT; break;
+			case 2: radius = 384 * FRACUNIT; break;
+			case 3: radius = (fixed_t)roll(15) * FRACUNIT; break;
+			case 4: radius = (fixed_t)roll(15) * FRACUNIT + (roll(2) ? 0 : (fixed_t)roll(FRACUNIT)); break;
+			case 5: radius = roll(2) ? INT32_MAX : INT32_MIN; break;
+			case 6: radius = roll(2) ? (fixed_t)(int32_t)rng() : -(fixed_t)roll(FRACUNIT); break;
+			case 7: radius = -(fixed_t)roll(FRACUNIT); break;
+			default: radius = (fixed_t)roll(4000) * (FRACUNIT / 8); break;
+		}
+		fixed_t x = coord(), y = coord(), z = coord();
+		if (roll(6) == 0 && i > 0) // duplicate another waypoint's position, so distances tie
+		{
+			const mobj_t *o = w.mobjs[roll((uint32_t)i)];
+			x = o->x; y = o->y; z = o->z;
+		}
+		w.heap[i].mobj = NewMobj(w, x, y, z, radius, roll(6) != 0, roll(12) == 0);
+	}
+	for (size_t i = 0; i < n; ++i)
+	{
+		const uint32_t links = roll(4);
+		for (uint32_t k = 0; k < links; ++k) w.nexts[i].push_back(&w.heap[roll((uint32_t)n)]);
+		for (uint32_t k = 0; k < roll(4); ++k) w.prevs[i].push_back(&w.heap[roll((uint32_t)n)]);
+		w.heap[i].nextwaypoints = w.nexts[i].data(); w.heap[i].numnextwaypoints = w.nexts[i].size();
+		w.heap[i].prevwaypoints = w.prevs[i].data(); w.heap[i].numprevwaypoints = w.prevs[i].size();
+	}
+
+	std::memset(&w.extra, 0, sizeof w.extra);
+	w.extra.mobj = NewMobj(w, coord(), coord(), coord(), roll(2) ? 384 * FRACUNIT : (fixed_t)roll(15) * FRACUNIT, roll(5) != 0, false);
+	for (uint32_t k = 0; n && k < roll(4); ++k) w.extraNext.push_back(&w.heap[roll((uint32_t)n)]);
+	w.extra.nextwaypoints = w.extraNext.data(); w.extra.numnextwaypoints = w.extraNext.size();
+
+	switch (roll(4))
+	{
+		case 0: w.hint = nullptr; break;
+		case 1: w.hint = &w.extra; break;
+		default: w.hint = n ? &w.heap[roll((uint32_t)n)] : nullptr; break;
+	}
+	w.finish = (roll(4) == 0 || !n) ? nullptr : &w.heap[roll((uint32_t)n)];
+}
+
+struct Outcome
+{
+	ptrdiff_t result;
+	std::vector<Call> calls;
+	unsigned hypot;
+};
+
+typedef waypoint_t *(*BestFn)(mobj_t *const, waypoint_t *const);
+
+static Outcome Run(World &w, BestFn fn, uint32_t salt)
+{
+	waypointheap = w.heap.data();
+	numwaypoints = w.heap.size();
+	finishline = w.finish;
+	shortcut.assign(numwaypoints + 1, 0);
+	finishdist.assign(numwaypoints + 1, 0);
+	pathfound.assign(numwaypoints + 1, 0);
+	std::mt19937 local(salt);
+	for (size_t i = 0; i <= numwaypoints; ++i)
+	{
+		shortcut[i] = local() % 5 == 0;
+		finishdist[i] = local() % 4 == 0 ? (UINT32)local() : local() % 50;
+		pathfound[i] = local() % 6 != 0;
+	}
+	sightSalt = salt;
+	calls.clear();
+	hypotCalls = 0;
+	waypoint_t *r = fn(&w.player, w.hint);
+	Outcome o;
+	o.result = IndexOf(r);
+	o.calls = calls;
+	o.hypot = hypotCalls;
+	return o;
+}
+
+static bool Same(const Outcome &a, const Outcome &b) { return a.result == b.result && a.calls == b.calls; }
+
+static void Check(bool ok, const char *what)
+{
+	if (!ok)
+	{
+		std::printf("FAILED: %s\n", what);
+		std::fflush(stdout);
+		_exit(1);
+	}
+}
+
+// The facts the lower bound rests on, which hold for the engine's real tables.
+static void Tables()
+{
+	for (unsigned index = 0; index <= SLOPERANGE; ++index)
+	{
+		const angle_t angle = (tantoangle[index] + ANGLE_90) >> ANGLETOFINESHIFT;
+		const fixed_t d = FINESINE(angle);
+		Check(d >= 46340 && d <= FRACUNIT, "the divisor FixedHypot uses is between 46,340 and 65,536");
+	}
+	// FixedHypot is never below the larger of its two arguments, over the range the planar distance (and then the z part,
+	// at up to four times the vertical distance) can reach. Every pair is checked in the separate exhaustive run.
+	for (int32_t a = 0; a <= 65535; a += 1)
+		for (int32_t b : {0, 1, 2, 3, 255, 256, 4096, 32767, 32768, 65534, 65535, a, a / 2, a ? a - 1 : 0, a + 1 > 65535 ? 65535 : a + 1})
+			Check(FixedHypot(a, b) >= std::max(a, b) && FixedHypot(b, a) >= std::max(a, b), "FixedHypot is not below its larger argument");
+	for (int32_t a = 0; a <= 92700; a += 7)
+		for (int32_t b = 0; b <= 262140; b += 4099)
+			Check(FixedHypot(a, b) >= std::max(a, b), "FixedHypot with a z part is not below its larger argument");
+	Check(FixedHypot(INT32_MIN, 1) == FixedHypot(INT32_MIN, 1), "FixedHypot of INT32_MIN is deterministic");
+}
+
+int main()
+{
+	std::printf("K_GetBestWaypointForMobj distance lower bound\n");
+	Tables();
+
+	unsigned long long baselineHypot = 0, productionHypot = 0, sights = 0, overlaps = 0, found = 0;
+	unsigned scenarios = 0;
+	for (unsigned s = 0; s < 40000; ++s)
+	{
+		World w;
+		Build(w, (int)(s % MODES));
+		const uint32_t salt = (uint32_t)rng();
+		const Outcome old = Run(w, OriginalGetBestWaypointForMobj, salt);
+		const Outcome now = Run(w, K_GetBestWaypointForMobj, salt);
+		Check(Same(old, now), "the production function returns what the frozen copy returns, with the same calls");
+		Check(now.hypot <= old.hypot, "the production function never measures more than the frozen copy");
+		baselineHypot += old.hypot;
+		productionHypot += now.hypot;
+		for (const Call &c : old.calls) (c.kind == 0 ? sights : overlaps)++;
+		found += old.result != -1;
+		++scenarios;
+	}
+	std::printf("  %u scenarios: %llu sight checks, %llu overlap comparisons, %llu with a waypoint found; %llu hypot calls before, %llu after\n",
+		scenarios, sights, overlaps, found, baselineHypot, productionHypot);
+	Check(sights > 20000 && overlaps > 2000 && found > 20000, "the scenarios reach both branches");
+	Check(productionHypot < baselineHypot / 4 * 3, "the lower bound skips most of the distance measurements");
+
+	// Negative controls: each wrong bound must change a result or a call in some scenario.
+	BestFn mutants[] = {
+@@MUTANT_LIST@@
+	};
+	const char *names[] = {
+@@MUTANT_NAMES@@
+	};
+	for (size_t m = 0; m < sizeof mutants / sizeof mutants[0]; ++m)
+	{
+		bool caught = false;
+		for (unsigned s = 0; s < 40000 && !caught; ++s)
+		{
+			World w;
+			Build(w, (int)(s % MODES));
+			const uint32_t salt = (uint32_t)rng();
+			caught = !Same(Run(w, OriginalGetBestWaypointForMobj, salt), Run(w, mutants[m], salt));
+		}
+		std::printf("  negative control %s: %s\n", names[m], caught ? "caught" : "NOT CAUGHT");
+		Check(caught, "a deliberately wrong bound is caught");
+	}
+	std::printf("ok\n");
+	return 0;
+}

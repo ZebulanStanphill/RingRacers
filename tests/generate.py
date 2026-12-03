@@ -186,6 +186,44 @@ def generate_waypoint_memo(engine, templates, output):
     }, output / "waypoint_memo.cpp")
 
 
+def generate_waypoint_best(engine, templates, output):
+    waypoint = Source(engine / "src/k_waypoint.cpp")
+    production = waypoint.function("K_GetBestWaypointForMobj")
+    bound = (
+        "\t\t\t\tif (!((closestdist <= lowrad && lowdist <= lowrad && finishline != NULL)\n"
+        "\t\t\t\t\t|| (lowdist < closestdist && bestfindist == INT32_MAX)))\n")
+    # Each negative control makes the early return wrong in one way: a distance test one step too strict, a branch forgotten,
+    # a bound that isn't a lower bound, or a radius rounded the other way.
+    mutations = {
+        "RADIUS_STRICT": (bound, bound.replace("lowdist <= lowrad", "lowdist < lowrad")),
+        "CLOSEST_OFF_BY_ONE": (bound, bound.replace("lowdist < closestdist", "lowdist + 1 < closestdist")),
+        "FIRST_BRANCH_ONLY": (
+            bound, "\t\t\t\tif (!(closestdist <= lowrad && lowdist <= lowrad && finishline != NULL))\n"),
+        "SECOND_BRANCH_ONLY": (
+            bound, "\t\t\t\t(void)lowrad;\n\t\t\t\tif (!(lowdist < closestdist && bestfindist == INT32_MAX))\n"),
+        "SUM_BOUND": ("(adx > ady) ? adx : ady", "adx + ady"),
+        "RADIUS_FLOORED": ("checkwaypoint->mobj->radius / FRACUNIT);\n\n\t\t\t\tif (!(", "checkwaypoint->mobj->radius >> FRACBITS);\n\n\t\t\t\tif (!("),
+    }
+    for name, (original, replacement) in mutations.items():
+        if production.count(original) != 1 or original == replacement:
+            raise ValueError(f"Could not inject the waypoint bound {name} negative control")
+    entry = "K_GetBestWaypointForMobj(mobj_t *const mobj, waypoint_t *const hint)"
+    mutants = []
+    for name, (original, replacement) in mutations.items():
+        text = production.replace(original, replacement).replace(entry, f"Mutant{name}(mobj_t *const mobj, waypoint_t *const hint)", 1)
+        mutants.append((name, text.replace("waypoint_t *Mutant", "static waypoint_t *Mutant", 1)))
+    render(templates / "waypoint_best.cpp.in", {
+        "FIXED_DIV2": Source(engine / "src/m_fixed.c").function("FixedDiv2"),
+        "HYPOT": Source(engine / "src/m_fixed.c").function("FixedHypot"),
+        "ENABLED": waypoint.function("K_GetWaypointIsEnabled"),
+        "REFERENCE": (templates.parent / "fixtures/waypoint-best-baseline.inc").read_text(encoding="utf-8"),
+        "PRODUCTION": production,
+        "MUTANTS": "\n".join(text for _, text in mutants),
+        "MUTANT_LIST": "\n".join(f"\t\tMutant{name}," for name, _ in mutants),
+        "MUTANT_NAMES": "\n".join(f'\t\t"{name}",' for name, _ in mutants),
+    }, output / "waypoint_best.cpp")
+
+
 def generate(engine, output):
     output.mkdir(parents=True, exist_ok=True)
     templates = Path(__file__).parent / "templates"
@@ -193,6 +231,7 @@ def generate(engine, output):
     generate_title(engine, output, templates, render, function_section)
     generate_pathfind(engine, templates, output)
     generate_waypoint_memo(engine, templates, output)
+    generate_waypoint_best(engine, templates, output)
     render(templates / "split_projection.cpp.in", {
         "TRANSFORM": Source(engine / "src/hardware/r_viberant/r_viberant.cpp").function("VibeRant_SetTransform"),
         "FRUSTUM": Source(engine / "src/hardware/hw_clip.c").section("#define RMUL", "// SRB2CB I don't think"),
