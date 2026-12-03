@@ -4706,7 +4706,8 @@ static void HWR_DrawDropShadow(mobj_t *thing, fixed_t scale)
 	}
 	if (!(gpatch && ((GLPatch_t *)gpatch->hardware)->mipmap->format)) return;
 	// [ZE]: Map the shadow patch to the object's color so its shape subtracts the intended palette value.
-	HWR_GetMappedPatch(gpatch, HWR_ShadowColorMap(thing->shadowcolor));
+	// [ZE]: The shadow colormaps are made once, filled once, and never freed.
+	HWR_GetMappedPatchImmutable(gpatch, HWR_ShadowColorMap(thing->shadowcolor));
 
 	scalemul = FixedMul(scale, (thing->radius * 2) / gpatch->height);
 

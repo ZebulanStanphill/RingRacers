@@ -83,6 +83,17 @@ def check_blockmap_search_depth(search_blockmap):
         raise ValueError("lib_searchBlockmap must raise and lower P_BlockLinesDepth once each")
 
 
+def mapped_patch_functions(cache):
+    """HWR_GetMappedPatch and what it calls in hw_cache.c, with the casts the C++ harness needs."""
+    code = "\n".join(cache.function(name) for name in [
+        "HWR_ColormapGeneration", "HWR_ColormapUnchanged", "HWR_GetMappedPatchWith",
+        "HWR_GetMappedPatch", "HWR_GetMappedPatchImmutable"])
+    return code.replace(
+        "grPatch = patch->hardware;", "grPatch = (GLPatch_t *)patch->hardware;").replace(
+        "newMipmap = calloc(", "newMipmap = (GLMipmap_t *)calloc(").replace(
+        "newMipmap->colormap = Z_Calloc(", "newMipmap->colormap = (GLColormap_t *)Z_Calloc(")
+
+
 def function_section(source, name, first, after):
     """Extract a bounded part of one function, retaining production line numbers."""
     code = source.function(name).split("\n", 1)[1].rstrip("\n")
@@ -687,7 +698,8 @@ def generate(engine, output):
         "TEXTURE_PALETTE": shadow_cache.function("HWR_GetTexturePalette"),
         "DRAW_COLUMN": shadow_cache.function("HWR_DrawColumnInCache"),
     }
-    for token, name in (("GET_PATCH", "HWR_GetPatch"), ("GET_MAPPED_PATCH", "HWR_GetMappedPatch"),
+    shadow_parts["GET_MAPPED_PATCH"] = mapped_patch_functions(shadow_cache)
+    for token, name in (("GET_PATCH", "HWR_GetPatch"),
                         ("LOAD_PATCH", "HWR_LoadPatchMipmap"), ("UPDATE_PATCH", "HWR_UpdatePatchMipmap")):
         shadow_parts[token] = shadow_cache.function(name).replace(
             "grPatch = patch->hardware;", "grPatch = (GLPatch_t *)patch->hardware;").replace(
@@ -1086,7 +1098,8 @@ def generate(engine, output):
         "HWR_GetRawFlat", "HWR_GetTexture", "HWR_GetLevelFlat", "HWR_UnlockCachedPatch"])
     unlock_code = unlock_code.replace("= patch->hardware;", "= (GLPatch_t *)patch->hardware;")
     unlock_code = unlock_code.replace("patch_t *patch = W_CachePatchNum", "patch_t *patch = (patch_t *)W_CachePatchNum")
-    blended_code = Source(engine / "src/hardware/hw_md2.c").function("HWR_GetBlendedTexture")
+    blended_code = "\n".join([cache.function("HWR_ColormapGeneration"), cache.function("HWR_ColormapUnchanged"),
+        Source(engine / "src/hardware/hw_md2.c").function("HWR_GetBlendedTexture")])
     blended_code = blended_code.replace("newMipmap = calloc(", "newMipmap = (GLMipmap_t *)calloc(")
     blended_code = blended_code.replace("= patch->hardware;", "= (GLPatch_t *)patch->hardware;").replace(
         "grBlendPatch = blendpatch->hardware", "grBlendPatch = (GLPatch_t *)blendpatch->hardware")
@@ -1114,6 +1127,55 @@ def generate(engine, output):
     ):
         render(templates / "cache_unlock.cpp.in", {"CHANGE_TAG": change, "CACHE": code, "BLENDED": blended},
                output / f"cache_unlock{name}.cpp")
+    # The colormapped patch cache and the translation colormap cache whose generation it reads, against the frozen
+    # HWR_GetMappedPatch. Each negative control changes one piece of the argument that a colormap's bytes can only
+    # change where the generation rises, and the same test must fail on it.
+    draw_source = Source(engine / "src/r_draw.cpp")
+    colormap_draw = "\n".join([
+        draw_source.section("#define DEFAULT_TT_CACHE_INDEX MAXSKINS", "CV_PossibleValue_t Color_cons_t"),
+        draw_source.function("R_GetTranslationColormap"), draw_source.function("R_FlushTranslationColormapCache")])
+    colormap_cache = "\n".join([cache.function(name).replace(
+        "= patch->hardware;", "= (GLPatch_t *)patch->hardware;") for name in [
+        "HWR_LoadPatchMipmap", "HWR_UpdatePatchMipmap", "HWR_GetPatch", "HWR_FreeTextureColormaps"]]
+        + [mapped_patch_functions(cache)])
+    mapped_stamp = "grMipmap->colormap->generation = HWR_ColormapGeneration(colormap, immutable);"
+    colormap_mutations = {
+        "no_bump_on_rebuild": (colormap_draw,
+            "\t\t\tR_ChangedTranslationColormaps(); // [ZE]: before the bytes change, see r_translation_colormap_generation\n", ""),
+        "no_bump_on_flush": (colormap_draw,
+            "\tR_ChangedTranslationColormaps(); // [ZE]: before the colormaps' memory is freed, see r_translation_colormap_generation\n", ""),
+        "untracked_has_generation": (colormap_cache,
+            "\treturn R_TranslationColormapGeneration(colormap);", "\treturn colormap ? r_translation_colormap_generation : 0;"),
+        "string_range_too_wide": (colormap_cache, "(uintptr_t)purplemap + 15 * 256", "(uintptr_t)purplemap + 16 * 256"),
+        "string_range_starts_early": (colormap_cache, "(uintptr_t)colormap >= (uintptr_t)purplemap &&", "(uintptr_t)colormap + 256 >= (uintptr_t)purplemap &&"),
+        "everything_unchanged": (colormap_cache,
+            "\treturn colormap->generation == HWR_COLORMAP_IMMUTABLE\n\t\t|| (colormap->generation != 0 && colormap->generation == r_translation_colormap_generation);",
+            "\treturn colormap != NULL;"),
+        "generation_zero_matches": (colormap_cache,
+            "(colormap->generation != 0 && colormap->generation == r_translation_colormap_generation)",
+            "(colormap->generation == r_translation_colormap_generation || colormap->generation == 0)"),
+        "changed_copy_stamped": (colormap_cache,
+            mapped_stamp + "\n\t\t\t\tHWR_UpdatePatchMipmap", "grMipmap->colormap->generation = r_translation_colormap_generation;\n\t\t\t\tHWR_UpdatePatchMipmap"),
+        "made_copy_stamped": (colormap_cache,
+            "newMipmap->colormap->generation = HWR_ColormapGeneration(colormap, immutable);", "newMipmap->colormap->generation = r_translation_colormap_generation;"),
+        "found_copy_stamped": (colormap_cache,
+            "\t\t\t\tif (grMipmap->colormap->generation || immutable)\n\t\t\t\t\t" + mapped_stamp,
+            "\t\t\t\tgrMipmap->colormap->generation = r_translation_colormap_generation;"),
+        "list_drops_the_rest": (colormap_cache,
+            "grMipmap->nextcolormap = grPatch->mipmap->nextcolormap;", "grMipmap->nextcolormap = NULL;"),
+        "list_keeps_the_gap": (colormap_cache, "previous->nextcolormap = grMipmap->nextcolormap;", ""),
+    }
+    for name, (text, old, new) in colormap_mutations.items():
+        if text.count(old) != 1:
+            raise ValueError(f"Could not inject the colormap cache {name} negative control")
+    colormap_reference = (templates.parent / "fixtures/mapped-patch-baseline.c").read_text(encoding="utf-8")
+    render(templates / "colormap_cache.cpp.in", {
+        "DRAW": colormap_draw, "CACHE": colormap_cache, "REFERENCE": colormap_reference}, output / "colormap_cache.cpp")
+    for name, (text, old, new) in colormap_mutations.items():
+        render(templates / "colormap_cache.cpp.in", {
+            "DRAW": colormap_draw.replace(old, new) if text is colormap_draw else colormap_draw,
+            "CACHE": colormap_cache.replace(old, new) if text is colormap_cache else colormap_cache,
+            "REFERENCE": colormap_reference}, output / f"colormap_cache_{name}.cpp")
     opengl = Source(engine / "src/hardware/r_opengl/r_opengl.c")
     # Normalize only the exported macro signatures so Source.function can parse them.
     opengl.text = re.sub(r"EXPORT void HWRAPI\((\w+)\) ", r"void \1", opengl.text)
@@ -1137,8 +1199,8 @@ def generate(engine, output):
         "CONVERT_LIGHT_TABLE": cache.function("HWR_ConvertLightTable"),
         "GET_PATCH": cache.function("HWR_GetPatch"),
     }
-    for token, function in (("GET_MAPPED_PATCH", "HWR_GetMappedPatch"),
-            ("LOAD_PATCH", "HWR_LoadPatchMipmap"), ("UPDATE_PATCH", "HWR_UpdatePatchMipmap")):
+    encore_parts["GET_MAPPED_PATCH"] = mapped_patch_functions(cache)
+    for token, function in (("LOAD_PATCH", "HWR_LoadPatchMipmap"), ("UPDATE_PATCH", "HWR_UpdatePatchMipmap")):
         encore_parts[token] = cache.function(function).replace(
             "grPatch = patch->hardware;", "grPatch = (GLPatch_t *)patch->hardware;").replace(
             "newMipmap = calloc(", "newMipmap = (GLMipmap_t *)calloc(").replace(

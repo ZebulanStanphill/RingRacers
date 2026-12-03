@@ -36,6 +36,7 @@
 #include "../r_patch.h"
 #include "../r_picformats.h"
 #include "../p_setup.h"
+#include "../console.h" // [ZE]: purplemap, for HWR_ColormapGeneration
 
 INT32 patchformat = GL_TEXFMT_AP_88; // use alpha for holes
 INT32 textureformat = GL_TEXFMT_P_8; // use chromakey for hole
@@ -1397,13 +1398,47 @@ void HWR_GetSpriteBrightmap(patch_t *patch)
 		Z_ChangeTag(grMipmap->data, PU_HWRCACHE_UNLOCKED);
 }
 
+// [ZE]: A mipmap made with a colormap keeps a copy of the colormap's bytes (GLColormap_t.data), and compares the
+// colormap's bytes to the copy on every draw (memcmp of 256 bytes), because a colormap's pointer says nothing about
+// its bytes: the same address holds other bytes after a colormap is freed and another made, or after its owner
+// changes them. For the colormaps below, the bytes provably cannot change while this returns something else than 0,
+// so a mipmap whose copy was made then needs no comparison, and the copy is what it would have found:
+// - Cached translation colormaps (R_GetTranslationColormap with GTC_CACHE, which most colormaps drawn are): their
+//   generation, r_translation_colormap_generation, rises before their bytes are rebuilt in place and before the
+//   colormaps are freed. Nothing else writes to them, and the cache doesn't free or replace a colormap otherwise.
+// - The string colormaps (V_GetStringColormap, 15 colormaps in the block at purplemap), which console.c fills
+//   once at startup and nothing writes or frees afterward.
+// - A colormap the caller says never changes and is never freed (HWR_GetMappedPatchImmutable).
+// Any other colormap, such as a scratch buffer or a translation colormap made without the cache, has no generation
+// (0), and is compared every time. The comparison also stays whenever a generation doesn't match.
+UINT32 HWR_ColormapGeneration(const UINT8 *colormap, boolean immutable)
+{
+	if (immutable)
+		return HWR_COLORMAP_IMMUTABLE;
+
+	if (purplemap && (uintptr_t)colormap >= (uintptr_t)purplemap && (uintptr_t)colormap < (uintptr_t)purplemap + 15 * 256)
+		return HWR_COLORMAP_IMMUTABLE;
+
+	return R_TranslationColormapGeneration(colormap);
+}
+
+// [ZE]: Whether colormap's bytes are still those of its copy, as far as its generation can say. When this is false,
+// the copy has to be compared.
+boolean HWR_ColormapUnchanged(const GLColormap_t *colormap)
+{
+	return colormap->generation == HWR_COLORMAP_IMMUTABLE
+		|| (colormap->generation != 0 && colormap->generation == r_translation_colormap_generation);
+}
+
 // -------------------+
 // HWR_GetMappedPatch : Same as HWR_GetPatch for sprite color
 // -------------------+
-void HWR_GetMappedPatch(patch_t *patch, const UINT8 *colormap)
+// [ZE]: HWR_GetMappedPatch, with whether the caller says the colormap never changes (HWR_GetMappedPatchImmutable)
+static void HWR_GetMappedPatchWith(patch_t *patch, const UINT8 *colormap, boolean immutable)
 {
 	GLPatch_t *grPatch;
 	GLMipmap_t *grMipmap, *newMipmap;
+	GLMipmap_t *previous; // [ZE]: the mipmap before grMipmap in the list
 
 	if (!patch->hardware)
 		Patch_CreateGL(patch);
@@ -1419,18 +1454,42 @@ void HWR_GetMappedPatch(patch_t *patch, const UINT8 *colormap)
 
 	// search for the mipmap
 	// skip the first (no colormap translated)
+	// [ZE]: previous is the mipmap before grMipmap, to move grMipmap to the front below
+	previous = grPatch->mipmap;
 	for (grMipmap = grPatch->mipmap; grMipmap->nextcolormap; )
 	{
+		previous = grMipmap; // [ZE]: see above
 		grMipmap = grMipmap->nextcolormap;
 		if (grMipmap->colormap && grMipmap->colormap->source == colormap)
 		{
-			if (memcmp(grMipmap->colormap->data, colormap, 256 * sizeof(UINT8)))
+			// [ZE]: Moves the mipmap to the front of the list, so the colormap a patch is drawn with again and again
+			// (a player's color, a HUD color) is found at once. The list has one mipmap for each colormap (this
+			// function only makes one after finding none), so the order only decides how soon each is found.
+			if (previous != grPatch->mipmap)
+			{
+				previous->nextcolormap = grMipmap->nextcolormap;
+				grMipmap->nextcolormap = grPatch->mipmap->nextcolormap;
+				grPatch->mipmap->nextcolormap = grMipmap;
+			}
+
+			// [ZE]: A colormap that cannot have changed needs no comparison (see HWR_ColormapGeneration).
+			if (HWR_ColormapUnchanged(grMipmap->colormap))
+				HWR_LoadPatchMipmap(patch, grMipmap);
+			else if (memcmp(grMipmap->colormap->data, colormap, 256 * sizeof(UINT8)))
 			{
 				M_Memcpy(grMipmap->colormap->data, colormap, 256 * sizeof(UINT8));
+				// [ZE]: The copy has the colormap's new bytes, so it gets the generation they have.
+				grMipmap->colormap->generation = HWR_ColormapGeneration(colormap, immutable);
 				HWR_UpdatePatchMipmap(patch, grMipmap);
 			}
 			else
+			{
+				// [ZE]: The copy is still right, so it is right for the new generation too, if it has one
+				if (grMipmap->colormap->generation || immutable)
+					grMipmap->colormap->generation = HWR_ColormapGeneration(colormap, immutable);
 				HWR_LoadPatchMipmap(patch, grMipmap);
+				// [ZE]: This is upstream's else branch, which now also moves the copy to the current generation.
+			}
 			return;
 		}
 	}
@@ -1449,8 +1508,20 @@ void HWR_GetMappedPatch(patch_t *patch, const UINT8 *colormap)
 	newMipmap->colormap = Z_Calloc(sizeof(*newMipmap->colormap), PU_HWRPATCHCOLMIPMAP, NULL);
 	newMipmap->colormap->source = colormap;
 	M_Memcpy(newMipmap->colormap->data, colormap, 256 * sizeof(UINT8));
+	newMipmap->colormap->generation = HWR_ColormapGeneration(colormap, immutable); // [ZE]: after the copy
 
 	HWR_LoadPatchMipmap(patch, newMipmap);
+}
+
+void HWR_GetMappedPatch(patch_t *patch, const UINT8 *colormap)
+{
+	HWR_GetMappedPatchWith(patch, colormap, false);
+}
+
+// [ZE]: As HWR_GetMappedPatch, for a colormap that the caller knows never changes and is never freed.
+void HWR_GetMappedPatchImmutable(patch_t *patch, const UINT8 *colormap)
+{
+	HWR_GetMappedPatchWith(patch, colormap, true);
 }
 
 void HWR_UnlockCachedPatch(GLPatch_t *gpatch)

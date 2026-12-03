@@ -1203,16 +1203,26 @@ static void HWR_GetBlendedTexture(patch_t *patch, patch_t *blendpatch, INT32 ski
 		{
 			if (grMipmap->downloaded && grMipmap->data)
 			{
-				if (memcmp(grMipmap->colormap->data, colormap, 256 * sizeof(UINT8)))
+				// [ZE]: A colormap that cannot have changed needs no comparison (see HWR_ColormapGeneration).
+				if (HWR_ColormapUnchanged(grMipmap->colormap))
+					HWD.pfnSetTexture(grMipmap);
+				else if (memcmp(grMipmap->colormap->data, colormap, 256 * sizeof(UINT8)))
 				{
 					M_Memcpy(grMipmap->colormap->data, colormap, 256 * sizeof(UINT8));
+					// [ZE]: The copy has the colormap's new bytes, so it gets the generation they have.
+					grMipmap->colormap->generation = HWR_ColormapGeneration(colormap, false);
 					HWR_CreateBlendedTexture(patch, blendpatch, grMipmap, skinnum, color);
 					HWD.pfnUpdateTexture(grMipmap);
 					// [ZE]: Remaking the texture locks its data, so this unlocks it (the other branch does not, see below).
 					Z_ChangeTag(grMipmap->data, PU_HWRMODELTEXTURE_UNLOCKED);
 				}
 				else
+				{
+					// [ZE]: The copy is still right, so it is right for the new generation too, if it has one
+					if (grMipmap->colormap->generation)
+						grMipmap->colormap->generation = HWR_ColormapGeneration(colormap, false);
 					HWD.pfnSetTexture(grMipmap); // found the colormap, set it to the correct texture
+				}
 				// [ZE]: A texture the GPU has and that kept its colormap is already unlocked, as when it was made, so it
 				// isn't unlocked again here.
 				return;
@@ -1235,6 +1245,7 @@ static void HWR_GetBlendedTexture(patch_t *patch, patch_t *blendpatch, INT32 ski
 	newMipmap->colormap = Z_Calloc(sizeof(*newMipmap->colormap), PU_HWRPATCHCOLMIPMAP, NULL);
 	newMipmap->colormap->source = colormap;
 	M_Memcpy(newMipmap->colormap->data, colormap, 256 * sizeof(UINT8));
+	newMipmap->colormap->generation = HWR_ColormapGeneration(colormap, false); // [ZE]: after the copy
 
 	HWR_CreateBlendedTexture(patch, blendpatch, newMipmap, skinnum, color);
 

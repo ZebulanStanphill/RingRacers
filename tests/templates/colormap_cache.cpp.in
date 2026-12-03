@@ -1,0 +1,368 @@
+// The hardware renderer's colormapped patch cache: production HWR_GetMappedPatch and its colormap generation, and the
+// translation colormap cache whose generation it reads, against a frozen copy of the earlier HWR_GetMappedPatch (which
+// compared 256 bytes on every draw) on hand-made and random sequences of draws, colormap changes, and cache flushes.
+// A texture must always show the bytes its colormap has now, however the colormap changed behind its pointer.
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <random>
+#include <set>
+#include <vector>
+#include "doomdef.h"
+#include "r_state.h"
+#include "r_draw.h"
+#include "k_color.h"
+#include "z_zone.h"
+#include "hardware/hw_glob.h"
+#include "hardware/hw_drv.h"
+#define CHECK(condition) do { if (!(condition)) { std::fprintf(stderr, "CHECK FAILED: %s (colormap_cache.cpp.in line %d)\n", #condition, __LINE__); std::exit(1); } } while (0)
+
+hwdriver_s hwdriver{};
+void I_Error(const char *, ...) { std::abort(); }
+static std::array<lighttable_t, COLORMAP_REMAPOFFSET + 256> maps{};
+lighttable_t *colormaps = maps.data();
+UINT8 *encoremap = nullptr;
+UINT8 *purplemap = nullptr; // the console's string colormaps: 15 of 256 bytes, set by the test
+
+// The zone, for what these functions allocate: colormap copies, pixels, and the translation colormap cache.
+static std::set<void *> live;
+static unsigned freed;
+static void *zoneAlloc(size_t size) { void *p = std::calloc(1, size); CHECK(p); live.insert(p); return p; }
+static void zoneFree(void *p) { if (!p) return; CHECK(live.erase(p) == 1); ++freed; std::free(p); }
+// Translation colormaps are PU_LEVEL: 16 slots that the level's end frees, and the next allocation takes the first
+// free slot, so a colormap made after a flush often has the address of one made before it.
+static std::array<std::array<UINT8, 256>, 16> slots;
+static std::array<bool, 16> slotUsed{};
+static UINT8 *slotAlloc() {
+    for (size_t i = 0; i < slots.size(); ++i) if (!slotUsed[i]) { slotUsed[i] = true; return slots[i].data(); }
+    CHECK(false);
+    return nullptr;
+}
+static void freeLevel() { slotUsed.fill(false); }
+static void *tableAlloc(size_t size, INT32 tag) {
+    if (tag == PU_LEVEL) return slotAlloc();
+    return zoneAlloc(size);
+}
+#undef Z_Free
+#define Z_Free(p) zoneFree(p)
+#undef Z_Calloc
+#define Z_Calloc(s,t,u) zoneCalloc(s)
+static void *zoneCalloc(size_t size) { return zoneAlloc(size); }
+#undef Z_MallocAlign
+#define Z_MallocAlign(s,t,u,a) tableAlloc(s, t)
+#undef Z_ChangeTag
+static void unlockOnly(INT32 tag) { CHECK(tag == PU_HWRCACHE_UNLOCKED); }
+#define Z_ChangeTag(p,t) ((void)(p), unlockOnly(t))
+#define M_Memcpy std::memcpy
+
+// The color a translation colormap is made from changes with its ramp, which Lua can change.
+static unsigned ramp[MAXSKINCOLORS];
+extern "C" void K_GenerateKartColormap(UINT8 *dest, INT32 skinnum, skincolornum_t color) {
+    for (unsigned i = 0; i < 256; ++i) dest[i] = static_cast<UINT8>(i * 3 + color * 11 + ramp[color] * 17 + (skinnum & 0xff));
+}
+@@DRAW@@
+
+// The GPU: a texture is what its pixels were when it was uploaded or updated.
+static std::map<GLMipmap_t *, std::array<UINT8, 256>> gpu;
+static GLMipmap_t *bound;
+static unsigned makes, uploads, updates, deleted;
+static void HWR_SetCurrentTexture(GLMipmap_t *mip) { bound = mip; }
+static void upload(GLMipmap_t *mip) {
+    if (mip->downloaded) return;
+    ++uploads; static UINT32 name = 1; mip->downloaded = name++;
+    std::memcpy(gpu[mip].data(), mip->data, 256);
+}
+static void update(GLMipmap_t *mip) { CHECK(mip->downloaded); ++updates; std::memcpy(gpu[mip].data(), mip->data, 256); }
+static void deleteTexture(GLMipmap_t *) { ++deleted; }
+// A patch's pixels are the bytes of its colormap, as the production column drawer translates a patch by it.
+void HWR_MakePatch(const patch_t *, GLPatch_t *, GLMipmap_t *mip, boolean bitmap) {
+    CHECK(bitmap); ++makes;
+    zoneFree(mip->data);
+    UINT8 *pixels = static_cast<UINT8 *>(zoneAlloc(256));
+    for (unsigned i = 0; i < 256; ++i) pixels[i] = mip->colormap ? mip->colormap->data[i] : static_cast<UINT8>(i);
+    mip->data = pixels;
+}
+void *Patch_CreateGL(patch_t *) { std::abort(); }
+static size_t countedCompares;
+static int countedMemcmp(const void *a, const void *b, size_t n) { CHECK(n == 256); ++countedCompares; return std::memcmp(a, b, n); }
+#define memcmp countedMemcmp
+@@CACHE@@
+#undef memcmp
+@@REFERENCE@@
+
+// One patch for each implementation, and what each draw is checked against.
+struct Subject {
+    GLMipmap_t base{};
+    GLPatch_t gl{};
+    patch_t patch{};
+    Subject() { gl.mipmap = &base; patch.hardware = &gl; }
+};
+static void chain(const Subject &s, std::vector<const UINT8 *> &sources) {
+    size_t count = 0;
+    for (const GLMipmap_t *mip = s.base.nextcolormap; mip; mip = mip->nextcolormap) {
+        CHECK(++count < 64 && mip->colormap);
+        sources.push_back(mip->colormap->source);
+    }
+}
+static std::array<UINT8, 256> currentBytes(const UINT8 *colormap) {
+    std::array<UINT8, 256> a; std::memcpy(a.data(), colormap, 256); return a;
+}
+// A draw with the production function and the frozen one: the same texture content, and the same uploads and updates.
+static void drawBoth(Subject &now, Subject &then, const UINT8 *colormap, bool immutable = false) {
+    const auto expected = currentBytes(colormap);
+    unsigned u = uploads, p = updates, m = makes;
+    std::vector<const UINT8 *> before;
+    chain(now, before);
+    bound = nullptr;
+    if (immutable) HWR_GetMappedPatchImmutable(&now.patch, colormap); else HWR_GetMappedPatch(&now.patch, colormap);
+    CHECK(bound && gpu.at(bound) == expected);
+    const unsigned nowUploads = uploads - u, nowUpdates = updates - p, nowMakes = makes - m;
+    // The mipmap the draw used is the first of the list, unless it was just made (it goes to the end).
+    std::vector<const UINT8 *> after;
+    chain(now, after);
+    CHECK(after.size() == before.size() || after.size() == before.size() + 1);
+    if (after.size() == before.size()) CHECK(now.base.nextcolormap == bound);
+    u = uploads; p = updates; m = makes;
+    bound = nullptr;
+    BaselineGetMappedPatch(&then.patch, colormap);
+    CHECK(bound && gpu.at(bound) == expected);
+    CHECK(nowUploads == uploads - u && nowUpdates == updates - p && nowMakes == makes - m);
+    // The lists hold the same colormaps, each once.
+    std::vector<const UINT8 *> a, b;
+    chain(now, a); chain(then, b);
+    CHECK(a.size() == b.size());
+    std::sort(a.begin(), a.end()); std::sort(b.begin(), b.end());
+    CHECK(a == b && std::adjacent_find(a.begin(), a.end()) == a.end());
+}
+static void freeAll(Subject &s) {
+    HWR_FreeTextureColormaps(&s.patch);
+    CHECK(!s.base.nextcolormap);
+}
+
+static UINT8 *cached(INT32 skin, unsigned color) { return R_GetTranslationColormap(skin, static_cast<skincolornum_t>(color), GTC_CACHE); }
+static void modifyColor(unsigned color, bool changeBytes) { skincolor_modified[color] = true; if (changeBytes) ++ramp[color]; }
+
+int main() {
+    hwdriver.pfnSetTexture = upload;
+    hwdriver.pfnUpdateTexture = update;
+    hwdriver.pfnDeleteTexture = deleteTexture;
+    for (unsigned i = 0; i < 256; ++i) maps[i] = static_cast<lighttable_t>(i);
+
+    // A cached translation colormap is compared once, when its mipmap is made; after that, never while it is unchanged.
+    {
+        std::puts("cached translation colormap");
+        Subject now, then;
+        UINT8 *map = cached(TC_DEFAULT, 5);
+        countedCompares = 0;
+        drawBoth(now, then, map);
+        CHECK(countedCompares == 0); // made, not compared
+        countedCompares = 0;
+        const unsigned before = makes + uploads + updates;
+        for (unsigned i = 0; i < 5; ++i) { HWR_GetMappedPatch(&now.patch, map); CHECK(gpu.at(bound) == currentBytes(map)); }
+        CHECK(countedCompares == 0 && makes + uploads + updates == before);
+        // Rebuilt in place, as Lua changing the color does: the generation rises, the copy is compared, and the
+        // texture is updated.
+        modifyColor(5, true);
+        UINT8 *again = cached(TC_DEFAULT, 5);
+        CHECK(again == map);
+        countedCompares = 0;
+        drawBoth(now, then, map);
+        CHECK(updates >= 1);
+        CHECK(countedCompares == 1); // the production function compared once (the frozen copy's compares aren't counted)
+        countedCompares = 0;
+        for (unsigned i = 0; i < 5; ++i) HWR_GetMappedPatch(&now.patch, map);
+        CHECK(countedCompares == 0 && gpu.at(bound) == currentBytes(map));
+        // Rebuilt to the same bytes: compared once, found the same, and no update.
+        modifyColor(5, false);
+        cached(TC_DEFAULT, 5);
+        const unsigned updatesBefore = updates;
+        countedCompares = 0;
+        HWR_GetMappedPatch(&now.patch, map);
+        CHECK(countedCompares == 1 && updates == updatesBefore);
+        for (unsigned i = 0; i < 5; ++i) HWR_GetMappedPatch(&now.patch, map);
+        CHECK(countedCompares == 1);
+        // A color changed that is not this one raises the generation too: one comparison, then none again.
+        modifyColor(6, true);
+        cached(TC_DEFAULT, 6);
+        countedCompares = 0;
+        for (unsigned i = 0; i < 4; ++i) HWR_GetMappedPatch(&now.patch, map);
+        CHECK(countedCompares == 1);
+        freeAll(now); freeAll(then);
+        R_FlushTranslationColormapCache(); freeLevel();
+    }
+
+    // The level ends: the cache is flushed, the colormaps' memory is freed, and the next level's colormap can have
+    // the same address with other bytes. The mipmap made for the old one must not be taken for the new one's.
+    {
+        std::puts("address reused after a flush");
+        Subject now, then;
+        UINT8 *first = cached(TC_DEFAULT, 7);
+        drawBoth(now, then, first);
+        R_FlushTranslationColormapCache(); freeLevel();
+        ramp[7] += 3; // the next level's skin color 7 has another ramp
+        UINT8 *second = cached(TC_DEFAULT, 7);
+        CHECK(second == first && currentBytes(second) != gpu.at(bound));
+        drawBoth(now, then, second);
+        // And as another color's colormap.
+        R_FlushTranslationColormapCache(); freeLevel();
+        UINT8 *other = cached(TC_DEFAULT, 8);
+        CHECK(other == first);
+        drawBoth(now, then, other);
+        freeAll(now); freeAll(then);
+        R_FlushTranslationColormapCache(); freeLevel();
+    }
+
+    // A buffer that is not a cached colormap (a scratch buffer, a translation colormap made without the cache) is
+    // compared on every draw, and a change to its bytes is always found.
+    {
+        std::puts("scratch buffer");
+        Subject now, then;
+        UINT8 scratch[256];
+        for (unsigned i = 0; i < 256; ++i) scratch[i] = static_cast<UINT8>(i ^ 0x2a);
+        drawBoth(now, then, scratch);
+        countedCompares = 0;
+        for (unsigned i = 0; i < 4; ++i) { HWR_GetMappedPatch(&now.patch, scratch); CHECK(gpu.at(bound) == currentBytes(scratch)); }
+        CHECK(countedCompares == 4);
+        for (unsigned round = 0; round < 6; ++round) {
+            scratch[round * 41 % 256] ^= 0x80;
+            drawBoth(now, then, scratch);
+            drawBoth(now, then, scratch);
+        }
+        // A cached colormap is also made after the scratch buffer's address was one: the mipmap made for the buffer
+        // keeps being compared, and still shows the right bytes.
+        freeAll(now); freeAll(then);
+    }
+
+    // The console's string colormaps are one block that nothing changes; a pointer past it is not one of them.
+    {
+        std::puts("string colormaps");
+        static UINT8 block[16 * 256];
+        for (unsigned i = 0; i < sizeof block; ++i) block[i] = static_cast<UINT8>(i * 5);
+        purplemap = block;
+        Subject now, then;
+        for (unsigned k : {0u, 7u, 14u}) {
+            drawBoth(now, then, block + k * 256);
+            countedCompares = 0;
+            for (unsigned i = 0; i < 4; ++i) HWR_GetMappedPatch(&now.patch, block + k * 256);
+            CHECK(countedCompares == 0);
+        }
+        // The 16th map is not one: it is compared, and its changes are found.
+        drawBoth(now, then, block + 15 * 256);
+        countedCompares = 0;
+        for (unsigned i = 0; i < 3; ++i) HWR_GetMappedPatch(&now.patch, block + 15 * 256);
+        CHECK(countedCompares == 3);
+        block[15 * 256 + 9] ^= 0xff;
+        drawBoth(now, then, block + 15 * 256);
+        // Just before the block is not one either.
+        static UINT8 before[256 + 16 * 256];
+        purplemap = before + 256;
+        std::memset(before, 3, sizeof before);
+        drawBoth(now, then, before);
+        before[40] ^= 0xff;
+        drawBoth(now, then, before);
+        countedCompares = 0;
+        HWR_GetMappedPatch(&now.patch, before);
+        CHECK(countedCompares == 1);
+        purplemap = nullptr;
+        freeAll(now); freeAll(then);
+    }
+
+    // A colormap the caller says never changes.
+    {
+        std::puts("immutable colormap");
+        static UINT8 shadow[256];
+        std::memset(shadow, 31, sizeof shadow);
+        Subject now, then;
+        drawBoth(now, then, shadow, true);
+        countedCompares = 0;
+        for (unsigned i = 0; i < 4; ++i) HWR_GetMappedPatchImmutable(&now.patch, shadow);
+        CHECK(countedCompares == 0);
+        freeAll(now); freeAll(then);
+    }
+
+    // The list moves what was drawn to the front, keeps every other mipmap once, and is freed whole.
+    {
+        std::puts("list order and cleanup");
+        Subject now, then;
+        UINT8 buffers[6][256];
+        std::minstd_rand rng(5);
+        for (unsigned c = 0; c < 6; ++c) for (unsigned i = 0; i < 256; ++i) buffers[c][i] = static_cast<UINT8>(c * 13 + i);
+        for (unsigned c = 0; c < 6; ++c) drawBoth(now, then, buffers[c]);
+        for (unsigned step = 0; step < 300; ++step) {
+            const unsigned c = rng() % 6;
+            drawBoth(now, then, buffers[c]);
+            CHECK(now.base.nextcolormap->colormap->source == buffers[c]);
+        }
+        unsigned length = 0;
+        for (GLMipmap_t *mip = now.base.nextcolormap; mip; mip = mip->nextcolormap) ++length;
+        CHECK(length == 6);
+        const unsigned liveBefore = static_cast<unsigned>(live.size()), freedBefore = freed, deletedBefore = deleted;
+        freeAll(now);
+        CHECK(deleted == deletedBefore + 6 && freed >= freedBefore + 6 && live.size() <= liveBefore - 6);
+        freeAll(then);
+    }
+
+    // Random sequences: draws with every kind of colormap, bytes changed behind pointers, colors modified, levels
+    // ended and the memory reused. The production function and the frozen one must always agree, and a texture
+    // always shows the bytes its colormap has now.
+    for (unsigned seed = 1; seed <= 8; ++seed) {
+        std::minstd_rand rng(seed);
+        static UINT8 block[16 * 256], mutableBlock[256], scratch[3][256], fixedMap[256];
+        purplemap = block;
+        for (auto &b : block) b = static_cast<UINT8>(rng());
+        for (auto &b : mutableBlock) b = static_cast<UINT8>(rng());
+        for (auto &b : fixedMap) b = static_cast<UINT8>(rng());
+        for (auto &s : scratch) for (auto &b : s) b = static_cast<UINT8>(rng());
+        Subject now[3], then[3];
+        UINT8 *translation[4];
+        auto refetch = [&] {
+            // The engine asks for the colormap each time it draws, in any order.
+            unsigned order[4] = {0, 1, 2, 3};
+            std::shuffle(order, order + 4, rng);
+            for (unsigned i : order) translation[i] = cached(i & 1 ? TC_DEFAULT : TC_RAINBOW, 20 + i % 3);
+        };
+        refetch();
+        for (unsigned step = 0; step < 4000; ++step) {
+            const unsigned op = rng() % 100;
+            if (op < 8) { // a color is changed, sometimes to the same bytes
+                modifyColor(20 + rng() % 3, rng() % 4 != 0);
+                refetch();
+            } else if (op < 11) { // the level ends, and its textures are freed or not
+                if (rng() % 2) {
+                    for (auto &s : now) freeAll(s);
+                    for (auto &s : then) freeAll(s);
+                }
+                R_FlushTranslationColormapCache(); freeLevel();
+                if (rng() % 2) ramp[20 + rng() % 3] += rng() % 3;
+                refetch();
+            } else if (op < 20) { // a scratch buffer is changed
+                scratch[rng() % 3][rng() % 256] ^= static_cast<UINT8>(1 + rng() % 255);
+            } else if (op < 23) { // a map that isn't one of the console's is changed
+                mutableBlock[rng() % 256] ^= static_cast<UINT8>(1 + rng() % 255);
+            } else {
+                Subject &n = now[rng() % 3];
+                const unsigned which = rng() % 100;
+                const UINT8 *map;
+                bool immutable = false;
+                if (which < 45) map = translation[rng() % 4];
+                else if (which < 65) map = scratch[rng() % 3];
+                else if (which < 80) map = block + (rng() % 15) * 256;
+                else if (which < 90) { map = fixedMap; immutable = rng() % 2; }
+                else map = mutableBlock;
+                // Each implementation has a patch for each of the three, so they see the same sequence.
+                drawBoth(n, then[&n - now], map, immutable);
+            }
+        }
+        for (auto &s : now) freeAll(s);
+        for (auto &s : then) freeAll(s);
+        R_FlushTranslationColormapCache(); freeLevel();
+        purplemap = nullptr;
+    }
+    for (void *p : std::set<void *>(live)) zoneFree(p);
+    std::puts("colormap cache: the production function and its generation match the frozen one on every sequence");
+    return 0;
+}

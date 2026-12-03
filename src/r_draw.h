@@ -156,6 +156,9 @@ enum
 // Initialize color translation tables, for player rendering etc.
 UINT8* R_GetTranslationColormap(INT32 skinnum, skincolornum_t color, UINT8 flags);
 void R_FlushTranslationColormapCache(void);
+// [ZE]: See r_draw.cpp: r_translation_colormap_generation says when a cached translation colormap's bytes may have changed.
+extern UINT32 r_translation_colormap_generation;
+UINT32 R_TranslationColormapGeneration(const UINT8 *colormap);
 UINT16 R_GetColorByName(const char *name);
 UINT16 R_GetSuperColorByName(const char *name);
 

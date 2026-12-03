@@ -156,6 +156,36 @@ float zeroheight;
 static UINT8 **translationtablecache[TT_CACHE_SIZE] = {NULL};
 UINT8 skincolor_modified[MAXSKINCOLORS];
 
+// [ZE]: Says when the bytes of a cached translation colormap may have changed, for the hardware renderer, which
+// keeps a copy of each colormap's bytes next to the texture made with them and checks the copy against the
+// colormap every time it draws with it. A cached colormap's bytes change only in two places in this file: a color
+// that Lua changed is rebuilt in place (skincolor_modified, below), and the cache is flushed before the memory of
+// its colormaps (PU_LEVEL) is freed and can be given to other data (R_FlushTranslationColormapCache, called by
+// P_FreeLevelState right before it frees PU_LEVEL). Both raise this number first, so a copy made while it had its
+// current value is still the colormap's bytes. It never takes 0 or UINT32_MAX, which mean no generation
+// and a colormap that never changes (HWR_ColormapGeneration).
+UINT32 r_translation_colormap_generation = 1;
+
+static void R_ChangedTranslationColormaps(void)
+{
+	if (++r_translation_colormap_generation == 0 || r_translation_colormap_generation == UINT32_MAX)
+		r_translation_colormap_generation = 1;
+}
+
+// [ZE]: The current generation if colormap is in the translation colormap cache, or 0 if it is not.
+UINT32 R_TranslationColormapGeneration(const UINT8 *colormap)
+{
+	INT32 i, color;
+
+	for (i = 0; i < (INT32)(sizeof(translationtablecache) / sizeof(translationtablecache[0])); i++)
+		if (translationtablecache[i])
+			for (color = 0; color < MAXSKINCOLORS; color++)
+				if (translationtablecache[i][color] == colormap)
+					return r_translation_colormap_generation;
+
+	return 0;
+}
+
 static INT32 SkinToCacheIndex(INT32 skinnum)
 {
 	switch (skinnum)
@@ -374,6 +404,7 @@ UINT8* R_GetTranslationColormap(INT32 skinnum, skincolornum_t color, UINT8 flags
 		// Rebuild the cache if necessary
 		if (skincolor_modified[color])
 		{
+			R_ChangedTranslationColormaps(); // [ZE]: before the bytes change, see r_translation_colormap_generation
 			for (i = 0; i < (INT32)(sizeof(translationtablecache) / sizeof(translationtablecache[0])); i++)
 				if (translationtablecache[i] && translationtablecache[i][color])
 					K_GenerateKartColormap(translationtablecache[i][color], CacheIndexToSkin(i), color);
@@ -407,6 +438,8 @@ UINT8* R_GetTranslationColormap(INT32 skinnum, skincolornum_t color, UINT8 flags
 void R_FlushTranslationColormapCache(void)
 {
 	INT32 i;
+
+	R_ChangedTranslationColormaps(); // [ZE]: before the colormaps' memory is freed, see r_translation_colormap_generation
 
 	for (i = 0; i < (INT32)(sizeof(translationtablecache) / sizeof(translationtablecache[0])); i++)
 		if (translationtablecache[i])

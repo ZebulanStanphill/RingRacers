@@ -138,6 +138,12 @@ void HWR_GetPatch(patch_t *patch);
 // [ZE]: Expose the sprite brightmap upload for Legacy GL drawing.
 void HWR_GetSpriteBrightmap(patch_t *patch);
 void HWR_GetMappedPatch(patch_t *patch, const UINT8 *colormap);
+// [ZE]: See hw_cache.c: HWR_GetMappedPatch for a colormap that never changes and is never freed, and what the cache
+// needs to skip comparing the bytes of a colormap it has a copy of.
+void HWR_GetMappedPatchImmutable(patch_t *patch, const UINT8 *colormap);
+#define HWR_COLORMAP_IMMUTABLE UINT32_MAX
+UINT32 HWR_ColormapGeneration(const UINT8 *colormap, boolean immutable);
+boolean HWR_ColormapUnchanged(const GLColormap_t *colormap);
 void HWR_GetFadeMask(lumpnum_t fademasklumpnum);
 patch_t *HWR_GetPic(lumpnum_t lumpnum);
 

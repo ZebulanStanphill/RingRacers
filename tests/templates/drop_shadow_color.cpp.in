@@ -19,6 +19,10 @@
 
 static std::array<lighttable_t, COLORMAP_REMAPOFFSET + 256> maps{};
 lighttable_t *colormaps = maps.data();
+// The colormaps these tests draw with are neither cached translation colormaps nor the console's string colormaps.
+UINT8 *purplemap = nullptr;
+UINT32 r_translation_colormap_generation = 1;
+UINT32 R_TranslationColormapGeneration(const UINT8 *) { return 0; }
 UINT8 *encoremap = nullptr;
 static RGBA_t mapPalette[256];
 RGBA_t *pLocalPalette = nullptr;

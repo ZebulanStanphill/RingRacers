@@ -47,6 +47,10 @@ typedef enum GLTextureFormat_e
 struct GLColormap_s
 {
 	const UINT8 *source;
+	// [ZE]: Says when source's bytes are known to still be data: 0 when they could have changed (the owner compares
+	// them to source every time), or HWR_ColormapGeneration's value, which makes the comparison unnecessary while it
+	// holds. See HWR_ColormapGeneration.
+	UINT32 generation;
 	UINT8 data[256];
 };
 typedef struct GLColormap_s GLColormap_t;

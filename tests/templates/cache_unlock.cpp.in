@@ -24,6 +24,10 @@ hwdriver_s hwdriver{};
 void I_Error(const char *, ...) { std::abort(); }
 static lighttable_t maps[COLORMAP_REMAPOFFSET + 256];
 lighttable_t *colormaps = maps;
+// The model texture's colormap is not a cached translation colormap or one of the console's here (tests/colormap_cache).
+UINT8 *purplemap = nullptr;
+UINT32 r_translation_colormap_generation = 1;
+UINT32 R_TranslationColormapGeneration(const UINT8 *) { return 0; }
 UINT8 *encoremap = nullptr;
 
 // The zone: one entry per block, keyed by the address the engine holds.
