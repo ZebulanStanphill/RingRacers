@@ -111,22 +111,52 @@ Use the CTest filter under Running to select the cases below by name.
   `-DK_FINISH_DISTANCE_VERIFY` also runs the real search on every hit and
   checks the guarded values when the pass ends.
 
-- **Blockmap line walks:** `block_lines` compares the production iterators and
-  the three callback rejection prefixes against a frozen pre-table walk. It
-  checks callback order and live query boxes, early stop and abort results, and
-  final line and polyobject stamps across 300 seeded scenes with 320 lines each.
-  Directed cases change the query during a callback, start a nested walk with a
-  new stamp, and move and roll back a polyobject line through the live box
-  accessor. The reference keeps its own boxes and stamps. Giving its line a
-  different box reveals a missing overlapping callback, and a strict
-  comparison adds a callback on an exactly touching edge. Half the scenes
-  clear `g_tm.thing` from a callback, as a script hook can: the earlier walk
-  then read through the cleared pointer at the very next line, distant or
-  not, and the box walk must fault at that same line (an exception stands in
-  for the fault). A copy of the walk without that rule faults a line later,
-  and the comparison reports it. The test supplies its own query box and
-  mover, so `generate.py` also fails unless `p_map.c` has exactly the three
-  walks, each passing the box its callback tests. The
+- **Blockmap line walks:** `block_lines` compares the production walks and the
+  three callback rejection prefixes against a frozen pre-table walk. The
+  production walks are the per-cell line table (`P_BuildLineCells`), the batch
+  that tests four lines' bounds at once and leaves rejected lines' stamps unset
+  (`P_BlockLinesBatchStart` and `P_BlockLinesBatchCell`), and the original walk
+  that both fall back to, each run twice, with SSE2 and with the scalar lane
+  test. It checks callback order and live query boxes, early stop and abort
+  results, final polyobject stamps, and the line stamps, which may differ only
+  in a line the walk left unstamped because its box misses the query, across
+  1,500 seeded scenes with 320 lines each (some with polyobject lines in the
+  cells, so a batch mixes the table with cells walked line by line), 3,000
+  more per mode whose coordinates are `INT32_MIN`, `INT32_MAX`, their
+  neighbors, small values around zero, or any 32-bit value (so padding lanes
+  and unions meet extreme boxes, and half the query boxes are inverted), and
+  directed cases: unions, groups, and padding lanes of a hand-made table,
+  duplicate entries, a diagonal line shared by several cells, a skipped cell,
+  more cells than a batch records, an invalid blockmap that must leave the
+  table unbuilt, a hook that changes the query or clears the mover after
+  earlier cells rejected a line, a hook that starts its own walk (with its own
+  box) and returns to the outer one, and a polyobject line that is moved and
+  rolled back through the live box accessor. The reference keeps its own boxes
+  and stamps. Giving its line a different box reveals a missing overlapping
+  callback. Half the scenes clear `g_tm.thing` from a callback, as a script
+  hook can: the earlier walk then read through the cleared pointer at the very
+  next line, distant or not, and the batch must fault at that same line (an
+  exception stands in for the fault). Eleven copies of the walks or the
+  builder each with one piece broken must each fail the comparison, and the
+  test prints how often: a lane test that counts a touching edge as overlap
+  (in SSE2, in scalar, and in the box test), a skip test that ignores the
+  mover, a batch that doesn't notice a changed box or a cleared mover, a batch
+  that skips stamps inside a callback's own walk, a resolve that leaves the
+  last entry unstamped, a batch that forgets how far it got in its cell, a
+  union that drops part of a line, and lanes holding the neighboring entry's
+  box. The test supplies its own query box and mover, so `generate.py` also
+  fails unless `p_map.c` has exactly the three batches, each passing the box
+  its callback tests, unless the only files under `src/` (any `.c`, `.cpp`,
+  `.h`, `.hpp`, or `.inl`) that name `linechecks` or its element type
+  `linecheck_t`, however they index it, are the ones audited in `p_maputl.c`
+  ("Skipping stamps"), and unless `lib_searchBlockmap` raises
+  `P_BlockLinesDepth` right before its call of the Lua callback and lowers it
+  right after. Generation also feeds the audit made-up files that touch a stamp
+  through a nested index, a pointer sum, a local pointer, and a header inline
+  function, and the depth check the production text with each of the two
+  statements removed or commented out and with the increment after the call,
+  and fails if any is let through. The union control drops an edge without
+  overflowing, since the extreme scenes run under the same sanitizers. The
   `block_lines_paranoia` variant also checks that the accessor calls `I_Error`
   for a synthetic line and a one-past-end pointer.
 

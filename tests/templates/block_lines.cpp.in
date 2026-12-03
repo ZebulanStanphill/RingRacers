@@ -3,15 +3,21 @@
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <random>
 #include <vector>
 #include "doomdef.h"
 #include "m_bbox.h"
+#if defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
 
 #ifndef TEST_LINE_PARANOIA
 #undef PARANOIA
 #endif
 
+struct mobj_t;
+struct line_t;
 @@TYPES@@
 
 // Both walks use the same map, links, and callback state.
@@ -43,6 +49,10 @@ static constexpr INT32 bmapwidth = 4, bmapheight = 3;
 static constexpr size_t Cells = bmapwidth * bmapheight, Lines = 320, Polys = 4;
 static line_t *lines;
 static linecheck_t *linechecks;
+static linecell_t *linecells;
+static linegroup_t *linegroups;
+static size_t numlines = Lines;
+static size_t blockmaplumpcount;
 static size_t validcount;
 static INT32 *blockmap, *blockmaplump;
 static std::array<polymaplink_t *, Cells> polyblocklinks;
@@ -53,17 +63,143 @@ static struct
 	Thing *thing;
 } g_tm;
 
+// P_BuildLineCells allocates from the level's zone, which a test frees after each run.
+#define PU_LEVEL 0
+static std::vector<void *> zoneBlocks;
+static void *TestCalloc(size_t size)
+{
+	void *block = std::calloc(1, size ? size : 1);
+	zoneBlocks.push_back(block);
+	return block;
+}
+#define Z_Calloc(size, tag, user) TestCalloc(size)
+static void FreeZone()
+{
+	for (void *block : zoneBlocks)
+		std::free(block);
+	zoneBlocks.clear();
+	linecells = nullptr;
+	linegroups = nullptr;
+}
+
 #ifdef PARANOIA
-static constexpr size_t numlines = Lines;
 struct InvalidLine {};
 void I_Error(const char *, ...) { throw InvalidLine{}; }
 #endif
 
 @@ACCESSOR@@
 @@MOVE@@
+
+// The production walks, built and used as the game's are, and copies of them with one piece broken each, which
+// the comparison must catch. A copy is in its own namespace, so its statics and counter are its own.
+namespace Production
+{
+@@BUILD@@
 @@WALKS@@
-@@STRICT_WALK@@
-@@UNGUARDED_WALK@@
+}
+
+// What a machine without SSE2 runs: the same walks with the lanes tested one at a time.
+namespace Scalar
+{
+#define RR_BLOCKLINES_SCALAR
+@@WALKS_SCALAR@@
+#undef RR_BLOCKLINES_SCALAR
+}
+
+namespace StrictSimd
+{
+@@WALKS_STRICT_SIMD@@
+}
+
+namespace StrictScalar
+{
+#define RR_BLOCKLINES_SCALAR
+@@WALKS_STRICT_SCALAR@@
+#undef RR_BLOCKLINES_SCALAR
+}
+
+namespace StrictBox
+{
+@@WALKS_STRICT_BOX@@
+}
+
+namespace UnguardedMover
+{
+@@WALKS_UNGUARDED_MOVER@@
+}
+
+namespace NoBoxGuard
+{
+@@WALKS_NO_BOX_GUARD@@
+}
+
+namespace NoMoverGuard
+{
+@@WALKS_NO_MOVER_GUARD@@
+}
+
+namespace NestedLazy
+{
+@@WALKS_NESTED_LAZY@@
+}
+
+namespace ResolveShort
+{
+@@WALKS_RESOLVE_SHORT@@
+}
+
+namespace CurrentUnstamped
+{
+@@WALKS_CURRENT_UNSTAMPED@@
+}
+
+namespace UnionTooSmall
+{
+@@BUILD_UNION_TOO_SMALL@@
+}
+
+namespace SwappedLanes
+{
+@@BUILD_SWAPPED_LANES@@
+}
+
+// One walk implementation: how its table is built and how a walk is started, advanced, and counted.
+struct Impl
+{
+	const char *name;
+	void (*build)();
+	void (*start)(blocklinesbatch_t *, const fixed_t *, mobj_t *const *);
+	boolean (*cell)(blocklinesbatch_t *, INT32, INT32, BlockItReturn_t (*)(line_t *));
+	boolean (*generic)(INT32, INT32, BlockItReturn_t (*)(line_t *));
+	size_t *depth;
+};
+
+#define WALK_IMPL(ns, builder) \
+	Impl{#ns, builder::P_BuildLineCells, ns::P_BlockLinesBatchStart, ns::P_BlockLinesBatchCell, ns::P_BlockLinesIterator, &ns::P_BlockLinesDepth}
+
+static const Impl ProductionImpl = WALK_IMPL(Production, Production);
+static const Impl ScalarImpl = WALK_IMPL(Scalar, Production);
+
+// A walk that is meant to be wrong somewhere, and how often the comparison caught it.
+struct Control
+{
+	Impl impl;
+	const char *what;
+	size_t caught = 0;
+};
+static std::vector<Control> controls = {
+	{WALK_IMPL(StrictSimd, Production), "SSE2 lane test that counts a touching edge as overlap"},
+	{WALK_IMPL(StrictScalar, Production), "scalar lane test that counts a touching edge as overlap"},
+	{WALK_IMPL(StrictBox, Production), "box test that counts a touching edge as overlap"},
+	{WALK_IMPL(UnguardedMover, Production), "skip test that ignores the mover"},
+	{WALK_IMPL(NoBoxGuard, Production), "batch that does not notice a changed box"},
+	{WALK_IMPL(NoMoverGuard, Production), "batch that does not notice a cleared mover"},
+	{WALK_IMPL(NestedLazy, Production), "batch that skips stamps inside a callback's walk"},
+	{WALK_IMPL(ResolveShort, Production), "resolve that leaves the last entry it should stamp"},
+	{WALK_IMPL(CurrentUnstamped, Production), "batch that forgets how far it got in a cell"},
+	{WALK_IMPL(Production, UnionTooSmall), "cell union that drops the right edge of some lines"},
+	{WALK_IMPL(Production, SwappedLanes), "table whose lanes hold the box of the neighboring entry"},
+};
 
 // PIT_CheckLine reads through g_tm.thing before its box test. A script hook can clear that pointer during a
 // walk, and the game then faults at the next line the callback is called for. Here that is an exception.
@@ -82,7 +218,6 @@ static BlockItReturn_t Record(line_t *ld);
 @@GETPRECIPSECTORS@@
 
 enum class Callback { Check, Sectors, Precip };
-enum class WalkKind { Reference, Box, Generic, Strict, Unguarded };
 
 struct Observation
 {
@@ -101,20 +236,36 @@ struct Result
 	std::vector<Observation> calls, effects;
 	std::vector<boolean> returns;
 	std::array<size_t, Lines> stamps{};
+	std::array<bool, Lines> missesBox{}; // Whether each line's box misses the query as the walk ended.
 	std::array<size_t, Polys> polyStamps{};
 	size_t callbackCount = 0, aborts = 0, stops = 0, nested = 0, finalStamp = 0;
 	size_t fault = SIZE_MAX; // The line at which a cleared g_tm.thing was read, ending the run.
+	bool moverGone = false;
 	Box finalBox{};
-
-	bool operator==(const Result &other) const
-	{
-		return calls == other.calls && effects == other.effects && returns == other.returns
-			&& stamps == other.stamps && polyStamps == other.polyStamps
-			&& aborts == other.aborts && stops == other.stops && nested == other.nested
-			&& fault == other.fault
-			&& finalStamp == other.finalStamp && finalBox == other.finalBox;
-	}
 };
+
+// The same observable behavior: the same calls in the same order with the same boxes and stamps in them, the same
+// results, and the same polyobject stamps. A line's stamp is only ever read as "is it validcount", so what matters at
+// the end is that the walk stamped no line upstream's didn't, and left a line unstamped only when its box misses the
+// query, which is when a later visit would skip it just the same.
+static bool Same(const Result &reference, const Result &other)
+{
+	if (!(reference.calls == other.calls && reference.effects == other.effects && reference.returns == other.returns
+		&& reference.polyStamps == other.polyStamps && reference.aborts == other.aborts
+		&& reference.stops == other.stops && reference.nested == other.nested && reference.fault == other.fault
+		&& reference.finalStamp == other.finalStamp && reference.finalBox == other.finalBox))
+		return false;
+
+	for (size_t i = 0; i < Lines; ++i)
+	{
+		const bool ours = other.stamps[i] == other.finalStamp, theirs = reference.stamps[i] == reference.finalStamp;
+		if (ours && !theirs)
+			return false;
+		if (theirs && !ours && !(other.missesBox[i] && !other.moverGone))
+			return false;
+	}
+	return true;
+}
 
 struct Scenario
 {
@@ -123,12 +274,14 @@ struct Scenario
 	std::array<std::vector<INT32>, Polys> polyLines;
 	std::array<unsigned, Polys> polyFlags{POF_SOLID, 0, POF_SOLID, 0};
 	std::vector<INT32> walks{0};
-	Box query{}, newQuery{};
-	INT32 changeBox = -1, nest = -1, abort = -1, stop = -1, move = -1, drop = -1;
+	Box query{}, newQuery{}, nestQuery{};
+	INT32 changeBox = -1, nest = -1, nestCell = 2, abort = -1, stop = -1, move = -1, drop = -1;
+	bool hasNestQuery = false;
 	vertex_t movement{};
 };
 
-static WalkKind kind;
+static const Impl *impl; // Null for the frozen reference walk.
+static bool useGeneric;
 static Callback callback;
 static const Scenario *scene;
 static bool referenceGeneric;
@@ -144,7 +297,7 @@ static Observation Observe(const line_t *ld)
 	return {static_cast<size_t>(ld - lines), Query(), validcount};
 }
 
-static void Walk(INT32 cell);
+static void WalkCells(const std::vector<INT32> &cells);
 
 // What P_CheckPosition passes for PIT_CheckLine, and the sector list builders for theirs.
 static mobj_t *const *Mover()
@@ -162,9 +315,15 @@ static BlockItReturn_t Record(line_t *ld)
 		g_tm.thing = nullptr; // As P_RestoreTMStruct does after a hook removed the mover.
 	if (index == scene->nest && result->nested == 0)
 	{
+		// A hook that checks a position: it starts its own walk, with a box of its own that it restores after.
 		++result->nested;
+		const Box saved = Query();
+		if (scene->hasNestQuery)
+			Query() = scene->nestQuery;
 		++validcount;
-		Walk(2);
+		WalkCells({scene->nestCell});
+		if (scene->hasNestQuery)
+			Query() = saved;
 		// Like the engine, leave validcount at the value from the nested walk.
 	}
 	if (index == scene->abort)
@@ -208,36 +367,32 @@ static BlockItReturn_t ReferenceCall(line_t *ld, bool generic)
 	std::abort();
 }
 
-static void Walk(INT32 cell)
+// The cells of one walk, as a caller's loop makes them: validcount was just incremented, and nothing else walks between.
+static void WalkCells(const std::vector<INT32> &cells)
 {
-	INT32 x = cell < 0 ? cell : cell % bmapwidth;
-	INT32 y = cell < 0 ? 0 : cell / bmapwidth;
-	boolean ret = false;
-	switch (kind)
+	blocklinesbatch_t batch;
+	if (impl && !useGeneric)
+		impl->start(&batch, Query().data(), Mover());
+
+	for (INT32 cell : cells)
 	{
-		case WalkKind::Reference:
+		const INT32 x = cell < 0 ? cell : cell % bmapwidth;
+		const INT32 y = cell < 0 ? 0 : cell / bmapwidth;
+		boolean ret = false;
+		if (!impl)
 			ret = ReferenceBlockLinesIterator(x, y, referenceGeneric
 				? +[](line_t *ld) { return ReferenceCall(ld, true); }
 				: +[](line_t *ld) { return ReferenceCall(ld, false); });
-			break;
-		case WalkKind::Box:
-			ret = P_BlockLinesIteratorBox(x, y, Query().data(), Mover(), ProductionCall);
-			break;
-		case WalkKind::Unguarded:
-			ret = UnguardedBoxWalk(x, y, Query().data(), Mover(), ProductionCall);
-			break;
-		case WalkKind::Generic:
-			ret = P_BlockLinesIterator(x, y, ProductionCall);
-			break;
-		case WalkKind::Strict:
-			ret = StrictBoxWalk(x, y, Query().data(), Mover(), ProductionCall);
-			break;
+		else if (useGeneric)
+			ret = impl->generic(x, y, ProductionCall);
+		else
+			ret = impl->cell(&batch, x, y, ProductionCall);
+		result->returns.push_back(ret);
 	}
-	result->returns.push_back(ret);
 }
 
-static Result Run(const Scenario &input, Callback mode, WalkKind walkKind,
-	bool expectGeneric = false, const Box *referenceBox = nullptr)
+static Result Run(const Scenario &input, Callback mode, const Impl *walk, bool generic = false,
+	const Box *referenceBox = nullptr)
 {
 	std::array<line_t, Lines> mapLines{};
 	std::array<linecheck_t, Lines> checks{};
@@ -245,8 +400,7 @@ static Result Run(const Scenario &input, Callback mode, WalkKind walkKind,
 	std::array<polyobj_t, Polys> polys{};
 	std::array<std::vector<line_t *>, Polys> polyLines;
 	std::array<std::vector<polymaplink_t>, Cells> links;
-	std::array<INT32, Cells> offsets{};
-	std::vector<INT32> lump;
+	std::vector<INT32> lump(4 + Cells, 0);
 	Result output;
 
 	lines = mapLines.data();
@@ -254,8 +408,9 @@ static Result Run(const Scenario &input, Callback mode, WalkKind walkKind,
 	referenceLines = refs.data();
 	validcount = 1;
 	callback = mode;
-	kind = walkKind;
-	referenceGeneric = expectGeneric;
+	impl = walk;
+	useGeneric = generic;
+	referenceGeneric = generic;
 	scene = &input;
 	result = &output;
 	// An empty, remote box catches accidental use of the other query.
@@ -278,9 +433,12 @@ static Result Run(const Scenario &input, Callback mode, WalkKind walkKind,
 		}
 		polys[i] = {0, polyLines[i].size(), polyLines[i].data(), input.polyFlags[i]};
 	}
+	// The lump is four header words, one offset per cell, and then the lists, each with its unused first entry.
+	lump[2] = bmapwidth;
+	lump[3] = bmapheight;
 	for (size_t i = 0; i < Cells; ++i)
 	{
-		offsets[i] = lump.size();
+		lump[4 + i] = lump.size();
 		lump.push_back(0); // Unused leading entry.
 		lump.insert(lump.end(), input.cells[i].begin(), input.cells[i].end());
 		lump.push_back(-1);
@@ -292,33 +450,37 @@ static Result Run(const Scenario &input, Callback mode, WalkKind walkKind,
 			links[i][j].link.next = j + 1 < links[i].size() ? &links[i][j + 1] : nullptr;
 		}
 	}
-	blockmap = offsets.data();
 	blockmaplump = lump.data();
+	blockmap = lump.data() + 4;
+	blockmaplumpcount = lump.size();
+	linecells = nullptr;
+	linegroups = nullptr;
+	if (walk)
+	{
+		walk->build();
+		*walk->depth = 0; // A fault leaves its callback's count behind, as nothing in the game outlives one.
+	}
 
 	try
 	{
-	for (INT32 cell : input.walks)
-		Walk(cell);
+	WalkCells(input.walks);
 
 	if (input.move >= 0)
 	{
-		fixed_t *box = kind == WalkKind::Reference
+		fixed_t *box = !walk
 			? refs[input.move].bbox : P_LineBox(&lines[input.move]);
 		vertex_t delta = input.movement;
 		Polyobj_bboxAdd(box, &delta);
 
 		// Moving the box leaves the visit stamp in place.
-		for (INT32 cell : input.walks)
-			Walk(cell);
+		WalkCells(input.walks);
 
 		++validcount;
-		for (INT32 cell : input.walks)
-			Walk(cell);
+		WalkCells(input.walks);
 
 		Polyobj_bboxSub(box, &delta);
 		++validcount;
-		for (INT32 cell : input.walks)
-			Walk(cell);
+		WalkCells(input.walks);
 	}
 	}
 	catch (const MoverFault &fault)
@@ -327,11 +489,16 @@ static Result Run(const Scenario &input, Callback mode, WalkKind walkKind,
 	}
 
 	for (size_t i = 0; i < Lines; ++i)
-		output.stamps[i] = kind == WalkKind::Reference ? refs[i].validcount : checks[i].validcount;
+	{
+		output.stamps[i] = !walk ? refs[i].validcount : checks[i].validcount;
+		output.missesBox[i] = ReferenceBoxReject(Query().data(), &lines[i]);
+	}
 	for (size_t i = 0; i < Polys; ++i)
 		output.polyStamps[i] = polys[i].validcount;
 	output.finalStamp = validcount;
 	output.finalBox = Query();
+	output.moverGone = callback == Callback::Check && !g_tm.thing;
+	FreeZone();
 	return output;
 }
 
@@ -346,15 +513,19 @@ static Box MakeBox(fixed_t left, fixed_t bottom, fixed_t width, fixed_t height)
 }
 
 static size_t comparisons = 0, referenceCalls = 0, boxCalls = 0, effects = 0;
-static size_t walks = 0, aborts = 0, stops = 0, faults = 0;
+static size_t walks = 0, aborts = 0, stops = 0, faults = 0, unstamped = 0, nestedWalks = 0;
 
+// The reference walk against every walk that must match it, and the walks that must not.
 static Result Compare(const Scenario &input, Callback mode)
 {
-	const Result reference = Run(input, mode, WalkKind::Reference);
-	const Result box = Run(input, mode, WalkKind::Box);
-	assert(reference == box);
-	assert(Run(input, mode, WalkKind::Reference, true)
-		== Run(input, mode, WalkKind::Generic, true));
+	const Result reference = Run(input, mode, nullptr);
+	const Result box = Run(input, mode, &ProductionImpl);
+	assert(Same(reference, box));
+	assert(Same(reference, Run(input, mode, &ScalarImpl)));
+	assert(Same(Run(input, mode, nullptr, true), Run(input, mode, &ProductionImpl, true)));
+	for (Control &control : controls)
+		if (!Same(reference, Run(input, mode, &control.impl)))
+			++control.caught;
 	++comparisons;
 	referenceCalls += reference.callbackCount;
 	boxCalls += box.callbackCount;
@@ -363,7 +534,18 @@ static Result Compare(const Scenario &input, Callback mode)
 	aborts += box.aborts;
 	stops += box.stops;
 	faults += box.fault != SIZE_MAX;
+	nestedWalks += box.nested;
+	for (size_t i = 0; i < Lines; ++i)
+		unstamped += reference.stamps[i] == reference.finalStamp && box.stamps[i] != box.finalStamp;
 	return box;
+}
+
+static const Impl &ControlNamed(const char *name)
+{
+	for (const Control &control : controls)
+		if (std::strcmp(control.impl.name, name) == 0)
+			return control.impl;
+	std::abort();
 }
 
 static void DirectedCases()
@@ -415,11 +597,10 @@ static void DirectedCases()
 
 	// Give the reference an overlapping box while the live box is distant.
 	moving.move = -1;
-	const auto distant = Run(moving, Callback::Check, WalkKind::Box);
+	const auto distant = Run(moving, Callback::Check, &ProductionImpl);
 	const Box overlapping = MakeBox(4, 2, 4, 4);
-	const auto differentReference = Run(moving, Callback::Check, WalkKind::Reference, false, &overlapping);
-	assert(!(differentReference == distant) && distant.calls.empty() && distant.effects.empty());
-	assert(differentReference.calls.size() == 1 && differentReference.effects.size() == 1);
+	const auto differentReference = Run(moving, Callback::Check, nullptr, false, &overlapping);
+	assert(!Same(differentReference, distant) && distant.calls.empty() && distant.effects.empty());
 	std::puts("Reference-box control: comparison detected a missing overlapping callback.");
 
 	// A hook clears the mover at an overlapping line. The next line is distant: the earlier walk still called
@@ -433,11 +614,12 @@ static void DirectedCases()
 	dropped.drop = 0;
 	const auto faulted = Compare(dropped, Callback::Check);
 	assert(faulted.fault == 1 && faulted.effects.size() == 1 && faulted.stamps[2] == 0);
-	const auto unguarded = Run(dropped, Callback::Check, WalkKind::Unguarded);
-	assert(!(unguarded == faulted) && unguarded.fault == 2);
 	// The sector list builders read nothing before their box test, and skip regardless.
 	const auto sectors = Compare(dropped, Callback::Sectors);
 	assert(sectors.fault == SIZE_MAX && sectors.effects.size() == 2);
+	// A skip test that ignores the mover faults a line later.
+	const auto unguarded = Run(dropped, Callback::Check, &ControlNamed("UnguardedMover"));
+	assert(!Same(faulted, unguarded) && unguarded.fault == 2);
 	std::puts("Missing-mover control: comparison detected a fault moved to a later line.");
 
 	Scenario edge;
@@ -445,10 +627,153 @@ static void DirectedCases()
 	edge.boxes[0] = MakeBox(10, 2, 4, 4);
 	edge.cells[0] = {0};
 	const auto touching = Compare(edge, Callback::Sectors);
-	const auto strict = Run(edge, Callback::Sectors, WalkKind::Strict);
-	assert(!(touching == strict) && touching.calls.empty() && strict.calls.size() == 1);
-	assert(strict.effects == touching.effects);
-	std::puts("Strict-edge control: comparison detected one extra touching-edge callback.");
+	assert(touching.calls.empty());
+}
+
+// A table built by hand-picked lines, to look at it and at what a walk leaves unstamped.
+static void TableCases()
+{
+	Scenario input;
+	input.query = MakeBox(0, 0, 10, 10);
+	// Cell 0: six entries, so two groups; the second group is two entries and two padding lanes. Line 3 is a
+	// diagonal's box that overlaps the query while no other line in the cell does; line 1 appears twice.
+	input.boxes[0] = MakeBox(-40, -40, 8, 8);
+	input.boxes[1] = MakeBox(60, 60, 8, 8);
+	input.boxes[2] = MakeBox(-90, -90, 4, 4);
+	input.boxes[3] = MakeBox(-30, -30, 50, 50);
+	input.boxes[4] = MakeBox(70, -5, 8, 8);
+	input.cells[0] = {0, 1, 2, 3, 1, 4};
+	// Cell 1: every line far from the query, so the union misses it. Cell 2: empty.
+	input.boxes[5] = MakeBox(100, 100, 20, 20);
+	input.boxes[6] = MakeBox(130, 90, 20, 20);
+	input.cells[1] = {5, 6, 5};
+	// Cell 3: a diagonal line shared with cell 0 and an overlapping one; cell 4 shares line 3 again.
+	input.boxes[7] = MakeBox(5, 5, 2, 2);
+	input.cells[3] = {3, 7};
+	input.cells[4] = {7, 3, 6};
+	input.walks = {0, 1, 2, 3, 4, 3, 0, Cells, -1};
+	for (Callback mode : {Callback::Check, Callback::Sectors, Callback::Precip})
+	{
+		const auto compared = Compare(input, mode);
+		assert(compared.returns.size() == input.walks.size());
+	}
+
+	// What the walk leaves unstamped: the lines cell 0 and cell 1 reject. Line 3 and line 7 overlap, so they are
+	// stamped; so is line 1 (rejected) by neither walk's first visit as the reference's, so only the walk's rule
+	// allows the difference.
+	Result produced = Run(input, Callback::Sectors, &ProductionImpl);
+	Result reference = Run(input, Callback::Sectors, nullptr);
+	assert(produced.stamps[3] == produced.finalStamp && produced.stamps[7] == produced.finalStamp);
+	assert(produced.stamps[0] != produced.finalStamp && reference.stamps[0] == reference.finalStamp);
+	assert(produced.stamps[5] != produced.finalStamp && reference.stamps[5] == reference.finalStamp);
+	assert(produced.stamps[6] != produced.finalStamp && reference.stamps[6] == reference.finalStamp);
+	// The union of cell 0's lines, as the table has it, and of the empty cell.
+	{
+		std::array<line_t, Lines> mapLines{};
+		std::array<linecheck_t, Lines> checks{};
+		std::vector<INT32> lump(4 + Cells, 0);
+		lines = mapLines.data();
+		linechecks = checks.data();
+		for (size_t i = 0; i < Lines; ++i)
+			std::copy(input.boxes[i].begin(), input.boxes[i].end(), P_LineBox(&lines[i]));
+		lump[2] = bmapwidth;
+		lump[3] = bmapheight;
+		for (size_t i = 0; i < Cells; ++i)
+		{
+			lump[4 + i] = lump.size();
+			lump.push_back(0);
+			lump.insert(lump.end(), input.cells[i].begin(), input.cells[i].end());
+			lump.push_back(-1);
+		}
+		blockmaplump = lump.data();
+		blockmap = lump.data() + 4;
+		blockmaplumpcount = lump.size();
+		Production::P_BuildLineCells();
+		assert(linecells && linegroups);
+		const Box expected = [&] {
+			Box box = {INT32_MIN, INT32_MAX, INT32_MAX, INT32_MIN};
+			for (INT32 index : input.cells[0])
+			{
+				box[BOXTOP] = std::max(box[BOXTOP], input.boxes[index][BOXTOP]);
+				box[BOXBOTTOM] = std::min(box[BOXBOTTOM], input.boxes[index][BOXBOTTOM]);
+				box[BOXLEFT] = std::min(box[BOXLEFT], input.boxes[index][BOXLEFT]);
+				box[BOXRIGHT] = std::max(box[BOXRIGHT], input.boxes[index][BOXRIGHT]);
+			}
+			return box;
+		}();
+		for (int side = 0; side < 4; ++side)
+			assert(linecells[0].bbox[side] == expected[side]);
+		assert(linecells[0].numlines == 6 && !linecells[0].eager);
+		assert(linecells[2].numlines == 0 && !linecells[2].eager);
+		// The second group: the repeated line 1 and line 4, then two lanes no box overlaps.
+		const linegroup_t &tail = linegroups[linecells[0].firstgroup + 1];
+		assert(tail.box[BOXTOP][0] == input.boxes[1][BOXTOP] && tail.box[BOXTOP][1] == input.boxes[4][BOXTOP]);
+		for (int lane = 2; lane < 4; ++lane)
+			assert(tail.box[BOXRIGHT][lane] == INT32_MIN && tail.box[BOXLEFT][lane] == INT32_MAX);
+		FreeZone();
+	}
+	std::puts("Cell table: unions, groups, padding, and skipped-cell stamps are as expected.");
+
+	// A line the walk rejects in an early cell, a hook that moves the query, and the same line in a later cell:
+	// upstream stamped it and skips it; a walk that left it unstamped would call it.
+	Scenario moved;
+	moved.query = MakeBox(0, 0, 10, 10);
+	moved.newQuery = MakeBox(50, 50, 10, 10);
+	moved.boxes[0] = MakeBox(2, 2, 4, 4); // overlaps the query; the hook moves the query here
+	moved.boxes[1] = MakeBox(52, 52, 4, 4); // misses the query, overlaps the new one
+	moved.cells[0] = {0, 1};
+	moved.cells[1] = {1, 0};
+	moved.changeBox = 0;
+	moved.walks = {0, 1};
+	for (Callback mode : {Callback::Check, Callback::Sectors, Callback::Precip})
+	{
+		const auto compared = Compare(moved, mode);
+		// Line 1 comes up after the query moved, in cell 0 itself; the second visit in cell 1 is skipped.
+		assert(compared.effects.size() == 2);
+	}
+
+	// The same, with the line first rejected in a cell the walk finished before the hook ran.
+	Scenario earlier = moved;
+	earlier.cells[0] = {1};
+	earlier.cells[1] = {0, 1};
+	for (Callback mode : {Callback::Check, Callback::Sectors, Callback::Precip})
+	{
+		const auto compared = Compare(earlier, mode);
+		assert(compared.effects.size() == 1); // Line 1, stamped in cell 0 by upstream, is not called in cell 1.
+		assert(compared.effects[0].line == 0);
+	}
+
+	// The same with a mover that a hook clears: every line after it is called, as upstream's PIT_CheckLine is, and
+	// reads through the cleared pointer at the first line not yet stamped.
+	Scenario cleared = earlier;
+	cleared.changeBox = -1;
+	cleared.drop = 0;
+	cleared.cells[2] = {1, 0, 7};
+	cleared.boxes[7] = MakeBox(90, 90, 2, 2);
+	cleared.walks = {0, 1, 2};
+	const auto fault = Compare(cleared, Callback::Check);
+	assert(fault.fault == 7);
+	std::puts("Mid-walk changes: a moved query and a cleared mover both leave the earlier cells stamped.");
+
+	// A hook whose own walk, started after validcount moves, uses another box and then restores it; the outer walk
+	// goes on in the new epoch and must find the lines the nested walk stamped to be stamped.
+	Scenario nesting;
+	nesting.query = MakeBox(0, 0, 10, 10);
+	nesting.nestQuery = MakeBox(60, 60, 10, 10);
+	nesting.hasNestQuery = true;
+	nesting.boxes[0] = MakeBox(2, 2, 4, 4); // overlaps the query, and its callback starts the nested walk
+	nesting.boxes[1] = MakeBox(5, 5, 4, 4); // overlaps the query only
+	nesting.boxes[2] = MakeBox(62, 62, 4, 4); // overlaps the nested box only
+	nesting.boxes[3] = MakeBox(6, 6, 2, 2); // overlaps the query only, as line 1
+	nesting.cells[0] = {0};
+	nesting.cells[2] = {1, 2, 3};
+	nesting.cells[3] = {2, 1, 3};
+	nesting.nest = 0;
+	nesting.nestCell = 2;
+	nesting.walks = {0, 2, 3};
+	for (Callback mode : {Callback::Check, Callback::Sectors, Callback::Precip})
+		Compare(nesting, mode);
+	std::puts("Nested walk: stamps from a callback's own walk are left exactly as upstream's.");
 }
 
 #ifdef PARANOIA
@@ -477,12 +802,58 @@ static void CheckLineBoxRange()
 }
 #endif
 
-static constexpr size_t Scenes = 300;
+// A table P_BuildLineCells must refuse, because a walk would read outside the lump or the level's lines.
+static void BadBlockmaps()
+{
+	std::array<line_t, Lines> mapLines{};
+	std::array<linecheck_t, Lines> checks{};
+	lines = mapLines.data();
+	linechecks = checks.data();
+	for (int bad = 0; bad < 6; ++bad)
+	{
+		std::vector<INT32> lump(4 + Cells, 0);
+		lump[2] = bmapwidth;
+		lump[3] = bmapheight;
+		for (size_t i = 0; i < Cells; ++i)
+		{
+			lump[4 + i] = lump.size();
+			lump.push_back(0);
+			lump.push_back(static_cast<INT32>(i));
+			lump.push_back(-1);
+		}
+		blockmaplump = lump.data();
+		blockmap = lump.data() + 4;
+		blockmaplumpcount = lump.size();
+		numlines = Lines;
+		switch (bad)
+		{
+			case 0: lump[lump.size() - 2] = Lines; break; // a line number past the level's lines
+			case 1: lump[lump.size() - 2] = -2; break; // a negative entry that isn't the terminator
+			case 2: lump[lump.size() - 1] = 5; break; // no terminator before the lump's end
+			case 3: blockmap[3] = static_cast<INT32>(lump.size()); break; // an offset past the lump
+			case 4: blockmap[3] = -1; break; // a negative offset
+			case 5: blockmaplumpcount = 4 + Cells - 1; break; // too short to hold the offsets
+		}
+		linecells = reinterpret_cast<linecell_t *>(0x1); // a stale pointer from the last level must go
+		linegroups = reinterpret_cast<linegroup_t *>(0x1);
+		Production::P_BuildLineCells();
+		assert(!linecells && !linegroups);
+		FreeZone();
+	}
+	std::puts("Bad blockmaps: six invalid lumps each leave the table unbuilt and the pointers cleared.");
+}
+
+static constexpr size_t Scenes = 1500;
 static std::mt19937 rng(20261117);
 
 static INT32 Roll(INT32 lo, INT32 hi)
 {
 	return lo + static_cast<INT32>(rng() % static_cast<unsigned>(hi - lo + 1));
+}
+
+static Box RollQuery()
+{
+	return MakeBox(Roll(-64, 64), Roll(-64, 64), Roll(1, 48), Roll(1, 48));
 }
 
 static void RandomScenes()
@@ -506,18 +877,26 @@ static void RandomScenes()
 		input.boxes[4] = MakeBox(x, y, 0, h);
 		input.boxes[5] = MakeBox(x, y, w, 0);
 
+		// Most scenes keep the polyobject lines out of the cells, so the table's lanes are what is tested; a third
+		// put one in a few cells, which are then walked one line at a time among the others.
+		const bool polyInCells = i % 3 == 0;
+		const INT32 staticLines = polyInCells ? Lines : 300;
 		for (size_t cell = 0; cell < Cells; ++cell)
 		{
-			for (INT32 j = Roll(30, 130); j > 0; --j)
-				input.cells[cell].push_back(Roll(0, Lines - 1));
+			for (INT32 j = Roll(0, 130); j > 0; --j)
+				input.cells[cell].push_back(Roll(0, staticLines - 1));
+			if (i % 5 == 0)
+				input.cells[cell].resize(std::min<size_t>(input.cells[cell].size(), Roll(0, 9))); // short and empty cells
 			for (INT32 j = Roll(0, Polys); j > 0; --j)
 				input.links[cell].push_back(Roll(0, Polys - 1));
 		}
 		for (size_t poly = 0; poly < Polys; ++poly)
 			for (INT32 j = 0; j < 8; ++j)
-				input.polyLines[poly].push_back(Roll(poly * 80, poly * 80 + 79));
+				input.polyLines[poly].push_back(polyInCells ? Roll(poly * 80, poly * 80 + 79) : 300 + poly * 5 + j % 5);
 
 		input.walks = {0, 1, 2, 3, 2, Roll(4, Cells - 1), Cells, -1};
+		if (i % 4 == 1)
+			input.walks = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0, 1, 2, 3, 4, 5, 6, 7}; // more cells than a batch records
 		input.abort = Roll(0, Lines - 1);
 		input.stop = Roll(0, Lines - 1);
 		if (i % 2 == 0)
@@ -526,9 +905,79 @@ static void RandomScenes()
 			input.drop = Roll(6, Lines - 1);
 			input.boxes[input.drop] = input.query;
 		}
+		if (i % 3 != 2)
+		{
+			// A line that overlaps the query, so its callback runs and moves the query (or, below, walks).
+			input.changeBox = Roll(6, Lines - 1);
+			input.boxes[input.changeBox] = input.query;
+			input.newQuery = RollQuery();
+		}
+		if (i % 3 != 1)
+		{
+			input.nest = Roll(6, Lines - 1);
+			input.boxes[input.nest] = input.query;
+			input.nestCell = Roll(0, Cells - 1);
+			input.hasNestQuery = i % 2 == 1;
+			input.nestQuery = RollQuery();
+		}
 		for (Callback mode : {Callback::Check, Callback::Sectors, Callback::Precip})
 			Compare(input, mode);
 	}
+}
+
+// Scenes at the limits of the type: every coordinate is INT32_MIN, INT32_MAX, or a neighbor of one, or any 32-bit value,
+// so the padding lanes, the unions, and the lane tests meet the extreme boxes, and half the queries are inverted (left
+// past right, as a wrapped box would be). Nothing here may overflow: the walks only compare.
+static fixed_t Pick()
+{
+	static const fixed_t vals[] = {INT32_MIN, INT32_MIN + 1, -2, -1, 0, 1, 2, INT32_MAX - 1, INT32_MAX};
+	if (rng() % 3 == 0)
+		return static_cast<fixed_t>(rng());
+	return vals[rng() % 9];
+}
+static Box PickBox(bool allowInverted)
+{
+	Box b;
+	for (fixed_t &v : b) v = Pick();
+	if (!allowInverted)
+	{
+		if (b[BOXLEFT] > b[BOXRIGHT]) std::swap(b[BOXLEFT], b[BOXRIGHT]);
+		if (b[BOXBOTTOM] > b[BOXTOP]) std::swap(b[BOXBOTTOM], b[BOXTOP]);
+	}
+	return b;
+}
+static void ExtremeScenes()
+{
+	for (size_t i = 0; i < 3000; ++i)
+	{
+		Scenario input;
+		input.query = PickBox(i % 2 == 0); // half the queries may be inverted, as a wrapped box would be
+		for (Box &box : input.boxes)
+			box = PickBox(false);
+		const bool polyInCells = i % 3 == 0;
+		const INT32 staticLines = polyInCells ? Lines : 300;
+		for (size_t cell = 0; cell < Cells; ++cell)
+		{
+			for (INT32 j = Roll(0, 40); j > 0; --j)
+				input.cells[cell].push_back(Roll(0, staticLines - 1));
+			for (INT32 j = Roll(0, Polys); j > 0; --j)
+				input.links[cell].push_back(Roll(0, Polys - 1));
+		}
+		for (size_t poly = 0; poly < Polys; ++poly)
+			for (INT32 j = 0; j < 8; ++j)
+				input.polyLines[poly].push_back(polyInCells ? Roll(poly * 80, poly * 80 + 79) : 300 + poly * 5 + j % 5);
+		input.walks = {0, 1, 2, 3, 2, Roll(4, Cells - 1), Cells, -1};
+		if (i % 4 == 1)
+			input.walks = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0, 1, 2, 3, 4, 5, 6, 7};
+		input.abort = Roll(0, Lines - 1);
+		input.stop = Roll(0, Lines - 1);
+		if (i % 2 == 0) input.drop = Roll(6, Lines - 1);
+		if (i % 3 != 2) { input.changeBox = Roll(6, Lines - 1); input.newQuery = PickBox(true); }
+		if (i % 3 != 1) { input.nest = Roll(6, Lines - 1); input.nestCell = Roll(0, Cells - 1); input.hasNestQuery = i % 2 == 1; input.nestQuery = PickBox(true); }
+		for (Callback mode : {Callback::Check, Callback::Sectors, Callback::Precip})
+			Compare(input, mode);
+	}
+	std::puts("Extreme scenes: 3,000 scenes at the limits of fixed_t, half with inverted query boxes.");
 }
 
 int main()
@@ -537,9 +986,22 @@ int main()
 	CheckLineBoxRange();
 #endif
 	DirectedCases();
+	TableCases();
+	BadBlockmaps();
 	RandomScenes();
+	ExtremeScenes();
 	std::printf("%zu random scenes, %zu runs per iterator, %zu cell walks, "
-		"%zu aborts, %zu stops, %zu cleared-mover faults, %zu reference calls, %zu box calls, "
-		"%zu matching calls past the callback's rejection tests.\n",
-		Scenes, comparisons, walks, aborts, stops, faults, referenceCalls, boxCalls, effects);
+		"%zu aborts, %zu stops, %zu cleared-mover faults, %zu nested walks, %zu reference calls, %zu box calls, "
+		"%zu matching calls past the callback's rejection tests, %zu stamps left unset.\n",
+		Scenes, comparisons, walks, aborts, stops, faults, nestedWalks, referenceCalls, boxCalls, effects, unstamped);
+	assert(unstamped > 0);
+	for (const Control &control : controls)
+	{
+		std::printf("Control \"%s\": caught in %zu of %zu runs.\n", control.what, control.caught, comparisons);
+#if !(defined(__SSE2__) || defined(_M_X64))
+		if (std::strcmp(control.impl.name, "StrictSimd") == 0)
+			continue; // There is no SSE2 path to break here.
+#endif
+		assert(control.caught > 0);
+	}
 }

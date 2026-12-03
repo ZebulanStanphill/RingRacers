@@ -99,14 +99,37 @@ typedef enum
 
 boolean P_BlockLinesIterator(INT32 x, INT32 y, BlockItReturn_t(*func)(line_t *));
 
-// [ZE]: As P_BlockLinesIterator, for a func that returns BMIT_CONTINUE without
-// side effects when the line's box does not overlap bbox. The walk skips those
-// calls and reads bbox again for each line because func may change it.
-// mover is NULL, or the address of an object pointer that func reads through
-// before its box test (g_tm.thing for PIT_CheckLine). While that pointer is NULL
-// no call is skipped, so func runs, and faults, at the same line as it would in
+// [ZE]: Walks that call a func on each line of several cells with one box, as repeated calls to P_BlockLinesIterator do,
+// for a func that returns BMIT_CONTINUE without side effects when the line's box does not overlap bbox. The walk skips
+// those calls without even stamping the line's validcount, and reads bbox again for each call because func may change it.
+// mover is NULL, or the address of an object pointer that func reads through before its box test (g_tm.thing for
+// PIT_CheckLine). While that pointer is NULL no call is skipped, so func runs, and faults, at the same line as it would in
 // P_BlockLinesIterator: a script hook can clear g_tm.thing in the middle of a walk.
-boolean P_BlockLinesIteratorBox(INT32 x, INT32 y, const fixed_t *bbox, mobj_t *const *mover, BlockItReturn_t (*func)(line_t *));
+//
+// Call P_BlockLinesBatchStart right after the validcount++ that starts the walk, and P_BlockLinesBatchCell for each cell,
+// in the order P_BlockLinesIterator would be called for them, with no other walk between. The rejected lines' stamps are
+// only left unset while nothing could tell: if func changes validcount, bbox, or the mover during the walk, or another
+// block lines walk starts inside func, the stamps upstream would have set are made good before anything can read them
+// (p_maputl.c, "Skipping stamps"). P_BlockLinesDepth counts the calls of func that are running; code that runs foreign
+// code while it depends on validcount stamps (the Lua blockmap search) must count itself in it too.
+#define BLOCKLINES_BATCHCELLS 16
+
+typedef struct
+{
+	const fixed_t *bbox; // the box func tests, which func may change
+	mobj_t *const *mover;
+	fixed_t box[4]; // what *bbox was when the walk started
+	size_t epoch; // what validcount was when the walk started
+	UINT8 eager; // walk cell by cell as P_BlockLinesIterator does, stamping every line it reaches
+	INT32 visited; // cells[] used
+	INT32 cells[BLOCKLINES_BATCHCELLS]; // the cells walked, as y*bmapwidth + x
+	INT32 counts[BLOCKLINES_BATCHCELLS]; // how many entries of each cell's list upstream's walk has reached
+} blocklinesbatch_t;
+
+extern size_t P_BlockLinesDepth;
+
+void P_BlockLinesBatchStart(blocklinesbatch_t *batch, const fixed_t *bbox, mobj_t *const *mover);
+boolean P_BlockLinesBatchCell(blocklinesbatch_t *batch, INT32 x, INT32 y, BlockItReturn_t (*func)(line_t *));
 
 boolean P_BlockThingsIterator(INT32 x, INT32 y, BlockItReturn_t(*func)(mobj_t *));
 

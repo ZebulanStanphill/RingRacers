@@ -13,6 +13,7 @@
 /// \brief Do all the WAD I/O, get map description, set up initial state and misc. LUTs
 
 #include <algorithm>
+#include <vector> // [ZE]: P_BuildLineCells
 
 #include <fmt/format.h>
 
@@ -168,6 +169,8 @@ UINT32 *sightfirst; // [ZE]: Per-subsector start in sightlines[], built by P_Bui
 sightline_t *sightlines; // [ZE]: Packed non-GL segs of every subsector for P_CrossSubsector.
 line_t *lines;
 linecheck_t *linechecks; // [ZE]: Level-local linedef iteration data.
+linecell_t *linecells; // [ZE]: Per-cell line bounds for blockmap walks, built by P_BuildLineCells.
+linegroup_t *linegroups; // [ZE]: The four-line groups the cells' entries are stored in.
 side_t *sides;
 mapthing_t *mapthings;
 sector_t *spawnsectors;
@@ -198,6 +201,7 @@ INT32 bmapwidth, bmapheight; // size in mapblocks
 INT32 *blockmap; // INT32 for large maps
 // offsets in blockmap are from here
 INT32 *blockmaplump; // Big blockmap
+static size_t blockmaplumpcount; // [ZE]: Entries in blockmaplump[], which P_BuildLineCells needs to read it safely.
 
 // origin of block map
 fixed_t bmaporgx, bmaporgy;
@@ -4253,6 +4257,7 @@ static void P_ReadBlockMapLump(INT16 *wadblockmaplump, size_t count)
 {
 	size_t i;
 	blockmaplump = static_cast<INT32*>(Z_Calloc(sizeof (*blockmaplump) * count, PU_LEVEL, NULL));
+	blockmaplumpcount = count; // [ZE]: Remember the lump's size for P_BuildLineCells.
 
 	// killough 3/1/98: Expand wad blockmap into larger internal one,
 	// by treating all offsets except -1 as unsigned and zero-extending
@@ -4521,6 +4526,7 @@ static void P_CreateBlockMap(void)
 
 			// Allocate blockmap lump with computed count
 			blockmaplump = static_cast<INT32*>(Z_Calloc(sizeof (*blockmaplump) * count, PU_LEVEL, NULL));
+			blockmaplumpcount = count; // [ZE]: Remember the lump's size for P_BuildLineCells.
 		}
 
 		// Now compress the blockmap.
@@ -4576,6 +4582,124 @@ static void P_LoadReject(UINT8 *data, size_t count)
 		rejectmatrix = static_cast<UINT8*>(Z_Malloc(count, PU_LEVEL, NULL)); // allocate memory for the reject matrix
 		M_Memcpy(rejectmatrix, data, count); // copy the data into it
 	}
+}
+
+// [ZE]: Build the per-cell line bounds table (r_state.h) that P_BlockLinesBatchCell tests walk boxes against, from the
+// blockmap exactly as the walks read it: each cell's list starts one entry after blockmap[cell] and ends at -1, and its
+// entries are kept in that order, duplicates included. Called once the polyobjects exist, because a line one owns is the
+// only line whose bounds change after the level is loaded; a cell that lists one is left to the walk's one-by-one path.
+// Anything a walk would read outside the lump or the level's lines (a custom BLOCKMAP lump isn't checked on load) leaves
+// the table unbuilt, and the walks then run as they did without it.
+static void P_BuildLineCells(void)
+{
+	linecells = NULL;
+	linegroups = NULL;
+
+	if (!blockmaplump || !blockmap || bmapwidth <= 0 || bmapheight <= 0)
+		return;
+
+	const size_t cells = static_cast<size_t>(bmapwidth) * static_cast<size_t>(bmapheight);
+
+	// The offsets, which a walk reads as blockmap[0 .. cells - 1], follow the lump's four header words.
+	if (blockmaplumpcount < 4 || cells > blockmaplumpcount - 4)
+		return;
+
+	size_t groups = 0;
+	std::vector<UINT32> sizes(cells);
+	std::vector<UINT8> eager(cells);
+
+	// First pass: check every cell's list and count its entries.
+	for (size_t c = 0; c < cells; c++)
+	{
+		const INT32 offset = blockmap[c];
+
+		// A walk reads blockmaplump[offset + 1] first.
+		if (offset < 0 || static_cast<size_t>(offset) + 1 >= blockmaplumpcount)
+			return;
+
+		const INT32 *list = blockmaplump + offset + 1;
+		const INT32 *end = blockmaplump + blockmaplumpcount;
+		size_t n = 0;
+
+		for (;; list++, n++)
+		{
+			if (list >= end)
+				return; // the list has no end inside the lump
+
+			if (*list == -1)
+				break;
+
+			if (*list < 0 || static_cast<size_t>(*list) >= numlines)
+				return; // upstream reads linechecks[] outside its array
+
+			if (lines[*list].polyobj)
+				eager[c] = 1;
+		}
+
+		if (n > UINT32_MAX - 4)
+			return;
+
+		sizes[c] = static_cast<UINT32>(n);
+		if (!eager[c])
+			groups += (n + 3) / 4;
+	}
+
+	if (groups > UINT32_MAX)
+		return;
+
+	linecell_t *builtcells = static_cast<linecell_t*>(Z_Calloc(cells * sizeof(*builtcells), PU_LEVEL, NULL));
+	linegroup_t *builtgroups = static_cast<linegroup_t*>(Z_Calloc((groups ? groups : 1) * sizeof(*builtgroups), PU_LEVEL, NULL));
+	size_t group = 0;
+
+	// Second pass: the same walk, storing what it counted.
+	for (size_t c = 0; c < cells; c++)
+	{
+		linecell_t *cell = &builtcells[c];
+		const INT32 *list = blockmaplump + blockmap[c] + 1;
+
+		cell->numlines = sizes[c];
+		cell->eager = eager[c];
+		cell->bbox[BOXTOP] = INT32_MIN;
+		cell->bbox[BOXBOTTOM] = INT32_MAX;
+		cell->bbox[BOXLEFT] = INT32_MAX;
+		cell->bbox[BOXRIGHT] = INT32_MIN;
+
+		if (cell->eager)
+			continue;
+
+		cell->firstgroup = static_cast<UINT32>(group);
+
+		for (size_t i = 0; i < static_cast<size_t>(cell->numlines); i += 4, group++)
+		{
+			for (size_t lane = 0; lane < 4; lane++)
+			{
+				fixed_t *box = NULL;
+				fixed_t top = INT32_MIN, bottom = INT32_MAX, left = INT32_MAX, right = INT32_MIN; // overlaps nothing
+
+				if (i + lane < cell->numlines)
+				{
+					box = linechecks[list[i + lane]].bbox;
+					top = box[BOXTOP];
+					bottom = box[BOXBOTTOM];
+					left = box[BOXLEFT];
+					right = box[BOXRIGHT];
+
+					cell->bbox[BOXTOP] = std::max(cell->bbox[BOXTOP], top);
+					cell->bbox[BOXBOTTOM] = std::min(cell->bbox[BOXBOTTOM], bottom);
+					cell->bbox[BOXLEFT] = std::min(cell->bbox[BOXLEFT], left);
+					cell->bbox[BOXRIGHT] = std::max(cell->bbox[BOXRIGHT], right);
+				}
+
+				builtgroups[group].box[BOXTOP][lane] = top;
+				builtgroups[group].box[BOXBOTTOM][lane] = bottom;
+				builtgroups[group].box[BOXLEFT][lane] = left;
+				builtgroups[group].box[BOXRIGHT][lane] = right;
+			}
+		}
+	}
+
+	linecells = builtcells;
+	linegroups = builtgroups;
 }
 
 static void P_LoadMapLUT(const virtres_t *virt)
@@ -8618,6 +8742,10 @@ void P_FreeLevelState(void)
 	// [ZE]: The sight line lists were PU_LEVEL; a level that doesn't build them must not find the last level's.
 	sightfirst = NULL;
 	sightlines = NULL;
+	// [ZE]: The line cell table was PU_LEVEL too, and no walk is running when a level is freed.
+	linecells = NULL;
+	linegroups = NULL;
+	P_BlockLinesDepth = 0;
 
 	R_InitMobjInterpolators();
 	R_InitializeLevelInterpolators();
@@ -9010,6 +9138,9 @@ boolean P_LoadLevel(boolean fromnetsave, boolean reloadinggamestate)
 			break;
 
 	P_SpawnSpecialsThatRequireObjects(fromnetsave);
+
+	// [ZE]: The polyobjects exist, so the lines that can move are known; see P_BuildLineCells.
+	P_BuildLineCells();
 
 	if (!udmf)
 	{

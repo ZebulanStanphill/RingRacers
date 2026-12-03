@@ -8,7 +8,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from source import Source
+from source import Source, syntax as blank_syntax
 from title_fixture import generate_fixture
 from title_replay import generate_title
 
@@ -47,6 +47,40 @@ def check_sight_lifetime(free_level_state, build_sight_lines):
             raise ValueError(f"P_BuildSightLines must clear the sight line lists once: {pattern.pattern}")
         if not (pattern.search(build) and pattern.search(build).start() < build.index("return")):
             raise ValueError(f"P_BuildSightLines must clear the sight line lists before its first return: {pattern.pattern}")
+
+
+STAMP_NAMES = re.compile(r"\b(?:linechecks|linecheck_t)\b")
+STAMP_AUDITED = ["src/lua_blockmaplib.c", "src/p_maputl.c", "src/p_setup.cpp", "src/p_sight.c", "src/r_state.h"]
+
+
+def stamp_touchers(texts):
+    """The files (by path) that name the line stamps' storage, with comments and strings blanked.
+
+    The stamps live in linechecks[], so any file that names it, or its element type, can read or write one, however it
+    spells the access (a nested index, a pointer into the array, an inline function in a header)."""
+    return sorted(path for path, text in texts.items() if STAMP_NAMES.search(blank_syntax(text)))
+
+
+def check_stamp_touchers(texts):
+    found = stamp_touchers(texts)
+    if found != STAMP_AUDITED:
+        raise ValueError("A new reader or writer of the lines' validcount stamps needs the audit in p_maputl.c "
+                         "(\"Skipping stamps\"): " + ", ".join(found))
+
+
+def check_blockmap_search_depth(search_blockmap):
+    """The Lua blockmap search (lib_searchBlockmap) must count itself in P_BlockLinesDepth around every call of its callback.
+
+    It reads and writes line stamps while script code runs, so a blocklines walk the script starts must walk eagerly
+    (see "Skipping stamps" in p_maputl.c). Comments are stripped first, so a commented-out statement doesn't count."""
+    code = blank_syntax(search_blockmap)
+    if len(re.findall(r"\bsearchFunc\s*\(", code)) != 1:
+        raise ValueError("lib_searchBlockmap must call searchFunc exactly once")
+    if not re.search(r"\bP_BlockLinesDepth\+\+\s*;\s*funcret\s*=\s*searchFunc\s*\([^;]*\)\s*;\s*P_BlockLinesDepth--\s*;", code):
+        raise ValueError("lib_searchBlockmap must raise P_BlockLinesDepth right before its call of searchFunc and lower it "
+                         "right after")
+    if len(re.findall(r"\bP_BlockLinesDepth\b", code)) != 2:
+        raise ValueError("lib_searchBlockmap must raise and lower P_BlockLinesDepth once each")
 
 
 def function_section(source, name, first, after):
@@ -221,47 +255,106 @@ def generate(engine, output):
         "NO_RELEASE_ON_REMOVED_NEXT": thing_walk_control("NoReleaseOnRemovedNextWalk", release_skip, "\t\t\t\treturn true;"),
     }, output / "thing_walk.cpp")
     polyobj = Source(engine / "src/p_polyobj.c")
-    line_box = maputl.function("P_SkipLineBox")
-    line_walk = maputl.function("P_BlockLinesIteratorInternal")
-    box_walk = maputl.function("P_BlockLinesIteratorBox")
-    edge_test = "bbox[BOXRIGHT] <= linebox[BOXLEFT]"
-    if line_box.count(edge_test) != 1:
-        raise ValueError("Could not inject the blockmap edge-comparison negative control")
-    mover_test = "(!mover || *mover) && "
-    if line_box.count(mover_test) != 1:
-        raise ValueError("Could not inject the blockmap missing-mover negative control")
-    mover_read = "g_tm.thing->z + g_tm.thing->height"
+    setup_source = Source(engine / "src/p_setup.cpp")
     line_state = Source(engine / "src/r_state.h")
+    walks = maputl.section("// [ZE]: Count the calls of a blocklines walk's func", "\n// [ZE]: Keep the original walk unfiltered") \
+        + maputl.function("P_BlockLinesIterator")
+    build = setup_source.function("P_BuildLineCells")
+
+    def broken(text, old, new, times=1):
+        if text.count(old) != times:
+            raise ValueError("Could not inject the blockmap walk negative control: " + old)
+        return text.replace(old, new)
+
+    mover_read = "g_tm.thing->z + g_tm.thing->height"
     block_lines = {
         "TYPES": line_state.section(
             "typedef struct\n{\n\tfixed_t bbox[4];\n\tsize_t validcount;", "\nextern linecheck_t *linechecks;")
-            + Source(engine / "src/p_maputl.h").enum("BlockItReturn_t"),
+            + line_state.section("typedef struct\n{\n\tfixed_t box[4][4];", "\nextern linecell_t *linecells;")
+            + Source(engine / "src/p_maputl.h").enum("BlockItReturn_t")
+            + Source(engine / "src/p_maputl.h").section("#define BLOCKLINES_BATCHCELLS 16", "\nextern size_t P_BlockLinesDepth;"),
         "REFERENCE": (templates.parent / "fixtures/block-lines-baseline.c").read_text(encoding="utf-8"),
         "ACCESSOR": line_state.function("P_LineBox"),
         "MOVE": polyobj.function("Polyobj_bboxAdd") + polyobj.function("Polyobj_bboxSub"),
-        "WALKS": line_box + line_walk + box_walk + maputl.function("P_BlockLinesIterator"),
-        "STRICT_WALK": line_box.replace(edge_test, "bbox[BOXRIGHT] < linebox[BOXLEFT]")
-            .replace("P_SkipLineBox", "StrictSkipLineBox")
-            + line_walk.replace("P_SkipLineBox", "StrictSkipLineBox")
-            .replace("P_BlockLinesIteratorInternal", "StrictLineWalk")
-            + box_walk.replace("P_BlockLinesIteratorInternal", "StrictLineWalk")
-            .replace("P_BlockLinesIteratorBox", "StrictBoxWalk"),
-        "UNGUARDED_WALK": line_box.replace(mover_test, "((void)mover, true) && ")
-            .replace("P_SkipLineBox", "UnguardedSkipLineBox")
-            + line_walk.replace("P_SkipLineBox", "UnguardedSkipLineBox")
-            .replace("P_BlockLinesIteratorInternal", "UnguardedLineWalk")
-            + box_walk.replace("P_BlockLinesIteratorInternal", "UnguardedLineWalk")
-            .replace("P_BlockLinesIteratorBox", "UnguardedBoxWalk"),
+        "BUILD": build,
+        "WALKS": walks,
+        "WALKS_SCALAR": walks,
+        # Each negative control changes one piece the argument for the walk relies on.
+        "WALKS_STRICT_SIMD": broken(walks, "_mm_cmpgt_epi32(_mm_set1_epi32(bbox[BOXRIGHT]), left)",
+            "_mm_cmpgt_epi32(_mm_set1_epi32(bbox[BOXRIGHT]), _mm_sub_epi32(left, _mm_set1_epi32(1)))"),
+        "WALKS_STRICT_SCALAR": broken(walks, "if (bbox[BOXRIGHT] <= group->box[BOXLEFT][lane]",
+            "if (bbox[BOXRIGHT] < group->box[BOXLEFT][lane]"),
+        "WALKS_STRICT_BOX": broken(walks, "return bbox[BOXRIGHT] <= linebox[BOXLEFT]", "return bbox[BOXRIGHT] < linebox[BOXLEFT]"),
+        "WALKS_UNGUARDED_MOVER": broken(walks, "return bbox && (!mover || *mover) && P_BoxMissesBox", "return bbox && ((void)mover, true) && P_BoxMissesBox"),
+        "WALKS_NO_BOX_GUARD": broken(broken(broken(broken(walks,
+            "batch->bbox[BOXTOP] != batch->box[BOXTOP]", "false"),
+            "batch->bbox[BOXBOTTOM] != batch->box[BOXBOTTOM]", "false"),
+            "batch->bbox[BOXLEFT] != batch->box[BOXLEFT]", "false"),
+            "batch->bbox[BOXRIGHT] != batch->box[BOXRIGHT]", "false"),
+        "WALKS_NO_MOVER_GUARD": broken(walks, "(batch->mover && !*batch->mover)", "false"),
+        "WALKS_NESTED_LAZY": broken(walks, "!linecells || P_BlockLinesDepth || !bbox", "!linecells || !bbox"),
+        "WALKS_RESOLVE_SHORT": broken(walks, "n < batch->counts[i]; n++", "n < batch->counts[i] - 1; n++"),
+        "WALKS_CURRENT_UNSTAMPED": broken(walks, "\t\t\tbatch->counts[slot] = (INT32)(pos + 1);\n", ""),
+        "BUILD_UNION_TOO_SMALL": broken(build, "cell->bbox[BOXRIGHT] = std::max(cell->bbox[BOXRIGHT], right);",
+            "cell->bbox[BOXRIGHT] = std::max(cell->bbox[BOXRIGHT], std::min(right, left));"),
+        "BUILD_SWAPPED_LANES": broken(build, "box = linechecks[list[i + lane]].bbox;",
+            "box = linechecks[list[((i + lane) ^ 1) < cell->numlines ? ((i + lane) ^ 1) : (i + lane)]].bbox;"),
     }
     # The test supplies its own query box and mover, so it can't see what the game's three walks pass. Each must
     # pass the box its callback tests, and only PIT_CheckLine, which reads through g_tm.thing first, a mover.
-    for call in ("P_BlockLinesIteratorBox(bx, by, g_tm.bbox, &g_tm.thing, PIT_CheckLine);",
-                 "P_BlockLinesIteratorBox(bx, by, g_tm.bbox, NULL, PIT_GetSectors);",
-                 "P_BlockLinesIteratorBox(bx, by, g_tm.precipbbox, NULL, PIT_GetPrecipSectors);"):
+    for call in ("P_BlockLinesBatchStart(&linebatch, g_tm.bbox, &g_tm.thing);",
+                 "P_BlockLinesBatchStart(&linebatch, g_tm.bbox, NULL);",
+                 "P_BlockLinesBatchStart(&linebatch, g_tm.precipbbox, NULL);"):
         if game_map.text.count(call) != 1:
             raise ValueError("p_map.c no longer has exactly one call: " + call)
-    if game_map.text.count("P_BlockLinesIteratorBox(") != 3:
-        raise ValueError("p_map.c has a P_BlockLinesIteratorBox call that block_lines doesn't know")
+    for call in ("P_BlockLinesBatchCell(&linebatch, bx, by, PIT_CheckLine);",
+                 "P_BlockLinesBatchCell(&linebatch, bx, by, PIT_GetSectors);",
+                 "P_BlockLinesBatchCell(&linebatch, bx, by, PIT_GetPrecipSectors);"):
+        if game_map.text.count(call) != 1:
+            raise ValueError("p_map.c no longer has exactly one call: " + call)
+    if game_map.text.count("P_BlockLinesBatchStart(") != 3 or game_map.text.count("P_BlockLinesBatchCell(") != 3 \
+            or "P_BlockLinesIteratorBox" in game_map.text:
+        raise ValueError("p_map.c has a block lines walk that block_lines doesn't know")
+    # A walk's batch is only right while every code that reads or writes a line's validcount starts its own epoch and
+    # cannot run script code while it depends on one, or counts itself in P_BlockLinesDepth: see "Skipping stamps".
+    texts = {path.relative_to(engine).as_posix(): path.read_text(encoding="utf-8", errors="replace")
+             for path in (engine / "src").rglob("*") if path.suffix in (".c", ".cpp", ".h", ".hpp", ".inl")}
+    check_stamp_touchers(texts)
+    # Negative controls: made-up files that touch a stamp in each way the old search missed, none on the audited list.
+    for how, text in (
+            ("a nested index", "int f(int n) { return linechecks[list[n]].validcount; }"),
+            ("a subtraction in the index", "void f(void) { linechecks[po->lines[i] - lines].validcount = 1; }"),
+            ("a pointer sum", "void f(int i) { (linechecks + i)->validcount = 0; }"),
+            ("a local pointer", "void f(void) { linecheck_t *lc = &linechecks[3]; lc->validcount++; }"),
+            ("a local pointer to the type", "void f(linecheck_t *lc) { lc->validcount++; }"),
+            ("an inline function in a header", "static inline void Stamp(int i) { linechecks[i].validcount = validcount; }")):
+        for name in ("src/new_file.c", "src/new_file.cpp", "src/new_file.h", "src/new_file.hpp"):
+            try:
+                check_stamp_touchers({**texts, name: text})
+            except ValueError:
+                continue
+            raise ValueError(f"The stamp audit let through {how} in {name}")
+    search_blockmap = Source(engine / "src/lua_blockmaplib.c").function("lib_searchBlockmap")
+    check_blockmap_search_depth(search_blockmap)
+    # Negative controls for the depth counter: each statement removed, or commented out, and the increment after the call.
+    call = "funcret = searchFunc(L, bx, by, mobj);"
+    for statement in ("P_BlockLinesDepth++;", "P_BlockLinesDepth--;"):
+        if search_blockmap.count(statement) != 1:
+            raise ValueError("Could not inject the blockmap search depth negative controls: " + statement)
+        for how, replacement in (("removed", ""), ("commented out", "// " + statement)):
+            try:
+                check_blockmap_search_depth(search_blockmap.replace(statement, replacement))
+            except ValueError:
+                continue
+            raise ValueError(f"The blockmap search depth check let through {statement} {how}")
+    if search_blockmap.count(call) != 1:
+        raise ValueError("Could not inject the blockmap search depth negative controls: " + call)
+    try:
+        check_blockmap_search_depth(search_blockmap.replace("P_BlockLinesDepth++;", "").replace(call, call + "\n\t\t\tP_BlockLinesDepth++;"))
+    except ValueError:
+        pass
+    else:
+        raise ValueError("The blockmap search depth check let through an increment after the call")
     for callback in ("CheckLine", "GetSectors", "GetPrecipSectors"):
         prefix = game_map.function("PIT_" + callback).split("\n\tif (P_BoxOnLineSide", 1)[0]
         if callback == "CheckLine":

@@ -1269,29 +1269,47 @@ void P_SetPrecipitationThingPosition(precipmobj_t *thing)
 // to P_BlockLinesIterator, then make one or more calls
 // to it.
 //
-// [ZE]: Reject distant lines from the compact table without touching the linedefs.
-// A walk with a mover only skips while there is one: see P_BlockLinesIteratorBox.
-FUNCINLINE static ATTRINLINE boolean P_SkipLineBox(size_t index, const fixed_t *bbox, mobj_t *const *mover)
-{
-	const fixed_t *linebox = linechecks[index].bbox;
+// [ZE]: Count the calls of a blocklines walk's func that are running, so a walk that starts inside one can tell. See
+// "Skipping stamps" below.
+size_t P_BlockLinesDepth = 0;
 
-	return bbox && (!mover || *mover) && (bbox[BOXRIGHT] <= linebox[BOXLEFT] || bbox[BOXLEFT] >= linebox[BOXRIGHT]
-		|| bbox[BOXTOP] <= linebox[BOXBOTTOM] || bbox[BOXBOTTOM] >= linebox[BOXTOP]);
+FUNCINLINE static ATTRINLINE BlockItReturn_t P_BlockLinesCall(BlockItReturn_t (*func)(line_t *), line_t *ld)
+{
+	BlockItReturn_t ret; // [ZE]
+
+	P_BlockLinesDepth++; // [ZE]: Count the running call.
+	ret = func(ld);
+	P_BlockLinesDepth--;
+
+	return ret;
 }
 
-// [ZE]: Both walks share visit order and stamp updates. Keep reading the live
-// validcount and query box because a callback can change either during the walk.
-FUNCINLINE static ATTRINLINE boolean P_BlockLinesIteratorInternal(INT32 x, INT32 y, const fixed_t *bbox, mobj_t *const *mover, BlockItReturn_t (*func)(line_t *))
+// [ZE]: Whether a box lies wholly clear of another, with the test upstream's callbacks make (PIT_CheckLine and the
+// others), edges that merely touch included.
+FUNCINLINE static ATTRINLINE boolean P_BoxMissesBox(const fixed_t *bbox, const fixed_t *linebox)
 {
-	INT32 offset;
-	const INT32 *list; // Big blockmap
-	polymaplink_t *plink; // haleyjd 02/22/06
-// [ZE]: Drop the temporary linedef pointer because visit checks use the line index.
+	return bbox[BOXRIGHT] <= linebox[BOXLEFT] || bbox[BOXLEFT] >= linebox[BOXRIGHT]
+		|| bbox[BOXTOP] <= linebox[BOXBOTTOM] || bbox[BOXBOTTOM] >= linebox[BOXTOP];
+}
 
-	if (x < 0 || y < 0 || x >= bmapwidth || y >= bmapheight)
-		return true;
+// [ZE]: Reject distant lines from the compact table without touching the linedefs.
+// A walk with a mover only skips while there is one: see P_BlockLinesBatchStart.
+FUNCINLINE static ATTRINLINE boolean P_SkipLineBox(size_t index, const fixed_t *bbox, mobj_t *const *mover)
+{
+	return bbox && (!mover || *mover) && P_BoxMissesBox(bbox, linechecks[index].bbox);
+}
 
-	offset = y*bmapwidth + x;
+// [ZE]: The polyobject lines of one cell, and the walks' shared helpers below, keep upstream's visit order and stamp
+// updates. They read the live validcount and query box because a callback can change either during the walk. With a
+// batch, a call of func that changed what a skipped line's test depends on makes the batch good (see
+// P_BlockLinesBatchResolve) before the next line is looked at.
+static void P_BlockLinesBatchResolve(blocklinesbatch_t *batch);
+static boolean P_BlockLinesBatchChanged(const blocklinesbatch_t *batch);
+
+// [ZE]: Upstream's polyobject loop of the cell walk, as a function both walks call.
+FUNCINLINE static ATTRINLINE BlockItReturn_t P_BlockLinesPolyobjs(INT32 offset, const fixed_t *bbox, mobj_t *const *mover, BlockItReturn_t (*func)(line_t *), blocklinesbatch_t *batch)
+{
+	polymaplink_t *plink; // haleyjd 02/22/06 [ZE]: now in this function
 
 	// haleyjd 02/22/06: consider polyobject lines
 	plink = polyblocklinks[offset];
@@ -1315,30 +1333,32 @@ FUNCINLINE static ATTRINLINE boolean P_BlockLinesIteratorInternal(INT32 x, INT32
 				if (linechecks[index].validcount == validcount) // line has been checked
 					continue;
 
+				// [ZE]: (Moved with the loop into P_BlockLinesPolyobjs.)
 				linechecks[index].validcount = validcount;
 				if (P_SkipLineBox(index, bbox, mover))
 					continue;
 
 				// [ZE]: Drop the linedef stamp here because even a line rejected by its bounds must be stamped.
-				ret = func(po->lines[i]);
+				ret = P_BlockLinesCall(func, po->lines[i]);
 
-				if (ret == BMIT_ABORT)
-				{
-					return false;
-				}
-				else if (ret == BMIT_STOP)
-				{
-					return true;
-				}
+				if (batch && !batch->eager && P_BlockLinesBatchChanged(batch))
+					P_BlockLinesBatchResolve(batch);
+
+				if (ret != BMIT_CONTINUE)
+					return ret;
 			}
 		}
 		plink = (polymaplink_t *)(plink->link.next);
 	}
 
-	offset = *(blockmap + offset); // offset = blockmap[y*bmapwidth+x];
+	return BMIT_CONTINUE;
+}
 
-	// First index is really empty, so +1 it.
-	for (list = blockmaplump + offset + 1; *list != -1; list++)
+// [ZE]: The static lines of one cell, from `list` on, one by one: stamp, test the box, call. `list` is a position in
+// the cell's blockmap list, the first one or one the batch's walk is picking up from.
+FUNCINLINE static ATTRINLINE BlockItReturn_t P_BlockLinesList(const INT32 *list, const fixed_t *bbox, mobj_t *const *mover, BlockItReturn_t (*func)(line_t *), blocklinesbatch_t *batch)
+{
+	for (; *list != -1; list++)
 	{
 		// [ZE]: Use the blockmap entry as the index into the compact line table.
 		const size_t index = *list;
@@ -1353,29 +1373,230 @@ FUNCINLINE static ATTRINLINE boolean P_BlockLinesIteratorInternal(INT32 x, INT32
 		if (P_SkipLineBox(index, bbox, mover))
 			continue;
 
-		ret = func(&lines[index]);
+		ret = P_BlockLinesCall(func, &lines[index]);
 
-		if (ret == BMIT_ABORT)
-		{
+		if (batch && !batch->eager && P_BlockLinesBatchChanged(batch))
+			P_BlockLinesBatchResolve(batch);
+
+		if (ret != BMIT_CONTINUE)
+			return ret;
+	}
+
+	return BMIT_CONTINUE; // Everything was checked.
+}
+
+// [ZE]: Walk a cell as P_BlockLinesIterator does, with bbox and mover filtering when given.
+FUNCINLINE static ATTRINLINE boolean P_BlockLinesIteratorInternal(INT32 x, INT32 y, const fixed_t *bbox, mobj_t *const *mover, BlockItReturn_t (*func)(line_t *))
+{
+	INT32 offset;
+
+	if (x < 0 || y < 0 || x >= bmapwidth || y >= bmapheight)
+		return true;
+
+	offset = y*bmapwidth + x;
+
+	switch (P_BlockLinesPolyobjs(offset, bbox, mover, func, NULL))
+	{
+		case BMIT_ABORT:
 			return false;
-		}
-		else if (ret == BMIT_STOP)
-		{
+		case BMIT_STOP:
 			return true;
+		default:
+			break;
+	}
+
+	offset = *(blockmap + offset); // offset = blockmap[y*bmapwidth+x];
+
+	// First index is really empty, so +1 it.
+	return P_BlockLinesList(blockmaplump + offset + 1, bbox, mover, func, NULL) != BMIT_ABORT;
+}
+
+// [ZE]: Skipping stamps.
+//
+// A line a walk rejects by its box would be stamped with validcount first, and rejected again if it came up again, so the
+// stamp is only ever read when the line comes up again in the same epoch, which is a walk that visits it a second time
+// with validcount, the box, and the mover as the first visit found them. That second visit rejects the line again, and
+// does nothing else, however the stamp reads. A batch (P_BlockLinesBatchStart) therefore leaves the stamps of rejected
+// lines unset, which saves reading and writing a stamp for the lines almost all of a cell's visits reject, and it tests
+// four lines' boxes at a time from the compact table. The batch can only go wrong when something changes what that
+// second visit would find, so it checks, after every call of func, that validcount, the box, and the mover are as they
+// were; if not, it stamps what upstream's walk had stamped so far (P_BlockLinesBatchResolve), and walks the rest of the
+// cells as P_BlockLinesIterator does. A walk that starts inside func is such a case too, the one that doesn't change
+// validcount, so it always walks eagerly: another walk's stamps in the same epoch must be what upstream's would have
+// been. Every code that reads or writes a line's validcount (P_BlockLinesIterator, P_CrossSubsector, and the Lua
+// blockmap search, which counts itself in P_BlockLinesDepth) increments validcount before it starts, so no walk ever
+// reads a stamp from an epoch it did not start, and a batch's unset stamps can't be read once its epoch is over.
+static boolean P_BlockLinesBatchChanged(const blocklinesbatch_t *batch)
+{
+	return validcount != batch->epoch || (batch->mover && !*batch->mover)
+		|| batch->bbox[BOXTOP] != batch->box[BOXTOP] || batch->bbox[BOXBOTTOM] != batch->box[BOXBOTTOM]
+		|| batch->bbox[BOXLEFT] != batch->box[BOXLEFT] || batch->bbox[BOXRIGHT] != batch->box[BOXRIGHT];
+}
+
+// [ZE]: Make the stamps what upstream's walk would have left, then give up skipping them. A walk that ended in this
+// epoch has stamped every entry of the lists it reached; if validcount has moved on, those stamps are dead anyway.
+static void P_BlockLinesBatchResolve(blocklinesbatch_t *batch)
+{
+	INT32 i, n;
+
+	// [ZE]: Stamp each recorded cell's reached entries; see above.
+	if (validcount == batch->epoch)
+	{
+		for (i = 0; i < batch->visited; i++)
+		{
+			const INT32 *list = blockmaplump + blockmap[batch->cells[i]] + 1; // [ZE]: The cell's list, as the walk read it.
+
+			for (n = 0; n < batch->counts[i]; n++)
+				linechecks[list[n]].validcount = validcount;
 		}
 	}
-	return true; // Everything was checked.
+
+	batch->eager = true;
+}
+
+// [ZE]: Four lines' boxes against the walk's box at once: bit n of the result is set when the group's n-th line is not
+// wholly clear of bbox. A line is clear of bbox as P_BoxMissesBox says, so one that overlaps has every one of
+// bbox's right and top above, and left and bottom below, its own; the lanes past the end of a cell's list can't.
+#if (defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)) && !defined(RR_BLOCKLINES_SCALAR)
+#include <emmintrin.h>
+FUNCINLINE static ATTRINLINE unsigned P_LineGroupOverlap(const linegroup_t *group, const fixed_t *bbox)
+{
+	const __m128i top = _mm_loadu_si128((const __m128i *)group->box[BOXTOP]);
+	const __m128i bottom = _mm_loadu_si128((const __m128i *)group->box[BOXBOTTOM]);
+	const __m128i left = _mm_loadu_si128((const __m128i *)group->box[BOXLEFT]);
+	const __m128i right = _mm_loadu_si128((const __m128i *)group->box[BOXRIGHT]);
+	const __m128i overlap = _mm_and_si128(
+		_mm_and_si128(_mm_cmpgt_epi32(_mm_set1_epi32(bbox[BOXRIGHT]), left), _mm_cmpgt_epi32(right, _mm_set1_epi32(bbox[BOXLEFT]))),
+		_mm_and_si128(_mm_cmpgt_epi32(_mm_set1_epi32(bbox[BOXTOP]), bottom), _mm_cmpgt_epi32(top, _mm_set1_epi32(bbox[BOXBOTTOM]))));
+
+	return (unsigned)_mm_movemask_ps(_mm_castsi128_ps(overlap));
+}
+#else
+FUNCINLINE static ATTRINLINE unsigned P_LineGroupOverlap(const linegroup_t *group, const fixed_t *bbox)
+{
+	unsigned mask = 0;
+	INT32 lane;
+
+	for (lane = 0; lane < 4; lane++)
+	{
+		if (bbox[BOXRIGHT] <= group->box[BOXLEFT][lane] || bbox[BOXLEFT] >= group->box[BOXRIGHT][lane]
+			|| bbox[BOXTOP] <= group->box[BOXBOTTOM][lane] || bbox[BOXBOTTOM] >= group->box[BOXTOP][lane])
+			continue;
+
+		mask |= 1u << lane;
+	}
+
+	return mask;
+}
+#endif
+
+void P_BlockLinesBatchStart(blocklinesbatch_t *batch, const fixed_t *bbox, mobj_t *const *mover)
+{
+	batch->bbox = bbox;
+	batch->mover = mover;
+	batch->epoch = validcount;
+	batch->visited = 0;
+
+	// Walk as P_BlockLinesIterator does when there is no table to test, when another walk's func is running (see
+	// above), and when there is no box to test, or no mover for a func that needs one (P_SkipLineBox).
+	batch->eager = !linecells || P_BlockLinesDepth || !bbox || (mover && !*mover);
+
+	if (bbox)
+	{
+		batch->box[BOXTOP] = bbox[BOXTOP];
+		batch->box[BOXBOTTOM] = bbox[BOXBOTTOM];
+		batch->box[BOXLEFT] = bbox[BOXLEFT];
+		batch->box[BOXRIGHT] = bbox[BOXRIGHT];
+	}
+}
+
+boolean P_BlockLinesBatchCell(blocklinesbatch_t *batch, INT32 x, INT32 y, BlockItReturn_t (*func)(line_t *))
+{
+	const fixed_t *bbox = batch->bbox;
+	mobj_t *const *mover = batch->mover;
+	const linecell_t *cell;
+	const INT32 *list;
+	INT32 offset, slot;
+	size_t i;
+	BlockItReturn_t ret;
+
+	if (x < 0 || y < 0 || x >= bmapwidth || y >= bmapheight)
+		return true;
+
+	if (!batch->eager && (P_BlockLinesBatchChanged(batch) || batch->visited == BLOCKLINES_BATCHCELLS))
+		P_BlockLinesBatchResolve(batch);
+
+	if (batch->eager)
+		return P_BlockLinesIteratorInternal(x, y, bbox, mover, func);
+
+	offset = y*bmapwidth + x;
+	slot = batch->visited++;
+	batch->cells[slot] = offset;
+	batch->counts[slot] = 0;
+
+	ret = P_BlockLinesPolyobjs(offset, bbox, mover, func, batch);
+	if (ret != BMIT_CONTINUE)
+		return ret != BMIT_ABORT;
+
+	cell = &linecells[offset];
+	list = blockmaplump + blockmap[offset] + 1;
+
+	// A cell that lists a polyobject's line is walked line by line, with the live bounds; its stamps are all made.
+	if (cell->eager || batch->eager)
+		return P_BlockLinesList(list, bbox, mover, func, batch) != BMIT_ABORT;
+
+	// No line of the cell can overlap the box if the union of their bounds doesn't.
+	if (P_BoxMissesBox(bbox, cell->bbox))
+	{
+		batch->counts[slot] = cell->numlines;
+		return true;
+	}
+
+	for (i = 0; i < cell->numlines; i += 4)
+	{
+		unsigned mask = P_LineGroupOverlap(&linegroups[cell->firstgroup + i/4], bbox);
+		unsigned lane;
+
+		for (lane = 0; mask; lane++, mask >>= 1)
+		{
+			const size_t pos = i + lane;
+			size_t index;
+
+			if (!(mask & 1))
+				continue;
+
+			// Only a line that overlaps the box is stamped or called here: the lines before it that don't are clear.
+			index = list[pos];
+			if (linechecks[index].validcount == validcount)
+				continue;
+
+			linechecks[index].validcount = validcount;
+			batch->counts[slot] = (INT32)(pos + 1);
+
+			ret = P_BlockLinesCall(func, &lines[index]);
+
+			if (P_BlockLinesBatchChanged(batch))
+			{
+				P_BlockLinesBatchResolve(batch);
+
+				if (ret == BMIT_CONTINUE)
+					return P_BlockLinesList(list + pos + 1, bbox, mover, func, NULL) != BMIT_ABORT;
+				return ret != BMIT_ABORT;
+			}
+
+			if (ret != BMIT_CONTINUE)
+				return ret != BMIT_ABORT;
+		}
+	}
+
+	batch->counts[slot] = cell->numlines;
+	return true;
 }
 
 // [ZE]: Keep the original walk unfiltered and let callers opt into bounds filtering.
 boolean P_BlockLinesIterator(INT32 x, INT32 y, BlockItReturn_t (*func)(line_t *))
 {
 	return P_BlockLinesIteratorInternal(x, y, NULL, NULL, func);
-}
-
-boolean P_BlockLinesIteratorBox(INT32 x, INT32 y, const fixed_t *bbox, mobj_t *const *mover, BlockItReturn_t (*func)(line_t *))
-{
-	return P_BlockLinesIteratorInternal(x, y, bbox, mover, func);
 }
 
 

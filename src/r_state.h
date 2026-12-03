@@ -113,6 +113,27 @@ typedef struct
 } linecheck_t;
 extern linecheck_t *linechecks;
 
+// [ZE]: The bounds of the lines in each blockmap cell, in the order of the cell's blockmap list and four to a group, so a
+// blockmap walk can test four lines against its box at once and read nothing else of a line it rejects. Built once per
+// level by P_BuildLineCells, after the polyobjects exist, and only from lines no polyobject owns, whose bounds never change
+// (nothing but a polyobject's own movement writes P_LineBox after the level is loaded). A cell that lists a polyobject
+// line is marked eager and has no groups. Both pointers are NULL when no table was built.
+typedef struct
+{
+	fixed_t box[4][4]; // box[BOXTOP..BOXRIGHT][lane]; a lane past the end of the cell's list is a box nothing overlaps
+} linegroup_t;
+
+typedef struct
+{
+	fixed_t bbox[4]; // the union of the bounds of every line in the cell; no walk box that misses it overlaps a line there
+	UINT32 firstgroup; // linegroups[] index of the cell's first four entries
+	UINT32 numlines; // entries in the cell's blockmap list, duplicates included
+	UINT8 eager; // the cell lists a polyobject line, so a walk reads its lines' live bounds one by one
+} linecell_t;
+
+extern linecell_t *linecells;
+extern linegroup_t *linegroups;
+
 // [ZE]: Blockmap walks and all other linedef users read and write the same box.
 FUNCINLINE static ATTRINLINE fixed_t *P_LineBox(const line_t *ld)
 {

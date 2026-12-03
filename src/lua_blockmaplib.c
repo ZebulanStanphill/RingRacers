@@ -296,7 +296,10 @@ static int lib_searchBlockmap(lua_State *L)
 	for (bx = xl; bx <= xh; bx++)
 		for (by = yl; by <= yh; by++)
 		{
+			// [ZE]: This search reads and writes line stamps in validcount's epoch while Lua runs, as the blocklines walks do while their func runs. A blocklines walk that starts in the script must not leave stamps unset.
+			P_BlockLinesDepth++;
 			funcret = searchFunc(L, bx, by, mobj);
+			P_BlockLinesDepth--;
 			// return value of searchFunc determines searchFunc's return value and/or when to stop
 			if (funcret == 2){ // stop whole search
 				lua_pushboolean(L, false); // return false

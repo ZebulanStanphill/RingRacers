@@ -1972,7 +1972,8 @@ static boolean P_UsingStepUp(mobj_t *thing)
 // Adjusts g_tm.floorz and g_tm.ceilingz as lines are contacted
 //
 // [ZE]: Keep PIT_CheckLine out of line so LTO cannot inline it into P_BlockLinesIteratorInternal
-// and use its dereference of g_tm.thing to infer g_tm.thing != NULL and drop the null-mover guard.
+// or into P_BlockLinesBatchCell's eager fallback (which reaches the same guard) and use its
+// dereference of g_tm.thing to infer g_tm.thing != NULL and drop the null-mover guard.
 static ATTRNOINLINE FUNCNOINLINE BlockItReturn_t PIT_CheckLine(line_t *ld)
 {
 	const fixed_t thingtop = g_tm.thing->z + g_tm.thing->height;
@@ -2196,6 +2197,7 @@ boolean P_CheckPosition(mobj_t *thing, fixed_t x, fixed_t y, TryMoveResult_t *re
 	INT32 xl, xh, yl, yh, bx, by;
 	subsector_t *newsubsec;
 	boolean blockval = true;
+	blocklinesbatch_t linebatch; // [ZE]: The line walk's state.
 
 	ps_checkposition_calls++;
 
@@ -2490,12 +2492,15 @@ boolean P_CheckPosition(mobj_t *thing, fixed_t x, fixed_t y, TryMoveResult_t *re
 
 	validcount++;
 
+	// [ZE]: Skip side-effect-free box rejections, while there is a g_tm.thing for PIT_CheckLine to read.
+	P_BlockLinesBatchStart(&linebatch, g_tm.bbox, &g_tm.thing);
+
 	// check lines
 	for (bx = xl; bx <= xh; bx++)
 	{
 		for (by = yl; by <= yh; by++)
 		{
-			P_BlockLinesIteratorBox(bx, by, g_tm.bbox, &g_tm.thing, PIT_CheckLine); // [ZE]: Skip side-effect-free box rejections, while there is a g_tm.thing for PIT_CheckLine to read.
+			P_BlockLinesBatchCell(&linebatch, bx, by, PIT_CheckLine); // [ZE]: was P_BlockLinesIterator(bx, by, PIT_CheckLine)
 		}
 	}
 
@@ -5105,6 +5110,7 @@ void P_CreateSecNodeList(mobj_t *thing, fixed_t x, fixed_t y)
 {
 	INT32 xl, xh, yl, yh, bx, by;
 	msecnode_t *node = sector_list;
+	blocklinesbatch_t linebatch; // [ZE]: The line walk's state.
 	tm_t ptm = g_tm; /* cph - see comment at func end */
 
 	// First, clear out the existing m_thing fields. As each node is
@@ -5138,9 +5144,11 @@ void P_CreateSecNodeList(mobj_t *thing, fixed_t x, fixed_t y)
 
 	BMBOUNDFIX(xl, xh, yl, yh);
 
+	P_BlockLinesBatchStart(&linebatch, g_tm.bbox, NULL); // [ZE]: Skip side-effect-free box rejections.
+
 	for (bx = xl; bx <= xh; bx++)
 		for (by = yl; by <= yh; by++)
-			P_BlockLinesIteratorBox(bx, by, g_tm.bbox, NULL, PIT_GetSectors); // [ZE]: Skip side-effect-free box rejections.
+			P_BlockLinesBatchCell(&linebatch, bx, by, PIT_GetSectors); // [ZE]: was P_BlockLinesIterator(bx, by, PIT_GetSectors)
 
 	// Add the sector of the (x, y) point to sector_list.
 	sector_list = P_AddSecnode(thing->subsector->sector, thing, sector_list);
@@ -5176,6 +5184,7 @@ void P_CreatePrecipSecNodeList(precipmobj_t *thing,fixed_t x,fixed_t y)
 {
 	INT32 xl, xh, yl, yh, bx, by;
 	mprecipsecnode_t *node = precipsector_list;
+	blocklinesbatch_t linebatch; // [ZE]: The line walk's state.
 	tm_t ptm = g_tm; /* cph - see comment at func end */
 
 	// First, clear out the existing m_thing fields. As each node is
@@ -5205,9 +5214,11 @@ void P_CreatePrecipSecNodeList(precipmobj_t *thing,fixed_t x,fixed_t y)
 
 	BMBOUNDFIX(xl, xh, yl, yh);
 
+	P_BlockLinesBatchStart(&linebatch, g_tm.precipbbox, NULL); // [ZE]: Skip side-effect-free box rejections.
+
 	for (bx = xl; bx <= xh; bx++)
 		for (by = yl; by <= yh; by++)
-			P_BlockLinesIteratorBox(bx, by, g_tm.precipbbox, NULL, PIT_GetPrecipSectors); // [ZE]: Skip side-effect-free box rejections.
+			P_BlockLinesBatchCell(&linebatch, bx, by, PIT_GetPrecipSectors); // [ZE]: was P_BlockLinesIterator(bx, by, PIT_GetPrecipSectors)
 
 	// Add the sector of the (x, y) point to sector_list.
 	precipsector_list = P_AddPrecipSecnode(thing->subsector->sector, thing, precipsector_list);
