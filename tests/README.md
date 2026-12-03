@@ -132,6 +132,26 @@ Use the CTest filter under Running to select the cases below by name.
   strict, only the first branch considered, only the second, a bound that sums the two
   distances, and a radius rounded down instead of toward zero) must each be caught.
 
+- **Hypot multiplier:** `hypot_multiplier` compiles the production `FixedHypot` (with the macros and the generated table
+  `t_hypotmul.c` it includes) next to a frozen copy that divides twice (`fixtures/fixed-hypot-baseline.c`), with the
+  engine's own `FixedDiv`, `FixedDiv2`, and sine and arctangent tables. It first recomputes all 2,049 entries from those
+  tables (`ceil(2^79 / d)`, with divisors between 46,340 and 65,536, and the limit of the multiplication path equal to the
+  smallest divisor times 16,384), checks for each that the remainder term is below one for every dividend below 2^47, and
+  runs the multiplier's division against real division for 165 million dividends (boundaries of every divisor, and
+  `q * d` and `q * d + d - 1` for the first 40,000 quotients, for every index). Then it compares both functions on
+  every pair of arguments up to 2,200, on boundary values of `x` for each of the 2,049 slope indexes with the `y`
+  that selects that index (and its neighbors, swapped, and negated), and on 6 million random pairs at all scales, around
+  the limit, and with both signs: about 39 million pairs, none different. Pairs with an argument of exactly
+  `INT32_MIN`, where upstream indexes `tantoangle[]` outside the table, are left out. For them `generate.py` checks the
+  text instead: `FixedHypot` must hand them to `FixedHypotUpstream` before its first `abs` (after an `abs` of
+  `INT32_MIN`, which is undefined, a compiler may assume they can't occur and drop the test), and `FixedHypotUpstream`
+  must be the frozen copy's code, comments and whitespace aside. Six controls (the test removed, commented out, moved
+  after the `abs`, or testing only `x`, and the copy with a changed constant or without its swap) must each be rejected.
+  Eight generated negative controls (the shift one less or one more, the multiplier rounded down, the limit raised to
+  `INT32_MAX` or by one step, an index one bit coarser, the neighboring entry, and a dividend cut to 32 bits) must each
+  be caught.
+  `python3 tools/hypotmul.py > src/t_hypotmul.c` regenerates the table.
+
 - **Blockmap line walks:** `block_lines` compares the production walks and the
   three callback rejection prefixes against a frozen pre-table walk. The
   production walks are the per-cell line table (`P_BuildLineCells`), the batch

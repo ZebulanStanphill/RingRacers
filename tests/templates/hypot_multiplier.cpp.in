@@ -1,0 +1,203 @@
+// Checks FixedHypot's multiplication by a stored reciprocal against a frozen copy of the function that divides
+// (fixtures/fixed-hypot-baseline.c). The production FixedHypot, with its macros and the generated table (t_hypotmul.c), is
+// extracted from m_fixed.c; the engine's FixedDiv, FixedDiv2, and tables (t_fsin.c and t_tan2a.c) are the real ones.
+#include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <unistd.h>
+#include "doomdef.h"
+#include "tables.h"
+#include "m_fixed.h"
+
+// A failing check ends the process with a status and no core dump, like the other tests that run deliberate failures.
+extern "C" void __assert_fail(const char *expr, const char *file, unsigned line, const char *) noexcept
+{
+	std::fflush(stdout);
+	std::fprintf(stderr, "%s:%u: assertion failed: %s\n", file, line, expr);
+	_exit(1);
+}
+
+extern "C" void I_Error(const char *, ...) { std::fprintf(stderr, "I_Error\n"); _exit(1); }
+
+#include "t_fsin.c"
+#include "t_tan2a.c"
+@@FIXED_DIV2@@
+@@REFERENCE@@
+@@VERSIONS@@
+
+typedef fixed_t (*HypotFn)(fixed_t, fixed_t);
+
+struct Variant
+{
+	const char *name;
+	HypotFn hypot;
+};
+
+static void Check(bool ok, const char *what)
+{
+	if (!ok)
+	{
+		std::printf("FAILED: %s\n", what);
+		std::fflush(stdout);
+		_exit(1);
+	}
+}
+
+typedef unsigned __int128 u128;
+
+static fixed_t divisor(unsigned index)
+{
+	return FINESINE((tantoangle[index] + ANGLE_90) >> ANGLETOFINESHIFT);
+}
+
+static std::mt19937_64 rng(3);
+
+// A pair of arguments for which neither is INT32_MIN (upstream indexes tantoangle[] outside the table with that one's
+// negative absolute value, so there is nothing defined to compare there).
+static bool Usable(int64_t x, int64_t y) { return x != INT32_MIN && y != INT32_MIN; }
+
+static unsigned long long compared;
+static unsigned long long mismatches;
+static bool stopAtFirst; // a wrong version is done once it has been caught
+
+static bool Compare(HypotFn candidate, int64_t x, int64_t y)
+{
+	if (!Usable(x, y))
+		return true;
+	++compared;
+	const fixed_t a = OriginalFixedHypot((fixed_t)x, (fixed_t)y);
+	const fixed_t b = candidate((fixed_t)x, (fixed_t)y);
+	if (a != b)
+	{
+		++mismatches;
+		return false;
+	}
+	return true;
+}
+
+// Boundary values of x for a divisor d: around 0, 1, d, 2d, and every power of two, the products of d with powers of two,
+// the limit of the multiplication path (759,234,560), and the largest values.
+static void Boundaries(fixed_t d, std::vector<int64_t> &out)
+{
+	out.clear();
+	auto around = [&](int64_t v) { for (int64_t k = -2; k <= 2; ++k) if (v + k >= 0 && v + k <= INT32_MAX) out.push_back(v + k); };
+	around(0); around(1); around(d); around(2 * (int64_t)d); around(INT32_MAX); around(759234560);
+	around(65536); around((int64_t)d << 14); around(((int64_t)d << 14) - 1); around((int64_t)d * 16383);
+	for (int b = 1; b < 31; ++b) { around((int64_t)1 << b); around(((int64_t)d << b) >> 8); }
+}
+
+static int run_checks(const Variant &v)
+{
+	// Hand-made pairs, and every pair of small arguments.
+	for (int64_t x = 0; x <= 2200 && !(stopAtFirst && mismatches); ++x)
+		for (int64_t y = 0; y <= 2200; ++y)
+			Compare(v.hypot, x, y);
+
+	// For every one of the 2,049 slope indexes: boundary values of x, with y chosen so that FixedDiv(y, x) >> DBITS is that
+	// index, and the y on either side of it.
+	std::vector<int64_t> xs;
+	for (unsigned index = 0; index <= SLOPERANGE && !(stopAtFirst && mismatches); ++index)
+	{
+		Boundaries(divisor(index), xs);
+		for (int64_t x : xs)
+		{
+			if (x == 0) continue;
+			for (int64_t off : {0, 1, 15, 16, 31})
+			{
+				const int64_t y = ((x * (int64_t)(index * 32 + off)) >> 16);
+				for (int64_t dy = -1; dy <= 1; ++dy)
+					if (y + dy >= 0 && y + dy <= x) { Compare(v.hypot, x, y + dy); Compare(v.hypot, y + dy, x); Compare(v.hypot, -x, y + dy); }
+			}
+		}
+	}
+
+	// Random pairs across all scales, in both orders and with both signs, and pairs around the limit.
+	for (int n = 0; n < 6000000 && !(stopAtFirst && mismatches); ++n)
+	{
+		const int bx = 1 + (int)(rng() % 31), by = 1 + (int)(rng() % 31);
+		int64_t x = (int64_t)(rng() & ((1ull << bx) - 1)), y = (int64_t)(rng() & ((1ull << by) - 1));
+		if (x > INT32_MAX) x = INT32_MAX;
+		if (rng() % 4 == 0) x = 759234560 + (int64_t)(rng() % 2001) - 1000;
+		if (rng() % 4 == 0) y = x - (int64_t)(rng() % 70000);
+		if (y < 0) y = -y;
+		Compare(v.hypot, rng() % 2 ? x : -x, rng() % 2 ? y : -y);
+	}
+	return 0;
+}
+
+int main()
+{
+	std::printf("FixedHypot multiplier table\n");
+
+	// The table is exactly what the divisors give: ceil(2^79 / d) for the engine's own tables, with divisors between 46,340 and
+	// 65,536, and the limit of the multiplication path is the smallest divisor times 16,384.
+	fixed_t lowest = INT32_MAX, highest = 0;
+	for (unsigned index = 0; index <= SLOPERANGE; ++index)
+	{
+		const fixed_t d = divisor(index);
+		lowest = std::min(lowest, d);
+		highest = std::max(highest, d);
+		const u128 want = (((u128)1 << 79) + (u128)d - 1) / (u128)d;
+		Check(want < ((u128)1 << 64) && prod_hypotmultiplier[index] == (uint64_t)want, "the table holds ceil(2^79 / d) for every slope index");
+		// For this multiplier the division is exact for every dividend below 2^47 (the remainder term is below one).
+		const u128 mul = want;
+		const u128 e = mul * (u128)d - ((u128)1 << 79);
+		Check(e < (u128)d && ((u128)1 << 47) * e < ((u128)1 << 79), "the multiplier's error is below the divisor and the product stays below 2^79");
+	}
+	Check(lowest == 46340 && highest == 65536, "the divisors lie between 46,340 and 65,536");
+	Check(prod_fastlimit == (int64_t)lowest * 16384, "the limit of the multiplication path is the smallest divisor times 16,384");
+	std::printf("  2,049 table entries, divisors %d to %d\n", lowest, highest);
+
+	// The core division by itself, from the stored multiplier: for every index, dividends around every multiple of d that matters.
+	unsigned long long divisions = 0;
+	for (unsigned index = 0; index <= SLOPERANGE; ++index)
+	{
+		const uint64_t d = (uint64_t)divisor(index);
+		std::vector<int64_t> xs;
+		Boundaries((fixed_t)d, xs);
+		for (int64_t x : xs)
+			for (int64_t k : {-1, 0, 1})
+			{
+				if (x + k < 1 || x + k >= 759234560) continue;
+				const uint64_t n = (uint64_t)(x + k) << 16;
+				const uint64_t viaMultiplier = (uint64_t)(((u128)n * prod_hypotmultiplier[index]) >> 64) >> 15;
+				Check(viaMultiplier == n / d, "the multiplier divides exactly at the boundaries");
+				++divisions;
+			}
+		// And every dividend that is a multiple of d or one less, over the range where the quotient is small.
+		for (uint64_t q = 1; q < 40000; ++q)
+			for (uint64_t k : {(uint64_t)0, d - 1})
+			{
+				const uint64_t n = q * d + k;
+				if (n >= ((uint64_t)1 << 47)) break;
+				Check((uint64_t)(((u128)n * prod_hypotmultiplier[index]) >> 64) >> 15 == n / d, "the multiplier divides exactly at multiples of d");
+				++divisions;
+			}
+	}
+	std::printf("  %llu divisions by multiplier checked against division\n", divisions);
+
+	static const Variant variants[] = {
+@@VARIANT_LIST@@
+	};
+	compared = mismatches = 0;
+	run_checks(variants[0]);
+	std::printf("  production: %llu pairs, %llu differences\n", compared, mismatches);
+	Check(mismatches == 0, "the production FixedHypot returns what the frozen copy returns");
+	Check(compared > 10000000, "enough pairs were compared");
+
+	// Negative controls: each wrong version must differ from the frozen copy for some pair.
+	for (size_t m = 1; m < sizeof variants / sizeof variants[0]; ++m)
+	{
+		compared = mismatches = 0;
+		stopAtFirst = true;
+		run_checks(variants[m]);
+		std::printf("  negative control %s: %s\n", variants[m].name, mismatches ? "caught" : "NOT CAUGHT");
+		Check(mismatches != 0, "a deliberately wrong FixedHypot is caught");
+	}
+	std::printf("ok\n");
+	return 0;
+}
