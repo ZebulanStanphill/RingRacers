@@ -514,6 +514,13 @@ static int rotationCases() {
             rollgeometry_t g{};
             RotatedPatch_Geometry(&g,source,angle,xpivot,ypivot,flip);
             assert(cachedGeometry->width==g.width && cachedGeometry->height==g.height);
+            // Prove RotatedPatch_Geometry never reads patch pixel data.
+            patch_t noPixels = *source;
+            noPixels.columnofs = nullptr;
+            noPixels.columns = nullptr;
+            rollgeometry_t npg{};
+            RotatedPatch_Geometry(&npg,&noPixels,angle,xpivot,ypivot,flip);
+            assert(memcmp(&npg,&g,sizeof(g))==0);
             Patch_CreateGL(source);
             gl_vissprite_t shaderVis{}; shaderVis.gpatch=source; shaderVis.rollgeometry=&g;
             FSurfaceInfo shaderSurf{}; HWR_RollSurface(&shaderSurf,&shaderVis);

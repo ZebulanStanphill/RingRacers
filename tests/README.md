@@ -412,8 +412,9 @@ Use the CTest filter under Running to select the cases below by name.
   helper and the extracted HLSL integer `RollSource` function. For all angles
   1–71, both horizontal flips, asymmetric patches with holes, transparent
   patches, and default/frame/default-slot pivots, compare canvas crop, dimensions,
-  offsets and pixels against production CPU rotation (itself checked against the
-  vanilla fixture). Check cache hits and zone owner clearing, and pixel-unit UVs
+  offsets, and pixels against production CPU rotation (itself checked against the
+  vanilla fixture), and verify that `RotatedPatch_Geometry` produces identical
+  results with null column pointers (reading no pixel data). Check cache hits and zone owner clearing, and pixel-unit UVs
   and padded base-texture texel scales. No rotated bitmap is needed by this path.
   The geometry array costs 9 KiB per used sprite viewing-angle slot and uses
   `PU_ROLL_GEOMETRY` (a level tag) with a zone owner pointer. Both level

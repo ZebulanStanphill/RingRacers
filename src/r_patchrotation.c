@@ -326,12 +326,17 @@ static void *RotatedPatch_Sample(patch_t *patch, INT32 dx, INT32 dy,
 #if defined(HAVE_VIBERANT) && defined(HWRENDER)
 UINT32 hwr_roll_shader, hwr_roll_cpu, hwr_roll_geometry;
 
+// [ZE]: Compute shader-rolled sprite dimensions and transform without scanning pixels.
+// RotatedPatch_DoRotation's crop guard `(unsigned)((maxx - minx) * (maxy - miny)) > size`
+// (where size = cw * ch, with w * h fallback only when cw * ch == 0) is unreachable for
+// every patch Patch_GetRollGeometry admits (1 <= w, h <= 1024 -> 2 <= cw, ch <= 2898):
+// any hit gives 0 <= maxx - minx < cw and 0 <= maxy - miny < ch, and zero hits gives
+// (-cw) * (-ch) == cw * ch == size, so cropx/cropy are always 0 and output size is cw x ch.
 void RotatedPatch_Geometry(rollgeometry_t *out, patch_t *patch,
 	INT32 angle, INT32 xpivot, INT32 ypivot, boolean flip)
 {
 	INT32 w = patch->width, h = patch->height, left = patch->leftoffset;
-	INT32 cw, ch, dx, dy, minx, miny, maxx = 0, maxy = 0;
-	size_t size;
+	INT32 cw, ch;
 	patchrotation_t *t = &out->transform;
 	memset(out, 0, sizeof(*out));
 	t->ca = rollcosang[angle]; t->sa = rollsinang[angle];
@@ -339,30 +344,9 @@ void RotatedPatch_Geometry(rollgeometry_t *out, patch_t *patch,
 	RotatedPatch_CalculateDimensions(w, h, t->ca, t->sa, &cw, &ch);
 	t->xcenter = xpivot * FRACUNIT; t->ycenter = ypivot * FRACUNIT;
 	if (xpivot != w/2 || ypivot != h/2) { cw *= 2; ch *= 2; }
-	minx = cw; miny = ch;
-	size = cw * ch;
-	if (!size) size = w * h;
-	for (dy = 0; dy < ch; ++dy) for (dx = 0; dx < cw; ++dx)
-	{
-		if (RotatedPatch_Sample(patch, dx, dy, cw, ch, t->ca, t->sa,
-			t->xcenter, t->ycenter, flip ? PICFLAGS_XFLIP : 0))
-		{
-			if (dx < minx) minx = dx;
-			if (dy < miny) miny = dy;
-			if (dx > maxx) maxx = dx;
-			if (dy > maxy) maxy = dy;
-		}
-	}
 	out->leftoffset = cw/2 + left - xpivot;
 	out->topoffset = ch/2 + patch->topoffset - ypivot;
-	out->width = maxx - minx; out->height = maxy - miny;
-	// Preserve DoRotation's historical comparison, including empty patches.
-	if ((unsigned)(out->width * out->height) > size)
-	{
-		t->cropx = minx; t->cropy = miny;
-		out->leftoffset -= minx; out->topoffset -= miny;
-	}
-	else { out->width = cw; out->height = ch; }
+	out->width = cw; out->height = ch;
 	t->width = w; t->height = h; t->canvaswidth = cw; t->canvasheight = ch;
 	t->flip = flip; t->valid = true;
 	++hwr_roll_geometry;
