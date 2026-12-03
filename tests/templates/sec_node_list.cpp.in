@@ -1,0 +1,525 @@
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <random>
+#include <string>
+#include <vector>
+#include "doomdef.h"
+#include "m_bbox.h"
+
+#undef PARANOIA
+
+@@TYPES@@
+@@BLOCKMAP_MACROS@@
+
+// The sector list builders and everything they call, from the production sources, on stand-ins for the level.
+// A node's thing and a mover's references are what the game keeps; the rest is what the walk reads.
+struct sector_t;
+struct msecnode_t;
+struct mprecipsecnode_t;
+struct subsector_t;
+struct mobj_t;
+struct precipmobj_t;
+
+struct line_t
+{
+	void *polyobj;
+	sector_t *frontsector, *backsector;
+	fixed_t box[4];
+	int side; // What P_BoxOnLineSide says: -1 is "crosses".
+	int id;
+};
+
+struct msecnode_t
+{
+	sector_t *m_sector;
+	mobj_t *m_thing;
+	msecnode_t *m_sectorlist_prev, *m_sectorlist_next, *m_thinglist_prev, *m_thinglist_next;
+	boolean visited;
+};
+
+struct mprecipsecnode_t
+{
+	sector_t *m_sector;
+	precipmobj_t *m_thing;
+	mprecipsecnode_t *m_sectorlist_prev, *m_sectorlist_next, *m_thinglist_prev, *m_thinglist_next;
+	boolean visited;
+};
+
+struct sector_t
+{
+	msecnode_t *touching_thinglist;
+	mprecipsecnode_t *touching_preciplist;
+	int id;
+};
+
+struct subsector_t
+{
+	sector_t *sector;
+};
+
+struct mobj_t
+{
+	struct { int references; } thinker;
+	fixed_t radius;
+	INT32 flags;
+	subsector_t *subsector;
+	bool removed;
+	int id;
+};
+
+struct precipmobj_t
+{
+	subsector_t *subsector;
+	int id;
+};
+
+// The same fields as the game's tm_t, with the pointers the builders never touch kept as plain addresses.
+struct tm_t
+{
+	mobj_t *thing;
+	fixed_t x, y;
+	fixed_t bbox[4];
+	INT32 flags;
+	precipmobj_t *precipthing;
+	fixed_t precipbbox[4];
+	boolean floatok;
+	fixed_t floorz, ceilingz;
+	fixed_t dropoffz, drpoffceilz;
+	mobj_t *floorthing;
+	mobj_t *hitthing;
+	void *floorrover, *ceilingrover;
+	void *floorslope, *ceilingslope;
+	INT32 floorpic, ceilingpic;
+	fixed_t floorstep, ceilingstep;
+	line_t *ceilingline;
+	boolean blocking;
+	boolean sweep;
+	fixed_t maxstep;
+};
+
+static tm_t g_tm;
+static msecnode_t *sector_list;
+static mprecipsecnode_t *precipsector_list;
+static INT32 validcount;
+static fixed_t bmaporgx, bmaporgy;
+static constexpr INT32 bmapwidth = 3, bmapheight = 3;
+
+static constexpr size_t NumSectors = 7, NumLines = 28, NumThings = 9, NumPrecips = 5;
+static std::array<sector_t, NumSectors> sectors;
+static std::array<subsector_t, NumSectors> subsectors;
+static std::array<line_t, NumLines> levelLines;
+static std::array<mobj_t, NumThings> things;
+static std::array<precipmobj_t, NumPrecips> precips;
+static std::array<std::vector<int>, bmapwidth * bmapheight> cells;
+static std::array<INT32, NumLines> lineStamp;
+
+// What the engine's pool allocator hands out.
+struct PoolMemory
+{
+	void *p;
+	template<class T> operator T *() const { return static_cast<T *>(p); }
+};
+static PoolMemory Z_LevelPoolCalloc(size_t size) { return {std::calloc(1, size)}; }
+static void Z_LevelPoolFree(void *p, size_t) { std::free(p); }
+
+static bool P_MobjWasRemoved(const mobj_t *thing)
+{
+	return !thing || thing->removed;
+}
+
+static const fixed_t *P_LineBox(const line_t *ld) { return ld->box; }
+
+// What the walks passed to P_BoxOnLineSide, with the lines, in order. Equal runs pass equal boxes.
+static std::vector<long long> trace;
+static int P_BoxOnLineSide(const fixed_t *bbox, const line_t *ld)
+{
+	trace.push_back(1000000 + ld->id);
+	for (int i = 0; i < 4; ++i)
+		trace.push_back(bbox[i]);
+	return ld->side;
+}
+
+// The blockmap walk is the one block_lines tests; here a cell lists its lines and a stamp keeps a line from a second visit.
+static boolean P_BlockLinesIteratorBox(INT32 x, INT32 y, const fixed_t *bbox, mobj_t *const *mover,
+	BlockItReturn_t (*func)(line_t *))
+{
+	(void)bbox;
+	(void)mover;
+	trace.push_back(2000000 + x * 100 + y);
+	if (x < 0 || y < 0 || x >= bmapwidth || y >= bmapheight)
+		return true;
+	for (int index : cells[static_cast<size_t>(y * bmapwidth + x)])
+	{
+		if (lineStamp[static_cast<size_t>(index)] == validcount)
+			continue;
+		lineStamp[static_cast<size_t>(index)] = validcount;
+		const BlockItReturn_t ret = func(&levelLines[static_cast<size_t>(index)]);
+		if (ret == BMIT_ABORT)
+			return false;
+		if (ret == BMIT_STOP)
+			return true;
+	}
+	return true;
+}
+
+#define P_SetTarget P_SetTarget2
+@@SET_TARGET@@
+@@STATE@@
+@@CLEAR@@
+@@NODES@@
+@@CALLBACKS@@
+@@BUILDERS@@
+
+@@REFERENCE@@
+
+// Variants of the production text with one piece broken each, which the comparison must catch.
+@@CONTROLS@@
+
+// Pointers become small numbers, so two runs' states compare although their nodes sit at different addresses.
+static long long Id(const mobj_t *m) { return m ? m->id : -1; }
+static long long Id(const precipmobj_t *m) { return m ? 100 + m->id : -1; }
+static long long Id(const line_t *l) { return l ? l->id : -1; }
+static long long Id(const sector_t *s) { return s ? s->id : -1; }
+
+using State = std::vector<long long>;
+
+static void Push(State &s, const tm_t &tm)
+{
+	s.push_back(Id(tm.thing));
+	s.push_back(tm.x);
+	s.push_back(tm.y);
+	for (fixed_t v : tm.bbox)
+		s.push_back(v);
+	s.push_back(tm.flags);
+	s.push_back(Id(tm.precipthing));
+	for (fixed_t v : tm.precipbbox)
+		s.push_back(v);
+	s.push_back(tm.floatok);
+	for (fixed_t v : {tm.floorz, tm.ceilingz, tm.dropoffz, tm.drpoffceilz})
+		s.push_back(v);
+	s.push_back(Id(tm.floorthing));
+	s.push_back(Id(tm.hitthing));
+	s.push_back(reinterpret_cast<std::uintptr_t>(tm.floorrover) + reinterpret_cast<std::uintptr_t>(tm.ceilingrover)
+		+ reinterpret_cast<std::uintptr_t>(tm.floorslope) + reinterpret_cast<std::uintptr_t>(tm.ceilingslope));
+	for (fixed_t v : {tm.floorpic, tm.ceilingpic, tm.floorstep, tm.ceilingstep})
+		s.push_back(v);
+	s.push_back(Id(tm.ceilingline));
+	s.push_back(tm.blocking);
+	s.push_back(tm.sweep);
+	s.push_back(tm.maxstep);
+}
+
+template<class Node>
+static void PushChain(State &s, Node *head, bool bySector)
+{
+	s.push_back(-7);
+	Node *prev = nullptr;
+	for (Node *n = head; n; n = bySector ? n->m_sectorlist_next : n->m_thinglist_next)
+	{
+		assert((bySector ? n->m_sectorlist_prev : n->m_thinglist_prev) == prev);
+		s.push_back(Id(n->m_sector));
+		s.push_back(Id(n->m_thing));
+		s.push_back(n->visited);
+		prev = n;
+	}
+}
+
+static State Snapshot()
+{
+	State s;
+	Push(s, g_tm);
+	for (const mobj_t &t : things)
+	{
+		s.push_back(t.thinker.references);
+		s.push_back(t.removed);
+	}
+	for (sector_t &sec : sectors)
+	{
+		PushChain(s, sec.touching_thinglist, false);
+		PushChain(s, sec.touching_preciplist, false);
+	}
+	PushChain(s, sector_list, true);
+	PushChain(s, precipsector_list, true);
+	s.push_back(validcount);
+	return s;
+}
+
+static void FreeNodes()
+{
+	for (sector_t &sec : sectors)
+	{
+		while (msecnode_t *n = sec.touching_thinglist)
+		{
+			sec.touching_thinglist = n->m_thinglist_next;
+			std::free(n);
+		}
+		while (mprecipsecnode_t *n = sec.touching_preciplist)
+		{
+			sec.touching_preciplist = n->m_thinglist_next;
+			std::free(n);
+		}
+	}
+	sector_list = nullptr;
+	precipsector_list = nullptr;
+}
+
+// One scene: a level, some nodes left by earlier builds (this thing's and another's), a g_tm as a collision callback may
+// leave it (with pointers to things, removed ones among them), and then a few builds, between which a script may remove things.
+struct Step
+{
+	bool precip;
+	size_t thing;
+	fixed_t x, y;
+	int remove; // A thing a script removes before the build, or -1.
+};
+
+struct Scene
+{
+	unsigned seed;
+	std::vector<Step> steps;
+	std::vector<size_t> keep, foreign, precipKeep, precipForeign;
+};
+
+static constexpr fixed_t Unit = FRACUNIT;
+
+static Scene MakeScene(unsigned seed)
+{
+	std::mt19937 rng(seed * 2654435761u + 12345u);
+	Scene s;
+	s.seed = seed;
+	const size_t steps = 1 + rng() % 4;
+	for (size_t i = 0; i < steps; ++i)
+	{
+		Step st;
+		st.precip = rng() % 4 == 0;
+		st.thing = rng() % (st.precip ? NumPrecips : NumThings);
+		st.x = (static_cast<fixed_t>(rng() % 520) - 60) * Unit + static_cast<fixed_t>(rng() % 3) * (Unit / 2);
+		st.y = (static_cast<fixed_t>(rng() % 520) - 60) * Unit + static_cast<fixed_t>(rng() % 3) * (Unit / 2);
+		st.remove = rng() % 3 == 0 ? static_cast<int>(rng() % NumThings) : -1;
+		s.steps.push_back(st);
+	}
+	for (size_t i = 0; i < NumSectors; ++i)
+	{
+		if (rng() % 3 == 0)
+			s.keep.push_back(i);
+		if (rng() % 3 == 0)
+			s.foreign.push_back(i);
+		if (rng() % 3 == 0)
+			s.precipKeep.push_back(i);
+		if (rng() % 3 == 0)
+			s.precipForeign.push_back(i);
+	}
+	std::shuffle(s.keep.begin(), s.keep.end(), rng);
+	std::shuffle(s.foreign.begin(), s.foreign.end(), rng);
+	return s;
+}
+
+static void Build(const Scene &scene)
+{
+	std::mt19937 rng(scene.seed * 40503u + 7u);
+	FreeNodes();
+	trace.clear();
+	std::memset(&g_tm, 0, sizeof g_tm);
+	for (size_t i = 0; i < NumSectors; ++i)
+	{
+		sectors[i] = {nullptr, nullptr, static_cast<int>(i)};
+		subsectors[i].sector = &sectors[i];
+	}
+	for (size_t i = 0; i < NumThings; ++i)
+	{
+		things[i] = {{static_cast<int>(rng() % 3)}, static_cast<fixed_t>(1 + rng() % 40) * Unit, static_cast<INT32>(rng()),
+			&subsectors[rng() % NumSectors], rng() % 9 == 0, static_cast<int>(i)};
+	}
+	for (size_t i = 0; i < NumPrecips; ++i)
+		precips[i] = {&subsectors[rng() % NumSectors], static_cast<int>(i)};
+	for (auto &cell : cells)
+		cell.clear();
+	for (size_t i = 0; i < NumLines; ++i)
+	{
+		line_t &ld = levelLines[i];
+		const fixed_t x0 = (static_cast<fixed_t>(rng() % 400) - 20) * Unit, y0 = (static_cast<fixed_t>(rng() % 400) - 20) * Unit;
+		const fixed_t w = static_cast<fixed_t>(rng() % 90) * Unit, h = static_cast<fixed_t>(rng() % 90) * Unit;
+		ld.box[BOXLEFT] = x0;
+		ld.box[BOXRIGHT] = x0 + w;
+		ld.box[BOXBOTTOM] = y0;
+		ld.box[BOXTOP] = y0 + h;
+		ld.polyobj = rng() % 6 == 0 ? &ld : nullptr;
+		ld.frontsector = &sectors[rng() % NumSectors];
+		ld.backsector = rng() % 4 == 0 ? nullptr : &sectors[rng() % NumSectors];
+		ld.side = rng() % 5 == 0 ? static_cast<int>(rng() % 2) : -1;
+		ld.id = static_cast<int>(i);
+		lineStamp[i] = 0;
+		for (auto &cell : cells)
+			if (rng() % 3 == 0)
+				cell.push_back(static_cast<int>(i));
+	}
+	validcount = static_cast<INT32>(rng() % 50);
+	bmaporgx = 0;
+	bmaporgy = 0;
+
+	// Nodes left by earlier builds. A foreign thing's nodes share each sector's thread.
+	msecnode_t *foreignList = nullptr;
+	mprecipsecnode_t *foreignPrecip = nullptr;
+	size_t k = 0, f = 0;
+	while (k < scene.keep.size() || f < scene.foreign.size())
+	{
+		if (f >= scene.foreign.size() || (k < scene.keep.size() && rng() % 2))
+		{
+			sector_list = P_AddSecnode(&sectors[scene.keep[k]], &things[rng() % NumThings], sector_list);
+			++k;
+		}
+		else
+		{
+			foreignList = P_AddSecnode(&sectors[scene.foreign[f]], &things[rng() % NumThings], foreignList);
+			++f;
+		}
+	}
+	for (size_t i : scene.precipKeep)
+		precipsector_list = P_AddPrecipSecnode(&sectors[i], &precips[rng() % NumPrecips], precipsector_list);
+	for (size_t i : scene.precipForeign)
+		foreignPrecip = P_AddPrecipSecnode(&sectors[i], &precips[rng() % NumPrecips], foreignPrecip);
+	for (msecnode_t *n = sector_list; n; n = n->m_sectorlist_next)
+		n->visited = rng() % 2;
+
+	// g_tm as an earlier collision callback left it: its own values, and pointers it holds references to.
+	g_tm.x = static_cast<fixed_t>(rng());
+	g_tm.y = static_cast<fixed_t>(rng());
+	for (fixed_t &v : g_tm.bbox)
+		v = static_cast<fixed_t>(rng());
+	for (fixed_t &v : g_tm.precipbbox)
+		v = static_cast<fixed_t>(rng());
+	g_tm.flags = static_cast<INT32>(rng());
+	g_tm.floatok = rng() % 2;
+	g_tm.blocking = rng() % 2;
+	g_tm.sweep = rng() % 2;
+	g_tm.floorz = static_cast<fixed_t>(rng());
+	g_tm.ceilingz = static_cast<fixed_t>(rng());
+	g_tm.dropoffz = static_cast<fixed_t>(rng());
+	g_tm.drpoffceilz = static_cast<fixed_t>(rng());
+	g_tm.floorpic = static_cast<INT32>(rng());
+	g_tm.ceilingpic = static_cast<INT32>(rng());
+	g_tm.floorstep = static_cast<fixed_t>(rng());
+	g_tm.ceilingstep = static_cast<fixed_t>(rng());
+	g_tm.maxstep = static_cast<fixed_t>(rng());
+	g_tm.floorrover = rng() % 2 ? &g_tm : nullptr;
+	g_tm.ceilingrover = rng() % 2 ? &sectors : nullptr;
+	g_tm.floorslope = rng() % 2 ? &things : nullptr;
+	g_tm.ceilingslope = rng() % 2 ? &lineStamp : nullptr;
+	g_tm.ceilingline = rng() % 2 ? &levelLines[rng() % NumLines] : nullptr;
+	g_tm.precipthing = rng() % 2 ? &precips[rng() % NumPrecips] : nullptr;
+	for (mobj_t **slot : {&g_tm.thing, &g_tm.floorthing, &g_tm.hitthing})
+		if (rng() % 3)
+			P_SetTarget(slot, &things[rng() % NumThings]);
+	if (!(rng() % 3) && !scene.steps.empty())
+		P_SetTarget(&g_tm.thing, &things[scene.steps[0].thing % NumThings]);
+	// Foreign nodes stay linked in the sector threads; they are freed with the rest.
+	(void)foreignList;
+	(void)foreignPrecip;
+}
+
+struct Candidate
+{
+	const char *name;
+	void (*create)(mobj_t *, fixed_t, fixed_t);
+	void (*createPrecip)(precipmobj_t *, fixed_t, fixed_t);
+};
+
+struct Run
+{
+	State state;
+	std::vector<long long> trace;
+	size_t cleared = 0, deleted = 0, kept = 0;
+};
+
+static Run Execute(const Scene &scene, const Candidate &impl)
+{
+	Build(scene);
+	Run run;
+	for (const Step &step : scene.steps)
+	{
+		if (step.remove >= 0)
+			things[static_cast<size_t>(step.remove)].removed = true;
+		const mobj_t *thingBefore = g_tm.thing;
+		const mobj_t *floorBefore = g_tm.floorthing;
+		const mobj_t *hitBefore = g_tm.hitthing;
+		size_t nodesBefore = 0;
+		for (sector_t &sec : sectors)
+			for (msecnode_t *n = sec.touching_thinglist; n; n = n->m_thinglist_next)
+				++nodesBefore;
+		if (step.precip)
+			impl.createPrecip(&precips[step.thing], step.x, step.y);
+		else
+			impl.create(&things[step.thing], step.x, step.y);
+		run.cleared += (thingBefore && !g_tm.thing) + (floorBefore && !g_tm.floorthing) + (hitBefore && !g_tm.hitthing);
+		size_t nodesAfter = 0;
+		for (sector_t &sec : sectors)
+			for (msecnode_t *n = sec.touching_thinglist; n; n = n->m_thinglist_next)
+				++nodesAfter;
+		run.deleted += nodesAfter < nodesBefore;
+		run.kept += sector_list != nullptr;
+		const State after = Snapshot();
+		run.state.insert(run.state.end(), after.begin(), after.end());
+		run.state.push_back(-99);
+	}
+	run.trace = trace;
+	FreeNodes();
+	return run;
+}
+
+static void CreateReference(mobj_t *t, fixed_t x, fixed_t y) { ReferenceCreateSecNodeList(t, x, y); }
+static void CreatePrecipReference(precipmobj_t *t, fixed_t x, fixed_t y) { ReferenceCreatePrecipSecNodeList(t, x, y); }
+static void CreateProduction(mobj_t *t, fixed_t x, fixed_t y) { P_CreateSecNodeList(t, x, y); }
+static void CreatePrecipProduction(precipmobj_t *t, fixed_t x, fixed_t y) { P_CreatePrecipSecNodeList(t, x, y); }
+
+static const Candidate reference{"frozen", CreateReference, CreatePrecipReference};
+static const Candidate production{"production", CreateProduction, CreatePrecipProduction};
+
+@@CONTROL_TABLE@@
+
+int main()
+{
+	constexpr unsigned Cases = 8000;
+	std::vector<unsigned> detected(controls.size());
+	size_t cleared = 0, deleted = 0, kept = 0, builds = 0, walked = 0;
+	for (unsigned i = 0; i < Cases; ++i)
+	{
+		const Scene scene = MakeScene(i);
+		const Run expected = Execute(scene, reference);
+		const Run actual = Execute(scene, production);
+		if (actual.state != expected.state || actual.trace != expected.trace)
+		{
+			std::fprintf(stderr, "Scene %u: the sector list builders disagree with frozen code (state %s, calls %s).\n", i,
+				actual.state == expected.state ? "equal" : "differs", actual.trace == expected.trace ? "equal" : "differs");
+			std::abort();
+		}
+		cleared += expected.cleared;
+		deleted += expected.deleted;
+		kept += expected.kept;
+		builds += scene.steps.size();
+		walked += expected.trace.size();
+		for (size_t c = 0; c < controls.size(); ++c)
+		{
+			const Run broken = Execute(scene, controls[c].impl);
+			detected[c] += broken.state != expected.state || broken.trace != expected.trace;
+		}
+	}
+	for (size_t c = 0; c < controls.size(); ++c)
+	{
+		if (!detected[c])
+		{
+			std::fprintf(stderr, "Negative control not detected: %s.\n", controls[c].name);
+			std::abort();
+		}
+		std::printf("Control (%s): comparison failed on %u scenes.\n", controls[c].name, detected[c]);
+	}
+	// The scenes must exercise what the controls rely on: removed pointers cleared, nodes dropped, lists left.
+	assert(cleared > 0 && deleted > 0 && kept > 0 && walked > 0);
+	std::printf("%u seeded scenes, %zu builds, %zu removed g_tm pointers cleared, %zu builds that dropped nodes, "
+		"all identical to frozen code in g_tm, lists, references, and calls.\n", Cases, builds, cleared, deleted);
+}

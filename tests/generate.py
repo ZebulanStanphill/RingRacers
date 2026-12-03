@@ -8,7 +8,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from source import Source
+from source import Source, syntax
 from title_fixture import generate_fixture
 from title_replay import generate_title
 
@@ -152,6 +152,84 @@ def generate_waypoint_memo(engine, templates, output):
     }, output / "waypoint_memo.cpp")
 
 
+def generate_sec_node_list(engine, templates, output, game_map):
+    """P_CreateSecNodeList and P_CreatePrecipSecNodeList against the frozen code that saved and restored g_tm.
+
+    The builders keep their query box and thing in file statics and leave g_tm alone, except for what upstream's restore
+    did to its mobj pointers: drop each removed one. Each piece of that is broken once as a negative control."""
+    state = game_map.section("static fixed_t secnode_bbox[4];", "\n// [ZE]: What P_RestoreTMStruct did")
+    clear = game_map.function("P_ClearRemovedTMThings")
+    create = game_map.function("P_CreateSecNodeList")
+    precip = game_map.function("P_CreatePrecipSecNodeList")
+    clear_call = "P_ClearRemovedTMThings();"
+    for text in (create, precip):
+        if text.count(clear_call) != 1:
+            raise ValueError("A sector list builder no longer ends with " + clear_call)
+        if re.search(r"\bptm\b", syntax(text)) or "P_RestoreTMStruct" in syntax(text):
+            raise ValueError("A sector list builder saves or restores g_tm again")
+    def checks(name):
+        pattern = rf"\tif \(g_tm\.{name} && P_MobjWasRemoved\(g_tm\.{name}\) == true\)\n\t{{\n\t\tP_SetTarget\(&g_tm\.{name}, NULL\);\n\t}}\n\n?"
+        if len(re.findall(pattern, clear)) != 1:
+            raise ValueError(f"P_ClearRemovedTMThings has no single check of g_tm.{name}")
+        return pattern
+    controls = []  # (label, create replacements, precip replacements, clear pattern removed)
+    for name in ("thing", "floorthing", "hitthing"):
+        controls.append((f"no check of a removed g_tm.{name}", [], [], checks(name)))
+    controls += [
+        ("g_tm.thing set and left", [("\tsecnode_thing = thing;", "\tP_SetTarget(&g_tm.thing, thing);\n\tsecnode_thing = thing;")], [], None),
+        ("g_tm.bbox left behind", [("\tsecnode_bbox[BOXTOP] = y + thing->radius;",
+            "\tg_tm.bbox[BOXTOP] = secnode_bbox[BOXTOP] = y + thing->radius;")], [], None),
+        ("g_tm.x left behind", [("\tsecnode_thing = thing;", "\tg_tm.x = x;\n\tsecnode_thing = thing;")], [], None),
+        ("g_tm.precipthing left behind", [], [("\tsecnode_precipthing = thing;",
+            "\tg_tm.precipthing = secnode_precipthing = thing;")], None),
+        ("box a unit too small", [("secnode_bbox[BOXTOP] = y + thing->radius;", "secnode_bbox[BOXTOP] = y + thing->radius - FRACUNIT;")], [], None),
+        ("precip box a unit too small", [], [("secnode_precipbbox[BOXRIGHT] = x + 2*FRACUNIT;",
+            "secnode_precipbbox[BOXRIGHT] = x + FRACUNIT;")], None),
+        ("lines revisited without a new stamp", [("\tvalidcount++; // used to make sure we only process a line once\n", "")], [], None),
+    ]
+    code = []
+    table = ["struct Control\n{\n\tconst char *name;\n\tCandidate impl;\n};\n", "static const std::vector<Control> controls{"]
+    for index, (label, create_edits, precip_edits, removed) in enumerate(controls):
+        prefix = f"Control{index}"
+        helper = clear_call
+        if removed:
+            variant = re.sub(removed, "", clear.replace("P_ClearRemovedTMThings", prefix + "Clear"))
+            if variant == clear.replace("P_ClearRemovedTMThings", prefix + "Clear"):
+                raise ValueError("Could not remove a check for control " + label)
+            code.append(variant)
+            helper = prefix + "Clear();"
+        names = []
+        for original, name, edits in ((create, "Create", create_edits), (precip, "CreatePrecip", precip_edits)):
+            if not removed and not edits:
+                names.append("CreatePrecipProduction" if name == "CreatePrecip" else "CreateProduction")
+                continue
+            text = original.replace("P_CreatePrecipSecNodeList", prefix + "CreatePrecip").replace(
+                "P_CreateSecNodeList", prefix + "Create").replace(clear_call, helper)
+            for old, new in edits:
+                if text.count(old) != 1:
+                    raise ValueError(f"Could not inject the sector list negative control {label!r}: {old!r}")
+                text = text.replace(old, new)
+            code.append(text)
+            names.append(prefix + name)
+        table.append(f'\t{{"{label}", {{"{label}", {names[0]}, {names[1]}}}}},')
+    table.append("};")
+    render(templates / "sec_node_list.cpp.in", {
+        "TYPES": Source(engine / "src/p_maputl.h").enum("BlockItReturn_t"),
+        "BLOCKMAP_MACROS": Source(engine / "src/p_local.h").section("#define MAPBLOCKUNITS 128", "\n// MAXRADIUS"),
+        "SET_TARGET": Source(engine / "src/p_tick.c").function("P_SetTarget2"),
+        "STATE": state,
+        "CLEAR": clear,
+        "NODES": "".join(game_map.function(name) for name in (
+            "P_GetSecnode", "P_GetPrecipSecnode", "P_PutSecnode", "P_PutPrecipSecnode", "P_AddSecnode", "P_AddPrecipSecnode",
+            "P_DelSecnode", "P_DelPrecipSecnode")),
+        "CALLBACKS": game_map.function("PIT_GetSectors") + game_map.function("PIT_GetPrecipSectors"),
+        "BUILDERS": create + precip,
+        "REFERENCE": (templates.parent / "fixtures/secnode-baseline.c").read_text(encoding="utf-8"),
+        "CONTROLS": "\n".join(code),
+        "CONTROL_TABLE": "\n".join(table),
+    }, output / "sec_node_list.cpp")
+
+
 def generate(engine, output):
     output.mkdir(parents=True, exist_ok=True)
     templates = Path(__file__).parent / "templates"
@@ -254,10 +332,11 @@ def generate(engine, output):
             .replace("P_BlockLinesIteratorBox", "UnguardedBoxWalk"),
     }
     # The test supplies its own query box and mover, so it can't see what the game's three walks pass. Each must
-    # pass the box its callback tests, and only PIT_CheckLine, which reads through g_tm.thing first, a mover.
+    # pass the box its callback tests (the sector list builders keep theirs in secnode_bbox and secnode_precipbbox, not
+    # g_tm), and only PIT_CheckLine, which reads through g_tm.thing first, a mover.
     for call in ("P_BlockLinesIteratorBox(bx, by, g_tm.bbox, &g_tm.thing, PIT_CheckLine);",
-                 "P_BlockLinesIteratorBox(bx, by, g_tm.bbox, NULL, PIT_GetSectors);",
-                 "P_BlockLinesIteratorBox(bx, by, g_tm.precipbbox, NULL, PIT_GetPrecipSectors);"):
+                 "P_BlockLinesIteratorBox(bx, by, secnode_bbox, NULL, PIT_GetSectors);",
+                 "P_BlockLinesIteratorBox(bx, by, secnode_precipbbox, NULL, PIT_GetPrecipSectors);"):
         if game_map.text.count(call) != 1:
             raise ValueError("p_map.c no longer has exactly one call: " + call)
     if game_map.text.count("P_BlockLinesIteratorBox(") != 3:
@@ -276,6 +355,7 @@ def generate(engine, output):
             prefix += "\n\t(void)thingtop;\n\t(void)open;"
         block_lines[callback.upper()] = prefix + "\n\treturn Record(ld);\n}\n"
     render(templates / "block_lines.cpp.in", block_lines, output / "block_lines.cpp")
+    generate_sec_node_list(engine, templates, output, game_map)
     events = Source(engine / "src/d_main.cpp")
     render(templates / "event_queue.cpp.in", {
         "ADDED": events.function("HandleGamepadDeviceAdded"),

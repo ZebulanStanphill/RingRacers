@@ -130,6 +130,21 @@ Use the CTest filter under Running to select the cases below by name.
   `block_lines_paranoia` variant also checks that the accessor calls `I_Error`
   for a synthetic line and a one-past-end pointer.
 
+- **Sector list builders.** `sec_node_list` compares `P_CreateSecNodeList` and `P_CreatePrecipSecNodeList`,
+  with their callbacks, node code, and the `P_SetTarget` they use, all extracted from `p_map.c` and `p_tick.c`, with a
+  frozen copy of the builders from before they stopped saving and restoring `g_tm` (`fixtures/secnode-baseline.c`). Each of 8,000
+  seeded scenes builds a level (lines in the cells of a blockmap, polyobject lines, one- and two-sided lines, and lines that
+  only touch a box), nodes that earlier builds left (the moving object's own, and another object's sharing each
+  sector's thread), and a `g_tm` with every field set, whose `thing`, `floorthing`, and `hitthing` may hold objects
+  that have been removed. It then runs one to four builds, with a script removing an object before some of them, on
+  the frozen and the production builders, and compares after each build the node lists and sector threads, every
+  field of `g_tm`, the reference counts and removed flags of every object, the line stamp, and every box and line
+  the walk passes to `P_BoxOnLineSide` and to the blockmap walk. The blockmap walk itself is a stand-in (`block_lines` tests it).
+  Ten generated negative controls must each fail it: no check of a removed `g_tm.thing`, `floorthing`, or `hitthing`
+  after the walk, `g_tm.thing`, `g_tm.bbox`, `g_tm.x`, or `g_tm.precipthing` left set, a box one unit too small (for
+  either builder), and no new stamp before the walk. `generate.py` also fails unless the builders have no `ptm` and
+  end with the removed-pointer clean-up.
+
 - **Blockmap thing checks.** `thing_check_order` runs the collision guards from
   `PIT_CheckThing` through the point just before the paper-collision test.
   It compares skips and the radius sum on fall-through with frozen upstream

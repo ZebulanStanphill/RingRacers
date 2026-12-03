@@ -5021,6 +5021,34 @@ void P_DelPrecipSeclist(mprecipsecnode_t *node)
 		node = P_DelPrecipSecnode(node);
 }
 
+// [ZE]: What the two sector list builders below are building a list for. Upstream put these in g_tm, saved the whole
+// tm_t first, and restored it after; nothing in the walk reads g_tm, so the builders keep them here and leave g_tm alone.
+static fixed_t secnode_bbox[4];
+static mobj_t *secnode_thing;
+static fixed_t secnode_precipbbox[4];
+static precipmobj_t *secnode_precipthing;
+
+// [ZE]: What P_RestoreTMStruct did to g_tm's mobj pointers after the builders, other than put the old values back (those
+// were never changed): drop each one that has been removed, which only a script that removed it during an earlier
+// collision callback can leave there.
+static void P_ClearRemovedTMThings(void)
+{
+	if (g_tm.thing && P_MobjWasRemoved(g_tm.thing) == true)
+	{
+		P_SetTarget(&g_tm.thing, NULL);
+	}
+
+	if (g_tm.floorthing && P_MobjWasRemoved(g_tm.floorthing) == true)
+	{
+		P_SetTarget(&g_tm.floorthing, NULL);
+	}
+
+	if (g_tm.hitthing && P_MobjWasRemoved(g_tm.hitthing) == true)
+	{
+		P_SetTarget(&g_tm.hitthing, NULL);
+	}
+}
+
 // PIT_GetSectors
 // Locates all the sectors the object is in by looking at the lines that
 // cross through it. You have already decided that the object is allowed
@@ -5030,13 +5058,14 @@ void P_DelPrecipSeclist(mprecipsecnode_t *node)
 static inline BlockItReturn_t PIT_GetSectors(line_t *ld)
 {
 	const fixed_t *linebox = P_LineBox(ld); // [ZE]
-	if (g_tm.bbox[BOXRIGHT] <= linebox[BOXLEFT] ||
-		g_tm.bbox[BOXLEFT] >= linebox[BOXRIGHT] ||
-		g_tm.bbox[BOXTOP] <= linebox[BOXBOTTOM] ||
-		g_tm.bbox[BOXBOTTOM] >= linebox[BOXTOP])
+	if (secnode_bbox[BOXRIGHT] <= linebox[BOXLEFT] ||
+		secnode_bbox[BOXLEFT] >= linebox[BOXRIGHT] ||
+		secnode_bbox[BOXTOP] <= linebox[BOXBOTTOM] ||
+		secnode_bbox[BOXBOTTOM] >= linebox[BOXTOP])
 	return BMIT_CONTINUE;
 
-	if (P_BoxOnLineSide(g_tm.bbox, ld) != -1)
+	// [ZE]: Read secnode_bbox instead of g_tm.bbox.
+	if (P_BoxOnLineSide(secnode_bbox, ld) != -1)
 		return BMIT_CONTINUE;
 
 	if (ld->polyobj) // line belongs to a polyobject, don't add it
@@ -5049,15 +5078,17 @@ static inline BlockItReturn_t PIT_GetSectors(line_t *ld)
 	// allowed to move to this position, then the sector_list
 	// will be attached to the Thing's mobj_t at touching_sectorlist.
 
-	sector_list = P_AddSecnode(ld->frontsector,g_tm.thing,sector_list);
+	// [ZE]: Pass secnode_thing instead of g_tm.thing.
+	sector_list = P_AddSecnode(ld->frontsector,secnode_thing,sector_list);
 
 	// Don't assume all lines are 2-sided, since some Things
 	// like MT_TFOG are allowed regardless of whether their radius takes
 	// them beyond an impassable linedef.
 
 	// Use sidedefs instead of 2s flag to determine two-sidedness.
+	// [ZE]: Pass secnode_thing instead of g_tm.thing.
 	if (ld->backsector)
-		sector_list = P_AddSecnode(ld->backsector, g_tm.thing, sector_list);
+		sector_list = P_AddSecnode(ld->backsector, secnode_thing, sector_list);
 
 	return BMIT_CONTINUE;
 }
@@ -5066,13 +5097,14 @@ static inline BlockItReturn_t PIT_GetSectors(line_t *ld)
 static inline BlockItReturn_t PIT_GetPrecipSectors(line_t *ld)
 {
 	const fixed_t *linebox = P_LineBox(ld); // [ZE]
-	if (g_tm.precipbbox[BOXRIGHT] <= linebox[BOXLEFT] ||
-		g_tm.precipbbox[BOXLEFT] >= linebox[BOXRIGHT] ||
-		g_tm.precipbbox[BOXTOP] <= linebox[BOXBOTTOM] ||
-		g_tm.precipbbox[BOXBOTTOM] >= linebox[BOXTOP])
+	if (secnode_precipbbox[BOXRIGHT] <= linebox[BOXLEFT] ||
+		secnode_precipbbox[BOXLEFT] >= linebox[BOXRIGHT] ||
+		secnode_precipbbox[BOXTOP] <= linebox[BOXBOTTOM] ||
+		secnode_precipbbox[BOXBOTTOM] >= linebox[BOXTOP])
 	return BMIT_CONTINUE;
 
-	if (P_BoxOnLineSide(g_tm.precipbbox, ld) != -1)
+	// [ZE]: Read secnode_precipbbox instead of g_tm.precipbbox.
+	if (P_BoxOnLineSide(secnode_precipbbox, ld) != -1)
 		return BMIT_CONTINUE;
 
 	if (ld->polyobj) // line belongs to a polyobject, don't add it
@@ -5085,15 +5117,17 @@ static inline BlockItReturn_t PIT_GetPrecipSectors(line_t *ld)
 	// allowed to move to this position, then the sector_list
 	// will be attached to the Thing's mobj_t at touching_sectorlist.
 
-	precipsector_list = P_AddPrecipSecnode(ld->frontsector, g_tm.precipthing, precipsector_list);
+	// [ZE]: Pass secnode_precipthing instead of g_tm.precipthing.
+	precipsector_list = P_AddPrecipSecnode(ld->frontsector, secnode_precipthing, precipsector_list);
 
 	// Don't assume all lines are 2-sided, since some Things
 	// like MT_TFOG are allowed regardless of whether their radius takes
 	// them beyond an impassable linedef.
 
 	// Use sidedefs instead of 2s flag to determine two-sidedness.
+	// [ZE]: Pass secnode_precipthing instead of g_tm.precipthing.
 	if (ld->backsector)
-		precipsector_list = P_AddPrecipSecnode(ld->backsector, g_tm.precipthing, precipsector_list);
+		precipsector_list = P_AddPrecipSecnode(ld->backsector, secnode_precipthing, precipsector_list);
 
 	return BMIT_CONTINUE;
 }
@@ -5105,7 +5139,7 @@ void P_CreateSecNodeList(mobj_t *thing, fixed_t x, fixed_t y)
 {
 	INT32 xl, xh, yl, yh, bx, by;
 	msecnode_t *node = sector_list;
-	tm_t ptm = g_tm; /* cph - see comment at func end */
+	// [ZE]: Upstream copied g_tm here, "tm_t ptm = g_tm;", to restore it at the end. g_tm is not touched now.
 
 	// First, clear out the existing m_thing fields. As each node is
 	// added or verified as needed, m_thing will be set properly. When
@@ -5118,29 +5152,29 @@ void P_CreateSecNodeList(mobj_t *thing, fixed_t x, fixed_t y)
 		node = node->m_sectorlist_next;
 	}
 
-	P_SetTarget(&g_tm.thing, thing);
-	g_tm.flags = thing->flags;
+	// [ZE]: Upstream set g_tm.thing (with its reference counts), flags, x, y, and bbox here. The walk reads only the box and
+	// the thing, which are kept in secnode_bbox and secnode_thing; the rest was restored below without being read.
+	secnode_thing = thing;
 
-	g_tm.x = x;
-	g_tm.y = y;
-
-	g_tm.bbox[BOXTOP] = y + g_tm.thing->radius;
-	g_tm.bbox[BOXBOTTOM] = y - g_tm.thing->radius;
-	g_tm.bbox[BOXRIGHT] = x + g_tm.thing->radius;
-	g_tm.bbox[BOXLEFT] = x - g_tm.thing->radius;
+	// [ZE]: Store query bounds in secnode_bbox instead of g_tm.bbox.
+	secnode_bbox[BOXTOP] = y + thing->radius;
+	secnode_bbox[BOXBOTTOM] = y - thing->radius;
+	secnode_bbox[BOXRIGHT] = x + thing->radius;
+	secnode_bbox[BOXLEFT] = x - thing->radius;
 
 	validcount++; // used to make sure we only process a line once
 
-	xl = (unsigned)(g_tm.bbox[BOXLEFT] - bmaporgx)>>MAPBLOCKSHIFT;
-	xh = (unsigned)(g_tm.bbox[BOXRIGHT] - bmaporgx)>>MAPBLOCKSHIFT;
-	yl = (unsigned)(g_tm.bbox[BOXBOTTOM] - bmaporgy)>>MAPBLOCKSHIFT;
-	yh = (unsigned)(g_tm.bbox[BOXTOP] - bmaporgy)>>MAPBLOCKSHIFT;
+	// [ZE]: Compute blockmap bounds from secnode_bbox instead of g_tm.bbox.
+	xl = (unsigned)(secnode_bbox[BOXLEFT] - bmaporgx)>>MAPBLOCKSHIFT;
+	xh = (unsigned)(secnode_bbox[BOXRIGHT] - bmaporgx)>>MAPBLOCKSHIFT;
+	yl = (unsigned)(secnode_bbox[BOXBOTTOM] - bmaporgy)>>MAPBLOCKSHIFT;
+	yh = (unsigned)(secnode_bbox[BOXTOP] - bmaporgy)>>MAPBLOCKSHIFT;
 
 	BMBOUNDFIX(xl, xh, yl, yh);
 
 	for (bx = xl; bx <= xh; bx++)
 		for (by = yl; by <= yh; by++)
-			P_BlockLinesIteratorBox(bx, by, g_tm.bbox, NULL, PIT_GetSectors); // [ZE]: Skip side-effect-free box rejections.
+			P_BlockLinesIteratorBox(bx, by, secnode_bbox, NULL, PIT_GetSectors); // [ZE]: Skip side-effect-free box rejections.
 
 	// Add the sector of the (x, y) point to sector_list.
 	sector_list = P_AddSecnode(thing->subsector->sector, thing, sector_list);
@@ -5168,7 +5202,9 @@ void P_CreateSecNodeList(mobj_t *thing, fixed_t x, fixed_t y)
 	* OTOH for Boom/MBF demos we have to preserve the buggy behavior.
 	*  Fun. We restore its previous value unless we're in a Boom/MBF demo.
 	*/
-	P_RestoreTMStruct(ptm);
+	// [ZE]: Upstream restored g_tm from its copy here, "P_RestoreTMStruct(ptm);". It was never different from the copy
+	// except in what upstream itself set, so only the part that could still change g_tm remains.
+	P_ClearRemovedTMThings();
 }
 
 // More crazy crap Tails 08-25-2002
@@ -5176,7 +5212,7 @@ void P_CreatePrecipSecNodeList(precipmobj_t *thing,fixed_t x,fixed_t y)
 {
 	INT32 xl, xh, yl, yh, bx, by;
 	mprecipsecnode_t *node = precipsector_list;
-	tm_t ptm = g_tm; /* cph - see comment at func end */
+	// [ZE]: Upstream copied g_tm here, "tm_t ptm = g_tm;", to restore it at the end. g_tm is not touched now.
 
 	// First, clear out the existing m_thing fields. As each node is
 	// added or verified as needed, m_thing will be set properly. When
@@ -5189,25 +5225,27 @@ void P_CreatePrecipSecNodeList(precipmobj_t *thing,fixed_t x,fixed_t y)
 		node = node->m_sectorlist_next;
 	}
 
-	g_tm.precipthing = thing;
+	// [ZE]: Upstream set g_tm.precipthing and g_tm.precipbbox here, and restored them below.
+	secnode_precipthing = thing;
 
-	g_tm.precipbbox[BOXTOP] = y + 2*FRACUNIT;
-	g_tm.precipbbox[BOXBOTTOM] = y - 2*FRACUNIT;
-	g_tm.precipbbox[BOXRIGHT] = x + 2*FRACUNIT;
-	g_tm.precipbbox[BOXLEFT] = x - 2*FRACUNIT;
+	secnode_precipbbox[BOXTOP] = y + 2*FRACUNIT;
+	secnode_precipbbox[BOXBOTTOM] = y - 2*FRACUNIT;
+	secnode_precipbbox[BOXRIGHT] = x + 2*FRACUNIT;
+	secnode_precipbbox[BOXLEFT] = x - 2*FRACUNIT;
 
 	validcount++; // used to make sure we only process a line once
 
-	xl = (unsigned)(g_tm.precipbbox[BOXLEFT] - bmaporgx)>>MAPBLOCKSHIFT;
-	xh = (unsigned)(g_tm.precipbbox[BOXRIGHT] - bmaporgx)>>MAPBLOCKSHIFT;
-	yl = (unsigned)(g_tm.precipbbox[BOXBOTTOM] - bmaporgy)>>MAPBLOCKSHIFT;
-	yh = (unsigned)(g_tm.precipbbox[BOXTOP] - bmaporgy)>>MAPBLOCKSHIFT;
+	// [ZE]: Compute blockmap bounds from secnode_precipbbox instead of g_tm.precipbbox.
+	xl = (unsigned)(secnode_precipbbox[BOXLEFT] - bmaporgx)>>MAPBLOCKSHIFT;
+	xh = (unsigned)(secnode_precipbbox[BOXRIGHT] - bmaporgx)>>MAPBLOCKSHIFT;
+	yl = (unsigned)(secnode_precipbbox[BOXBOTTOM] - bmaporgy)>>MAPBLOCKSHIFT;
+	yh = (unsigned)(secnode_precipbbox[BOXTOP] - bmaporgy)>>MAPBLOCKSHIFT;
 
 	BMBOUNDFIX(xl, xh, yl, yh);
 
 	for (bx = xl; bx <= xh; bx++)
 		for (by = yl; by <= yh; by++)
-			P_BlockLinesIteratorBox(bx, by, g_tm.precipbbox, NULL, PIT_GetPrecipSectors); // [ZE]: Skip side-effect-free box rejections.
+			P_BlockLinesIteratorBox(bx, by, secnode_precipbbox, NULL, PIT_GetPrecipSectors); // [ZE]: Skip side-effect-free box rejections.
 
 	// Add the sector of the (x, y) point to sector_list.
 	precipsector_list = P_AddPrecipSecnode(thing->subsector->sector, thing, precipsector_list);
@@ -5235,7 +5273,9 @@ void P_CreatePrecipSecNodeList(precipmobj_t *thing,fixed_t x,fixed_t y)
 	* OTOH for Boom/MBF demos we have to preserve the buggy behavior.
 	*  Fun. We restore its previous value unless we're in a Boom/MBF demo.
 	*/
-	P_RestoreTMStruct(ptm);
+	// [ZE]: Upstream restored g_tm from its copy here, "P_RestoreTMStruct(ptm);". It was never different from the copy
+	// except in what upstream itself set, so only the part that could still change g_tm remains.
+	P_ClearRemovedTMThings();
 }
 
 /* cphipps 2004/08/30 -

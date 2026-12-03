@@ -52,6 +52,9 @@ static struct
 	Box bbox, precipbbox;
 	Thing *thing;
 } g_tm;
+// The sector list builders keep their query boxes in these, not in g_tm. Here they are the boxes the test queries.
+static Box &secnode_bbox = g_tm.bbox;
+static Box &secnode_precipbbox = g_tm.precipbbox;
 
 #ifdef PARANOIA
 static constexpr size_t numlines = Lines;
