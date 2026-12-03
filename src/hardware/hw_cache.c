@@ -1013,6 +1013,12 @@ GLMapTexture_t *HWR_GetTexture(INT32 tex, INT32 basetex)
 	// hardware renderer's bit depth format. Wow!
 	grtex = &gl_textures[tex];
 
+	// [ZE]: Whether the GPU had the texture before this call. Pixels are only locked (PU_HWRCACHE) by the call that
+	// makes them, and every such call ends by unlocking them, so on a texture the GPU already has, the data is NULL
+	// or already PU_HWRCACHE_UNLOCKED, and unlocking it again would only store the tag it has. This and the other
+	// functions below skip that store then, which was a call and a write to a cold memory block per texture drawn.
+	const boolean resident = grtex->mipmap.downloaded != 0;
+
 	// Generate texture if missing from the cache
 	if (!grtex->mipmap.data && !grtex->mipmap.downloaded)
 		HWR_GenerateTexture(grtex, tex, !R_TextureCanRemap(basetex));
@@ -1033,7 +1039,8 @@ GLMapTexture_t *HWR_GetTexture(INT32 tex, INT32 basetex)
 #endif
 
 	// The system-memory data can be purged now.
-	Z_ChangeTag(grtex->mipmap.data, PU_HWRCACHE_UNLOCKED);
+	if (!resident) // [ZE]: see above
+		Z_ChangeTag(grtex->mipmap.data, PU_HWRCACHE_UNLOCKED);
 
 	if (R_GetTextureBrightmap(tex))
 	{
@@ -1042,6 +1049,7 @@ GLMapTexture_t *HWR_GetTexture(INT32 tex, INT32 basetex)
 		// Every texture in memory, stored in the
 		// hardware renderer's bit depth format. Wow!
 		grtexbright = &gl_textures[R_GetTextureBrightmap(tex)];
+		const boolean brightresident = grtexbright->mipmap.downloaded != 0; // [ZE]: see above
 
 		// Generate texture if missing from the cache
 		if (!grtexbright->mipmap.data && !grtexbright->mipmap.downloaded)
@@ -1055,7 +1063,8 @@ GLMapTexture_t *HWR_GetTexture(INT32 tex, INT32 basetex)
 		HWR_SetCurrentTexture(&grtexbright->mipmap);
 
 		// The system-memory data can be purged now.
-		Z_ChangeTag(grtexbright->mipmap.data, PU_HWRCACHE_UNLOCKED);
+		if (!brightresident) // [ZE]: see above
+			Z_ChangeTag(grtexbright->mipmap.data, PU_HWRCACHE_UNLOCKED);
 	}
 
 	return grtex;
@@ -1166,6 +1175,8 @@ void HWR_GetRawFlat(lumpnum_t flatlumpnum, boolean noencoremap)
 		M_Memcpy(grmip->colormap->data, colormap, 256 * sizeof(UINT8));
 	}
 
+	const boolean resident = grmip->downloaded != 0; // [ZE]: see HWR_GetTexture
+
 	if (!grmip->downloaded && !grmip->data)
 	{
 		HWR_CacheFlat(grmip, flatlumpnum);
@@ -1177,7 +1188,8 @@ void HWR_GetRawFlat(lumpnum_t flatlumpnum, boolean noencoremap)
 	HWR_SetCurrentTexture(grmip);
 
 	// The system-memory data can be purged now.
-	Z_ChangeTag(grmip->data, PU_HWRCACHE_UNLOCKED);
+	if (!resident) // [ZE]: see HWR_GetTexture
+		Z_ChangeTag(grmip->data, PU_HWRCACHE_UNLOCKED);
 }
 
 void HWR_GetLevelFlat(levelflat_t *levelflat, boolean noencoremap)
@@ -1203,6 +1215,7 @@ void HWR_GetLevelFlat(levelflat_t *levelflat, boolean noencoremap)
 
 		// Every texture in memory, stored as a 8-bit flat. Wow!
 		grtex = &gl_flats[texturenum];
+		const boolean resident = grtex->mipmap.downloaded != 0; // [ZE]: see HWR_GetTexture
 
 		// Generate flat if missing from the cache
 		if (!grtex->mipmap.data && !grtex->mipmap.downloaded)
@@ -1218,12 +1231,14 @@ void HWR_GetLevelFlat(levelflat_t *levelflat, boolean noencoremap)
 		HWR_SetCurrentTexture(&grtex->mipmap);
 
 		// The system-memory data can be purged now.
-		Z_ChangeTag(grtex->mipmap.data, PU_HWRCACHE_UNLOCKED);
+		if (!resident) // [ZE]: see HWR_GetTexture
+			Z_ChangeTag(grtex->mipmap.data, PU_HWRCACHE_UNLOCKED);
 
 		if ((texturenum = R_GetTextureBrightmap(texturenum)))
 		{
 			// Every texture in memory, stored as a 8-bit flat. Wow!
 			grtex = &gl_flats[texturenum];
+			const boolean brightresident = grtex->mipmap.downloaded != 0; // [ZE]: see HWR_GetTexture
 
 			// Generate flat if missing from the cache
 			if (!grtex->mipmap.data && !grtex->mipmap.downloaded)
@@ -1237,7 +1252,8 @@ void HWR_GetLevelFlat(levelflat_t *levelflat, boolean noencoremap)
 			HWR_SetCurrentTexture(&grtex->mipmap);
 
 			// The system-memory data can be purged now.
-			Z_ChangeTag(grtex->mipmap.data, PU_HWRCACHE_UNLOCKED);
+			if (!brightresident) // [ZE]: see HWR_GetTexture
+				Z_ChangeTag(grtex->mipmap.data, PU_HWRCACHE_UNLOCKED);
 		}
 	}
 	else if (levelflat->type == LEVELFLAT_PATCH)
@@ -1310,6 +1326,7 @@ void HWR_GetLevelFlat(levelflat_t *levelflat, boolean noencoremap)
 static void HWR_LoadPatchMipmap(patch_t *patch, GLMipmap_t *grMipmap)
 {
 	GLPatch_t *grPatch = patch->hardware;
+	const boolean resident = grMipmap->downloaded != 0; // [ZE]: see HWR_GetTexture
 	if (!grMipmap->downloaded && !grMipmap->data)
 		HWR_MakePatch(patch, grPatch, grMipmap, true);
 
@@ -1321,7 +1338,8 @@ static void HWR_LoadPatchMipmap(patch_t *patch, GLMipmap_t *grMipmap)
 	HWR_SetCurrentTexture(grMipmap);
 
 	// The system-memory data can be purged now.
-	Z_ChangeTag(grMipmap->data, PU_HWRCACHE_UNLOCKED);
+	if (!resident) // [ZE]: see HWR_GetTexture
+		Z_ChangeTag(grMipmap->data, PU_HWRCACHE_UNLOCKED);
 }
 
 // ----------------------+
@@ -1365,6 +1383,7 @@ void HWR_GetSpriteBrightmap(patch_t *patch)
 		Patch_CreateGL(patch);
 	grPatch = patch->hardware;
 	grMipmap = grPatch->mipmap;
+	const boolean resident = grMipmap->downloaded != 0; // [ZE]: see HWR_GetTexture
 	if (!grMipmap->downloaded && !grMipmap->data)
 		HWR_MakePatch(patch, grPatch, grMipmap, true);
 
@@ -1374,7 +1393,8 @@ void HWR_GetSpriteBrightmap(patch_t *patch)
 	if (!grMipmap->downloaded)
 		HWD.pfnSetTexture(grMipmap);
 	HWR_SetCurrentTexture(grMipmap);
-	Z_ChangeTag(grMipmap->data, PU_HWRCACHE_UNLOCKED);
+	if (!resident) // [ZE]: see HWR_GetTexture
+		Z_ChangeTag(grMipmap->data, PU_HWRCACHE_UNLOCKED);
 }
 
 // -------------------+
@@ -1436,6 +1456,10 @@ void HWR_GetMappedPatch(patch_t *patch, const UINT8 *colormap)
 void HWR_UnlockCachedPatch(GLPatch_t *gpatch)
 {
 	if (!gpatch)
+		return;
+
+	// [ZE]: A patch the GPU has is already unlocked, as in HWR_GetTexture. A patch's pixels are only locked while it is made.
+	if (gpatch->mipmap->downloaded)
 		return;
 
 	Z_ChangeTag(gpatch->mipmap->data, PU_HWRCACHE_UNLOCKED);

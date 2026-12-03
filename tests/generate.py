@@ -1079,6 +1079,41 @@ def generate(engine, output):
     cache_code = cache_code.replace("grPatch = patch->hardware;", "grPatch = (GLPatch_t *)patch->hardware;")
     cache_code = cache_code.replace("patch_t *patch = W_CachePatchNum", "patch_t *patch = (patch_t *)W_CachePatchNum")
     render(templates / "shared_brightmap.cpp.in", {"BATCHING": batch_code, "CACHE": cache_code}, output / "shared_brightmap.cpp")
+    # The cache functions that unlock their pixels, with a negative control for each way the unlocking can go wrong:
+    # one that unlocks what the GPU already has (the call this change removes), and one that never unlocks.
+    unlock_code = "\n".join(cache.function(n) for n in [
+        "HWR_LoadPatchMipmap", "HWR_UpdatePatchMipmap", "HWR_GetPatch", "HWR_GetSpriteBrightmap",
+        "HWR_GetRawFlat", "HWR_GetTexture", "HWR_GetLevelFlat", "HWR_UnlockCachedPatch"])
+    unlock_code = unlock_code.replace("= patch->hardware;", "= (GLPatch_t *)patch->hardware;")
+    unlock_code = unlock_code.replace("patch_t *patch = W_CachePatchNum", "patch_t *patch = (patch_t *)W_CachePatchNum")
+    blended_code = Source(engine / "src/hardware/hw_md2.c").function("HWR_GetBlendedTexture")
+    blended_code = blended_code.replace("newMipmap = calloc(", "newMipmap = (GLMipmap_t *)calloc(")
+    blended_code = blended_code.replace("= patch->hardware;", "= (GLPatch_t *)patch->hardware;").replace(
+        "grBlendPatch = blendpatch->hardware", "grBlendPatch = (GLPatch_t *)blendpatch->hardware")
+    unlock_skips = ("if (!resident) // [ZE]: see HWR_GetTexture\n", "if (!brightresident) // [ZE]: see HWR_GetTexture\n",
+                    "if (!brightresident) // [ZE]: see above\n", "if (!resident) // [ZE]: see above\n",
+                    "if (gpatch->mipmap->downloaded)\n\t\treturn;")
+    for text in unlock_skips:
+        if text not in unlock_code:
+            raise ValueError("Could not inject the cache unlock negative controls: " + text)
+    always = unlock_code
+    for text in unlock_skips:
+        always = always.replace(text, text.split(")")[0].replace("if (!", "if (") + " || true)\n" if text.startswith("if (!") else "")
+    always_blended = blended_code.replace("// found the colormap, set it to the correct texture\n",
+        "// found the colormap, set it to the correct texture\n\t\t\t\tZ_ChangeTag(grMipmap->data, PU_HWRMODELTEXTURE_UNLOCKED);\n")
+    if always_blended == blended_code or always == unlock_code:
+        raise ValueError("Could not inject the cache unlock negative controls")
+    for name, change, code, blended in (
+        ("", "#define Z_ChangeTag(p,t) zoneChange(p, t)", unlock_code, blended_code),
+        ("_always_unlocks", "#define Z_ChangeTag(p,t) zoneChange(p, t)", always, always_blended),
+        ("_never_unlocks", "#define Z_ChangeTag(p,t) noChange(p, t)", unlock_code, blended_code),
+        # One site at a time, so the checks of each are shown to fail by themselves
+        ("_blended_always_unlocks", "#define Z_ChangeTag(p,t) zoneChange(p, t)", unlock_code, always_blended),
+        ("_cached_patch_always_unlocks", "#define Z_ChangeTag(p,t) zoneChange(p, t)",
+         unlock_code.replace(unlock_skips[-1], ""), blended_code),
+    ):
+        render(templates / "cache_unlock.cpp.in", {"CHANGE_TAG": change, "CACHE": code, "BLENDED": blended},
+               output / f"cache_unlock{name}.cpp")
     opengl = Source(engine / "src/hardware/r_opengl/r_opengl.c")
     # Normalize only the exported macro signatures so Source.function can parse them.
     opengl.text = re.sub(r"EXPORT void HWRAPI\((\w+)\) ", r"void \1", opengl.text)

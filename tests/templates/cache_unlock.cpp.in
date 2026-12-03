@@ -1,0 +1,245 @@
+// Production texture cache functions against a model of the zone allocator: every texture, flat, and patch the
+// cache makes leaves its pixels PU_HWRCACHE_UNLOCKED when the call returns, and a call for one the GPU already
+// has never calls Z_ChangeTag (it was only a store of the tag the pixels already have).
+#include <cassert>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <map>
+#include <vector>
+#include "doomdef.h"
+#include "hardware/hw_glob.h"
+#include "hardware/hw_driver.h"
+#include "hardware/hw_drv.h"
+#include "r_data.h"
+#include "r_state.h"
+#include "p_setup.h"
+#include "z_zone.h"
+#undef min
+#undef max
+#define CHECK(condition) do { if (!(condition)) { std::fprintf(stderr, "CHECK FAILED: %s (cache_unlock.cpp.in line %d)\n", #condition, __LINE__); std::exit(1); } } while (0)
+
+hwdriver_s hwdriver{};
+void I_Error(const char *, ...) { std::abort(); }
+static lighttable_t maps[COLORMAP_REMAPOFFSET + 256];
+lighttable_t *colormaps = maps;
+UINT8 *encoremap = nullptr;
+
+// The zone: one entry per block, keyed by the address the engine holds.
+struct Block { INT32 tag; void **user; };
+static std::map<void *, Block> zone;
+static unsigned changeTags, generations, uploads, updates;
+struct Any { void *p; template<class T> operator T *() const { return static_cast<T *>(p); } };
+static Any zoneAlloc(size_t size, INT32 tag, void **user) {
+    void *p = std::calloc(1, size);
+    CHECK(p);
+    zone[p] = {tag, user};
+    if (user) *user = p;
+    return {p};
+}
+static void zoneChange(void *p, INT32 tag) {
+    ++changeTags;
+    if (!p) return;
+    auto it = zone.find(p);
+    CHECK(it != zone.end());
+    // The real Z_ChangeTag refuses to make a block without an owner purgable.
+    if (tag >= PU_PURGELEVEL) CHECK(it->second.user);
+    it->second.tag = tag;
+}
+static void noChange(void *, INT32) {}
+// What a memory squeeze does: purgable blocks go, and the owner's pointer is cleared.
+static void purge() {
+    for (auto it = zone.begin(); it != zone.end();) {
+        if (it->first && it->second.tag >= PU_PURGELEVEL) {
+            if (it->second.user) *it->second.user = nullptr;
+            std::free(it->first);
+            it = zone.erase(it);
+        } else ++it;
+    }
+}
+static unsigned locked() {
+    unsigned n = 0;
+    for (auto &entry : zone) n += entry.second.tag == PU_HWRCACHE || entry.second.tag == PU_HWRMODELTEXTURE;
+    return n;
+}
+#undef Z_ChangeTag
+@@CHANGE_TAG@@
+#undef Z_Calloc
+#define Z_Calloc(s,t,u) zoneAlloc(s, t, (void **)(u))
+#undef Z_Malloc
+#define Z_Malloc(s,t,u) zoneAlloc(s, t, (void **)(u))
+#define M_Memcpy std::memcpy
+
+static unsigned gl_numtextures = 5;
+static GLMapTexture_t storage[5]{}, flats[5]{};
+static GLMapTexture_t *gl_textures = storage, *gl_flats = flats;
+static GLMipmap_t *bound;
+static void HWR_SetCurrentTexture(GLMipmap_t *mip) { bound = mip; }
+// As the drivers' SetTexture: a texture the GPU has is only bound.
+static void upload(GLMipmap_t *mip) { if (mip->downloaded) return; ++uploads; static UINT32 name = 10; mip->downloaded = name++; }
+static void update(GLMipmap_t *mip) { CHECK(mip->downloaded); ++updates; }
+boolean R_TextureCanRemap(INT32) { return false; }
+INT32 R_GetTextureBrightmap(INT32 n) { return n == 1 ? 2 : 0; }
+// The cache's makers: pixels are locked while they are made, as the production makers do.
+static void HWR_GenerateTexture(GLMapTexture_t *grtex, INT32, boolean) {
+    ++generations; zoneAlloc(64, PU_HWRCACHE, &grtex->mipmap.data);
+}
+static void HWR_CacheTextureAsFlat(GLMipmap_t *mip, INT32, boolean) {
+    ++generations; zoneAlloc(64, PU_HWRCACHE, &mip->data);
+}
+static void HWR_CacheFlat(GLMipmap_t *mip, lumpnum_t) {
+    ++generations; zoneAlloc(64, PU_HWRCACHE, &mip->data);
+}
+static void HWR_CreateBlendedTexture(patch_t *, patch_t *, GLMipmap_t *mip, INT32, skincolornum_t) {
+    ++generations;
+    if (mip->data) { zone.erase(mip->data); std::free(mip->data); mip->data = nullptr; }
+    zoneAlloc(64, PU_HWRMODELTEXTURE, &mip->data);
+}
+void HWR_MakePatch(const patch_t *, GLPatch_t *, GLMipmap_t *mip, boolean bitmap) {
+    CHECK(bitmap);
+    ++generations;
+    if (mip->data) { zone.erase(mip->data); std::free(mip->data); mip->data = nullptr; }
+    zoneAlloc(64, PU_HWRCACHE, &mip->data);
+}
+void *W_CachePatchNum(lumpnum_t, INT32) { std::abort(); }
+void *Patch_CreateGL(patch_t *) { std::abort(); }
+static patch_t rawPatch{};
+static GLPatch_t rawGL{};
+static GLMipmap_t rawMipmap{};
+patch_t *HWR_GetCachedGLPatch(lumpnum_t) { return &rawPatch; }
+void *Patch_AllocateHardwarePatch(patch_t *patch) { patch->hardware = &rawGL; rawGL.mipmap = &rawMipmap; return &rawGL; }
+@@CACHE@@
+@@BLENDED@@
+
+// The mipmaps an entity touches, so the checks apply to each.
+struct Entity {
+    const char *name;
+    std::function<void()> call;
+    std::vector<GLMipmap_t *> mips;
+};
+static void expectOnce(const Entity &e, unsigned expectGenerations) {
+    CHECK(locked() == 0);
+    for (auto *mip : e.mips) {
+        CHECK(mip->downloaded);
+        CHECK(mip->data);
+        CHECK(zone.at(mip->data).tag == PU_HWRCACHE_UNLOCKED);
+    }
+    CHECK(generations == expectGenerations);
+}
+static void run(const Entity &e) {
+    std::printf("%s\n", e.name);
+    const unsigned count = static_cast<unsigned>(e.mips.size());
+    changeTags = generations = uploads = 0;
+    // First use: made, uploaded, and unlocked, once each.
+    bound = nullptr;
+    e.call();
+    CHECK(bound == e.mips.back()); // the last texture a call binds is the one the surface uses
+    expectOnce(e, count);
+    CHECK(uploads == count && changeTags == count);
+    // The GPU has it: no generation, no upload, and no call into the zone, however often it is drawn.
+    for (unsigned i = 0; i < 3; ++i) e.call();
+    expectOnce(e, count);
+    CHECK(uploads == count && changeTags == count);
+    // The memory squeeze took the pixels: the GPU still has the texture, so they are not made again, or tagged.
+    purge();
+    for (auto *mip : e.mips) CHECK(!mip->data && mip->downloaded);
+    for (unsigned i = 0; i < 2; ++i) e.call();
+    CHECK(locked() == 0 && generations == count && uploads == count && changeTags == count);
+    for (auto *mip : e.mips) CHECK(!mip->data && mip->downloaded);
+    // The GPU's textures were flushed with the pixels gone: made again, and unlocked once.
+    for (auto *mip : e.mips) mip->downloaded = 0;
+    e.call();
+    expectOnce(e, 2 * count);
+    CHECK(uploads == 2 * count && changeTags == 2 * count);
+    // The GPU's textures were flushed with the pixels still there: no regeneration, but uploaded and unlocked again.
+    for (auto *mip : e.mips) mip->downloaded = 0;
+    e.call();
+    expectOnce(e, 2 * count);
+    CHECK(uploads == 3 * count && changeTags == 3 * count);
+    for (unsigned i = 0; i < 3; ++i) e.call();
+    CHECK(uploads == 3 * count && changeTags == 3 * count && locked() == 0);
+}
+static GLMipmap_t patchMip{}, brightMip{}, updateMip{};
+static GLPatch_t patchGL{}, brightGL{}, updateGL{};
+static patch_t patchA{}, patchB{}, patchC{};
+static GLMipmap_t unlockMip{};
+static GLPatch_t unlockGL{};
+static patch_t unlockPatch{};
+
+static void blended() {
+    std::puts("blended model texture");
+    changeTags = 0;
+    UINT8 colormap[256];
+    for (unsigned i = 0; i < 256; ++i) colormap[i] = static_cast<UINT8>(i * 7 + 1);
+    GLMipmap_t baseMip{}, blendMip{};
+    GLPatch_t baseGL{}, blendGL{};
+    baseGL.mipmap = &baseMip; blendGL.mipmap = &blendMip;
+    blendMip.format = GL_TEXFMT_RGBA;
+    patch_t base{}, blend{};
+    base.hardware = &baseGL; blend.hardware = &blendGL;
+    base.width = base.height = blend.width = blend.height = 2;
+    generations = uploads = updates = 0;
+    // Made, uploaded, and unlocked.
+    HWR_GetBlendedTexture(&base, &blend, 0, colormap, SKINCOLOR_NONE);
+    CHECK(generations == 1 && uploads == 1 && changeTags == 1 && locked() == 0);
+    GLMipmap_t *entry = baseMip.nextcolormap;
+    CHECK(entry && entry->downloaded && entry->data && zone.at(entry->data).tag == PU_HWRMODELTEXTURE_UNLOCKED);
+    // The colormap is the same: set again, with no remaking and no tag store.
+    for (unsigned i = 0; i < 3; ++i) HWR_GetBlendedTexture(&base, &blend, 0, colormap, SKINCOLOR_NONE);
+    CHECK(generations == 1 && uploads == 1 && updates == 0 && changeTags == 1 && locked() == 0);
+    CHECK(zone.at(entry->data).tag == PU_HWRMODELTEXTURE_UNLOCKED);
+    // The colormap changed: remade and unlocked again.
+    colormap[3] ^= 0x55;
+    HWR_GetBlendedTexture(&base, &blend, 0, colormap, SKINCOLOR_NONE);
+    CHECK(generations == 2 && updates == 1 && changeTags == 2 && locked() == 0);
+    CHECK(baseMip.nextcolormap == entry && zone.at(entry->data).tag == PU_HWRMODELTEXTURE_UNLOCKED);
+    HWR_GetBlendedTexture(&base, &blend, 0, colormap, SKINCOLOR_NONE);
+    CHECK(generations == 2 && updates == 1 && changeTags == 2);
+    for (GLMipmap_t *mip = baseMip.nextcolormap; mip;) { GLMipmap_t *next = mip->nextcolormap; std::free(mip); mip = next; }
+}
+
+int main() {
+    hwdriver.pfnSetTexture = upload;
+    hwdriver.pfnUpdateTexture = update;
+    patchGL.mipmap = &patchMip; patchA.hardware = &patchGL;
+    brightGL.mipmap = &brightMip; patchB.hardware = &brightGL;
+    updateGL.mipmap = &updateMip; patchC.hardware = &updateGL;
+    unlockGL.mipmap = &unlockMip; unlockPatch.hardware = &unlockGL;
+    levelflat_t flat{}; flat.type = LEVELFLAT_TEXTURE; flat.u.texture.num = 1;
+    std::vector<Entity> entities = {
+        {"texture and its brightmap", [] { HWR_GetTexture(1, 1); }, {&storage[1].mipmap, &storage[2].mipmap}},
+        {"texture without a brightmap", [] { HWR_GetTexture(3, 3); }, {&storage[3].mipmap}},
+        {"texture flat and its brightmap", [&] { HWR_GetLevelFlat(&flat, true); }, {&flats[1].mipmap, &flats[2].mipmap}},
+        {"raw flat", [] { HWR_GetRawFlat(1, true); }, {&rawMipmap}},
+        {"patch", [] { HWR_GetPatch(&patchA); }, {&patchMip}},
+        {"sprite brightmap", [] { HWR_GetSpriteBrightmap(&patchB); }, {&brightMip}},
+    };
+    for (auto &e : entities) run(e);
+    // HWR_UnlockCachedPatch after a patch was drawn.
+    std::puts("unlock a drawn patch");
+    changeTags = generations = uploads = 0;
+    HWR_GetPatch(&unlockPatch);
+    CHECK(generations == 1 && changeTags == 1 && locked() == 0);
+    for (unsigned i = 0; i < 3; ++i) HWR_UnlockCachedPatch(&unlockGL);
+    CHECK(changeTags == 1 && zone.at(unlockMip.data).tag == PU_HWRCACHE_UNLOCKED);
+    // The GPU lost it with the pixels still there: unlocking tags them again, and the same call leaves them unlocked.
+    unlockMip.downloaded = 0;
+    HWR_UnlockCachedPatch(&unlockGL);
+    CHECK(changeTags == 2 && zone.at(unlockMip.data).tag == PU_HWRCACHE_UNLOCKED);
+    HWR_UnlockCachedPatch(nullptr);
+    // HWR_UpdatePatchMipmap remakes the pixels every time, so it unlocks every time.
+    std::puts("update a patch");
+    changeTags = generations = updates = 0;
+    updateMip.downloaded = 0;
+    for (unsigned i = 0; i < 3; ++i) {
+        HWR_UpdatePatchMipmap(&patchC, &updateMip);
+        CHECK(generations == i + 1 && changeTags == i + 1 && locked() == 0);
+        CHECK(zone.at(updateMip.data).tag == PU_HWRCACHE_UNLOCKED);
+    }
+    CHECK(updates == 2);
+    blended();
+    for (auto &entry : zone) std::free(entry.first);
+    std::puts("cache unlock: the pixels are unlocked once, and drawing what the GPU has never touches the zone");
+    return 0;
+}

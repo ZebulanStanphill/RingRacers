@@ -922,6 +922,16 @@ Use the CTest filter under Running to select the cases below by name.
   spring's hitbox is still projected, for the hitbox view), that the sprite submissions call no spring clipping, and
   that no name from the earlier silhouette clipping, including the driver's spring stencil mask calls, is left in the
   hardware sources. What the test doesn't cover: the sprite submissions themselves are checked as text only.
+- **Texture cache unlocking:** `cache_unlock` executes the production `HWR_GetTexture`, `HWR_GetLevelFlat`,
+  `HWR_GetRawFlat`, `HWR_GetPatch`, `HWR_GetSpriteBrightmap`, `HWR_UpdatePatchMipmap`, `HWR_UnlockCachedPatch`,
+  and the model texture lookup `HWR_GetBlendedTexture` against a model of the zone allocator. After every call no
+  `PU_HWRCACHE` (or `PU_HWRMODELTEXTURE`) block is left locked, and the pixels a call makes end it as
+  `PU_HWRCACHE_UNLOCKED`. For a texture the GPU already has, repeated calls make no pixels, upload nothing, and
+  never call `Z_ChangeTag`, including after the zone purged the pixels. After the GPU's textures are flushed, with
+  the pixels purged or still there, the call makes them again or tags them again once. Four negative controls
+  (`cache_unlock_*_control`, generated from copies of the production text) must fail a check: one that unlocks
+  everything again (the earlier behavior), one that never unlocks, and the model texture lookup and
+  `HWR_UnlockCachedPatch` each unlocking again by itself. The makers of pixels and the drivers are stubs.
 - **Shared brightmap textures:** `shared_brightmap_texture`, `shared_brightmap_flat`
   and `shared_brightmap_patch` execute production texture/texture-flat and patch
   collection after the same mipmap was used as a brightmap. Its flag must be clear

@@ -1208,11 +1208,13 @@ static void HWR_GetBlendedTexture(patch_t *patch, patch_t *blendpatch, INT32 ski
 					M_Memcpy(grMipmap->colormap->data, colormap, 256 * sizeof(UINT8));
 					HWR_CreateBlendedTexture(patch, blendpatch, grMipmap, skinnum, color);
 					HWD.pfnUpdateTexture(grMipmap);
+					// [ZE]: Remaking the texture locks its data, so this unlocks it (the other branch does not, see below).
+					Z_ChangeTag(grMipmap->data, PU_HWRMODELTEXTURE_UNLOCKED);
 				}
 				else
 					HWD.pfnSetTexture(grMipmap); // found the colormap, set it to the correct texture
-
-				Z_ChangeTag(grMipmap->data, PU_HWRMODELTEXTURE_UNLOCKED);
+				// [ZE]: A texture the GPU has and that kept its colormap is already unlocked, as when it was made, so it
+				// isn't unlocked again here.
 				return;
 			}
 		}
