@@ -52,7 +52,13 @@ A held present keeps the worker busy while the caller overwrites vertices,
 indices, surfaces, a transform, and a sky loop. Readback checks the original
 pixels. A second scene sends more than the test ring's 16 KiB capacity before
 readback and checks wrap and sync counts. A sequence of 16 frames checks that
-every frame presents and that at most one present is outstanding.
+every frame presents and that at most one present is outstanding. A third holds the
+worker while texture uploads and an update are queued, overwrites the pixels the caller
+gave, and checks that the draws afterward show the original ones (so nothing waited
+for the worker, which would hang the held present), that the names are given at once
+and not given twice, that `TF_TRANSPARENT` is set for a chromakeyed hole and for
+nothing else, and that a delete, a flush, and a second upload after queued ones find
+every texture.
 
 A desktop variant (built without `_UWP`) exists only where the extracted code
 differs under `_UWP`: it is the one check that the UWP changes stay off desktop
@@ -274,6 +280,20 @@ Use the CTest filter under Running to select the cases below by name.
   with rounded dimensions, full pages, fence-deferred frees, coalescing, and
   empty-page reset. GPU sampling and Xbox resource creation timing require
   renderer captures and device testing; see [atlas notes](../docs/viberant-texture-atlas.md).
+
+- **Texture uploads on the driver thread:** `viberant_texture_upload` tests what the
+  main thread works out when it queues an upload (`texture_upload.h`, a header with no
+  dependencies). The bytes it copies equal what the driver's conversion reads, for each
+  format it converts, and a format it doesn't convert is refused. Its chromakey scan sets
+  `TF_TRANSPARENT` exactly where a frozen copy of the conversion loop in
+  `UpdateTextureInternal` does, on 4,000 seeded textures of every format with holes and
+  without (an alpha byte equal to the chromakey is not a hole, a texture that isn't
+  chromakeyed has none). The name counter is checked in order, at the end of its range
+  (`Reserve` stops before the last name and never gives a name again after `Generate`
+  wraps), and from four threads reserving while another generates, where no name comes
+  twice. Negative controls show the comparisons can fail: a scan that reads AP_88's alpha
+  byte as an index, one that skips the last pixel, one that finds nothing, and a counter
+  that reads and then writes.
 
 - **Plane polygon loops:** `plane_polygon_loops` runs the production plane polygon
   construction and seg adjustment on a four-subsector map whose partitions cross a

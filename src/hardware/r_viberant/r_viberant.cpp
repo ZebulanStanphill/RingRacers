@@ -21,6 +21,7 @@
 #include "mips.h"
 #include "custom_shader.h"
 #include "texture_atlas.h"
+#include "texture_upload.h"
 #include "../hw_glsl.h"
 #ifdef _WIN32
 #include <d3dcompiler.h>
@@ -533,11 +534,13 @@ void RetireTexture(Texture &texture)
 
 // Keyed by name, as in OpenGL. Pointers to them stay valid until they're erased.
 std::unordered_map<UINT32, Texture> g_textures;
-UINT32 g_nextTextureName = 1;
+// The main thread reserves the names of the textures it queues (see VibeRant_SetTexture in viberant_thread.cpp)
+TextureNames g_textureNames;
 UINT64 g_textureBytes = 0;
 
 // r_opengl.c's NOTEXTURE_NUM, the texture bound to stop texturing (it never gets any data)
 constexpr UINT32 kNoTexture = 0xFFFFFFFFu;
+static_assert(kNoTexture == TextureNames::kNone);
 
 UINT32 g_texDownloaded = 0; // r_opengl.c's tex_downloaded
 Texture *g_units[2] = {nullptr, nullptr}; // what's bound to texture units 0 and 1
@@ -558,15 +561,7 @@ Texture *FindTexture(UINT32 name)
 
 UINT32 GenTexture()
 {
-	UINT32 name;
-
-	do
-	{
-		name = g_nextTextureName++;
-		if (g_nextTextureName == kNoTexture)
-			g_nextTextureName = 1;
-	} while (name == 0 || name == kNoTexture || g_textures.count(name));
-
+	const UINT32 name = g_textureNames.Generate([](UINT32 name) { return g_textures.count(name) != 0; });
 	g_textures[name].id = name;
 	return name;
 }
@@ -1287,8 +1282,9 @@ UINT GetSampler(Texture *texture)
 	return texture->sampler = index;
 }
 
-// r_opengl.c's UpdateTexture
-void UpdateTextureInternal(GLMipmap_t *pTexInfo)
+// r_opengl.c's UpdateTexture. keepName is for an upload the main thread queued: its texture has its name already, and
+// is created under it if there is none yet.
+void UpdateTextureInternal(GLMipmap_t *pTexInfo, bool keepName = false)
 {
 	UINT32 num = pTexInfo->downloaded;
 	const INT32 w = pTexInfo->width, h = pTexInfo->height;
@@ -1298,8 +1294,13 @@ void UpdateTextureInternal(GLMipmap_t *pTexInfo)
 	// Generate a new texture name.
 	if (!num || !FindTexture(num))
 	{
-		num = GenTexture();
-		pTexInfo->downloaded = num;
+		if (keepName && num)
+			g_textures[num].id = num;
+		else
+		{
+			num = GenTexture();
+			pTexInfo->downloaded = num;
+		}
 	}
 
 	if (w > 0 && h > 0 && pImgData)
@@ -2532,6 +2533,36 @@ void VibeRant_ClearBuffer(FBOOLEAN ColorMask, FBOOLEAN DepthMask, FRGBAFloat *Cl
 }
 
 void BindTextureName(UINT32 name, bool brightmap) { BindDownloadedTexture(name, brightmap); }
+
+UINT32 ReserveTextureName() { return g_textureNames.Reserve(); }
+
+// What the driver thread does for an upload the main thread queued: SetTextureInternal's or UpdateTexture's work on a copy of
+// what the texture was and of its data, so it never reads or writes the game's GLMipmap_t, which the game goes on using.
+// owner is only remembered, for Flush to clear its name: it is not read here.
+void UploadQueuedTexture(const QueuedTexture &upload, const void *data)
+{
+	GLMipmap_t copy = {};
+	copy.format = upload.format;
+	copy.data = const_cast<void *>(data);
+	copy.flags = upload.flags;
+	copy.width = upload.width;
+	copy.height = upload.height;
+	copy.downloaded = upload.name;
+	UpdateTextureInternal(&copy, true);
+
+	if (upload.list)
+	{
+		Texture *texture = FindTexture(upload.name);
+		if (texture)
+		{
+			texture->listed = true;
+			texture->mipmap = upload.owner;
+			texture->listFormat = upload.format;
+			texture->listWidth = upload.width;
+			texture->listHeight = upload.height;
+		}
+	}
+}
 
 void VibeRant_SetTexture(GLMipmap_t *texture)
 {

@@ -328,6 +328,22 @@ add_test(NAME viberant_texture_atlas COMMAND viberant_texture_atlas)
 set_tests_properties(viberant_texture_atlas PROPERTIES TIMEOUT 60
     ENVIRONMENT "UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1")
 
+# What the main thread works out when it queues a texture upload for the VibeRant driver thread: a header with no dependencies.
+add_executable(viberant_texture_upload viberant-texture-upload.cpp)
+target_compile_features(viberant_texture_upload PRIVATE cxx_std_17)
+target_include_directories(viberant_texture_upload PRIVATE "${RR_SOURCE_DIR}/src")
+target_compile_options(viberant_texture_upload PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+find_package(Threads REQUIRED)
+target_link_libraries(viberant_texture_upload PRIVATE Threads::Threads)
+if(RR_SANITIZERS)
+    target_compile_options(viberant_texture_upload PRIVATE -fsanitize=address,undefined
+        -fno-sanitize-recover=all -fno-omit-frame-pointer)
+    target_link_options(viberant_texture_upload PRIVATE -fsanitize=address,undefined)
+endif()
+add_test(NAME viberant_texture_upload COMMAND viberant_texture_upload)
+set_tests_properties(viberant_texture_upload PROPERTIES TIMEOUT 120
+    ENVIRONMENT "UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1")
+
 # What VibeRant Metal's presenter does with a frame when its window may be out of sight: a header with no dependencies,
 # since the presenter itself is Objective-C++ and only builds on macOS.
 add_executable(metal_present_seen metal-present-seen.cpp)

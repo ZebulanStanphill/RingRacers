@@ -103,6 +103,20 @@ void VibeRant_CreateModelVBOs(model_t* model);
 void VibeRant_RenderSkyDome(gl_sky_t* sky);
 
 void BindTextureName(UINT32 name, bool brightmap);
+// A texture upload the main thread queued: the texture as it was when the game asked (the game goes on using its
+// GLMipmap_t and frees the data), under a name the main thread reserved. list is for a SetTexture, which also lists the texture
+// for a flush, as owner, which the driver thread doesn't read. The pixels are in the command's data, if there are any.
+struct QueuedTexture
+{
+	UINT32 name;
+	GLMipmap_t *owner;
+	GLTextureFormat_t format;
+	UINT32 flags;
+	UINT16 width, height;
+	bool list, hasData;
+};
+UINT32 ReserveTextureName(); // 0 for none, which the main thread covers by uploading itself
+void UploadQueuedTexture(const QueuedTexture &upload, const void *data);
 int CachedPortalSupport();
 bool TextureFlushPending();
 bool SurfaceProbePending();

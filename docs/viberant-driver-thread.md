@@ -35,7 +35,7 @@ directly.
 | `DrawPolygon`, `DrawIndexedTriangles`, `Draw2DLine`, `ClearBuffer`, `SetTransform`, `SetPortalPlane`, `SetScreenPalette` | Queued with copies of pointed-to arguments. Indexed draws copy through the highest referenced index. |
 | `DrawModel` | Queued with copied transform and surface, and with the scale of the model's texture coordinates and whether its VBOs match that scale, both read when the draw is queued. The worker applies the scale to the model's original coordinates, so the engine rewrites a sprite-textured model's coordinates without draining. Loaded models stay allocated, and VBO creation is synchronous. |
 | `RenderSkyDome` | Copies the sky descriptor and loops for a draw from the existing GPU buffer. Rebuilds are synchronous because they read the source vertices and update the caller's descriptor. A queued draw without a GPU buffer or source data skips the draw and logs once. |
-| `SetTexture` | Binds a copied name and brightmap flag, or unbinds for null. Uploads for textures without names are synchronous, as are `UpdateTexture`, `DeleteTexture`, and `ClearMipMapCache`. |
+| `SetTexture`, `UpdateTexture` | `SetTexture` binds a copied name and brightmap flag, or unbinds for null. An upload of a texture without a name, and an `UpdateTexture`, are queued with a copy of the texture's format, flags, size, and pixels; see below. `DeleteTexture` and `ClearMipMapCache` are synchronous. |
 | `SetSpecialState` | Water surface, model lighting, and palette rendering queue. A changed shader option, texture filter, atlas, or anisotropy setting is synchronous. The last shader option is cached to skip redundant calls. |
 | `SetBlend`, `GClipRect`, `SetShader`, `UnSetShader`, `SetShaderInfo`, `MakeScreenTexture`, `MakeScreenFinalTexture`, `DrawScreenFinalTexture`, `PostImgRedraw` | Queued. The post-image shader samples per pixel, so it needs only the copied time and effect type. |
 | `SetPortalStencil`, `ResetPortalDepth`, `FillVoid`, `DrawPortalAperture` | Queued, with copied aperture vertices. An aperture reports accepted. GPU failures can still prevent a draw. |
@@ -71,8 +71,25 @@ D3D presenters, the D3D paths in the device core, and the UWP perf call.
 | `I_UWPProfileDriverThread` | Registers the worker with the sampler using a locked thread handle. The sampler resumes the main thread before sampling the worker. |
 | `I_UWPKeepDriverThreadOffSystemCache` | Called by the worker as it starts, on its own thread. It keeps the worker on the main thread's processors, so the queue's cache lines stay in one L2 cache. |
 
-Queued texture binding never dereferences a `GLMipmap_t`. The upload and
-flush paths can retain and update that object only in synchronous calls.
+Queued texture binding never dereferences a `GLMipmap_t`.
+
+**Queued texture uploads.** The game puts a texture's data back in its cache the moment `SetTexture` returns, and changes
+the `GLMipmap_t` when it likes, so a queued upload carries a copy of what the synchronous one read: the format, flags,
+width, height, and the pixels (`width * height` times 1, 2, or 4 bytes, by format), in the command. The worker converts
+the copy with the same code as before, on a `GLMipmap_t` of its own, so it never reads or writes the game's. It keeps the
+game's pointer only as the key `ClearMipMapCache` clears the name through, and a flush is synchronous, as is
+`DeleteTexture`, so every queued upload has run before either reads it. Two things the synchronous upload gave the game's
+`GLMipmap_t` are given by the main thread, when it queues: the name (`downloaded`) and `TF_TRANSPARENT` for a chromakeyed
+palette texture with a hole (the game builds walls from the flag right after the upload). The main thread reserves the name
+from the counter the worker's own names come from (`TextureNames` in `texture_upload.h`), so the two never give one name
+twice, and a draw can bind it before the worker has made the texture: the bind comes after the upload in the queue. An
+`UpdateTexture` of a texture that has a name keeps it, and creates the texture under it if the worker has none. Once the
+counter has been through all 4,294,967,294 names, which would take years of uploading, the main thread uploads
+synchronously, since a name must then be checked against the textures that exist. A synchronous upload also covers a texture
+of a format the driver doesn't convert, and pixels larger than a quarter of the queue (a 1024x1024 texture is 4 MB, the most it
+takes in the 16 MB queue). The palette a palette texture is converted with, the texture filter, the atlas, and anisotropy are
+changed only in synchronous calls, so they are what they were when the game asked. The perf line counts the uploads queued
+per second and their bytes, and the `texture uploads` syncs left are the ones above.
 The worker can set an atomic texture-flush request. Shader eligibility and
 render-target dimensions only change in synchronous calls. The placement
 fallback flag is atomic because a worker present can change the next frame's

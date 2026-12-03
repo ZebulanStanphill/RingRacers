@@ -480,6 +480,7 @@ static const char *const kOracles[]={
     "sky", "model-buffered", "model-lerped", "model-fallback", "rings", "growth",
     "blend-invisible", "blend-invisible-depth", "blend-invisible-restore", "blend-remap-mask", "blend-remap-restore",
     "void-fill", "void-claim", "void-translucent", "void-depth", "void-viewport", "void-portal",
+    "async-texture",
     "custom-none", "custom-layout-poly", "custom-layout-sky", "custom-layout-model", "custom-replace-invalid", "custom-replace-recover", "custom-sprite-clip", "custom-model-kept", "custom-model-lighting", "custom-water-refraction",
 #ifdef HAVE_VIBERANT_D3D
     "driver-copy", "driver-wrap", "driver-pacing", "driver-syncs",
@@ -1840,6 +1841,90 @@ int main(int argc,char **argv) {
             require("driver-pacing",peak==(threaded ? 1 : 0),"peak queued presents is wrong");
         }
 #endif
+        // Texture uploads are queued with a copy of their pixels, under a name the caller is given at once: the game puts its data
+        // back in the cache and changes its GLMipmap_t as soon as the call returns, and draws bind the name before the driver
+        // thread has made the texture. Holding the worker in a present keeps everything queued from running before the data is
+        // overwritten, and a call that waited for the worker would hang the gate (the test then fails). Without the gate, this
+        // is the same set of calls on a driver that uploads at once.
+        {
+            auto uploadHold=[&](bool on) {
+#ifdef HAVE_VIBERANT_D3D
+                if(!threaded) return;
+                std::unique_lock<std::mutex> lock(presentMutex);
+                if(on) {
+                    holdPresent=true; lock.unlock();
+                    VibeRant_FinishUpdate(0);
+                    lock.lock();
+                    if(!presentCondition.wait_for(lock,std::chrono::seconds(5),[] { return presentBlocked; }))
+                        throw std::runtime_error("async-texture: the present did not reach the gate");
+                } else {
+                    holdPresent=false; presentCondition.notify_all();
+                }
+#else
+                (void)on;
+#endif
+            };
+            auto fill=[](std::vector<UINT8> &data,RGB c) { for(size_t i=0;i<data.size();i+=4) { data[i]=(UINT8)c[0]; data[i+1]=(UINT8)c[1]; data[i+2]=(UINT8)c[2]; data[i+3]=255; } };
+            const RGB red={220,48,24}, green={32,224,80}, blue={24,64,224}, garbage={250,250,10};
+            std::vector<UINT8> aData(16*16*4), bData(16*16*4), cData(16*16*4);
+            fill(aData,red); fill(bData,blue); fill(cData,green);
+            GLMipmap_t a={}, b={}, c={};
+            for(auto *t:{&a,&b,&c}) { t->format=GL_TEXFMT_RGBA; t->width=t->height=16; }
+            a.data=aData.data(); b.data=bData.data(); c.data=cData.data();
+            // A palette texture with a chromakey hole, one without, and one whose alpha byte is the chromakey
+            std::array<UINT8,4> holeIndices={0,255,0,0}, solidIndices={0,1,2,3}; std::array<UINT8,8> alphaIndices={0,255,1,255,2,255,3,255};
+            GLMipmap_t hole={}, solid={}, alphaOnly={}, noKey={};
+            hole.format=solid.format=noKey.format=GL_TEXFMT_P_8; alphaOnly.format=GL_TEXFMT_AP_88;
+            for(auto *t:{&hole,&solid,&alphaOnly,&noKey}) { t->width=t->height=2; t->flags=TF_CHROMAKEYED; }
+            noKey.flags=0;
+            hole.data=holeIndices.data(); solid.data=solidIndices.data(); alphaOnly.data=alphaIndices.data(); noKey.data=holeIndices.data();
+
+            uploadHold(true);
+            texture(&a);
+            require("async-texture",a.downloaded!=0,"SetTexture gave the texture no name");
+            fill(aData,garbage); // after the call: the driver has a copy
+            texture(&b);
+            const UINT32 bName=b.downloaded;
+            require("async-texture",bName!=0 && bName!=a.downloaded,"two textures got the same name");
+            // An update of a texture that has its name keeps the name, and is a copy as well
+            std::vector<UINT8> bNew(16*16*4); fill(bNew,green);
+            b.data=bNew.data(); updateTexture(&b); fill(bNew,garbage); b.data=bData.data(); fill(bData,garbage);
+            require("async-texture",b.downloaded==bName,"UpdateTexture changed the texture's name");
+            texture(&c);
+            texture(&hole); texture(&solid); texture(&alphaOnly); texture(&noKey);
+            // What the upload does to the game's own record of the texture is there before the worker has run anything
+            require("async-texture",(hole.flags&TF_TRANSPARENT)!=0,"a chromakeyed texture's hole did not set TF_TRANSPARENT");
+            require("async-texture",!(solid.flags&TF_TRANSPARENT),"a texture without a hole got TF_TRANSPARENT");
+            require("async-texture",!(alphaOnly.flags&TF_TRANSPARENT),"an alpha byte that is the chromakey got TF_TRANSPARENT");
+            require("async-texture",!(noKey.flags&TF_TRANSPARENT),"a texture that isn't chromakeyed got TF_TRANSPARENT");
+            // A flush of the cache clears what a SetTexture listed, queued or not
+            GLMipmap_t flushed={}; flushed.format=GL_TEXFMT_RGBA; flushed.width=flushed.height=16; flushed.data=cData.data();
+            texture(&flushed);
+            require("async-texture",flushed.downloaded!=0,"SetTexture gave the texture no name");
+            uploadHold(false);
+
+            // The first draw after the worker is released needs the names to be the textures
+            reset(); texture(&a); textured(-.9f,-.3f); texture(&b); textured(.3f,.9f);
+            expect("async-texture",red,12,32); expect("async-texture",green,52,32);
+            texture(&c); textured(-.2f,.2f); expect("async-texture",green,32,32);
+            // Deleting and uploading again, and a flush after queued uploads
+            deleteTexture(&a);
+            require("async-texture",a.downloaded==0,"DeleteTexture left the texture's name");
+            fill(aData,blue); texture(&a);
+            require("async-texture",a.downloaded!=0,"SetTexture after a delete gave the texture no name");
+            reset(); texture(&a); textured(); expect("async-texture",blue,32,32);
+            function<void (*)()>("ClearMipMapCache")();
+            require("async-texture",a.downloaded==0 && flushed.downloaded==0 && hole.downloaded==0,"a flush left a listed texture's name");
+            // An update's texture isn't listed: its name stays through a flush, as with a synchronous upload
+            fill(aData,red); a.data=aData.data(); updateTexture(&a);
+            require("async-texture",a.downloaded!=0,"UpdateTexture of a texture without a name gave it none");
+            reset(); texture(&a); textured(); expect("async-texture",red,32,32);
+            function<void (*)()>("ClearMipMapCache")();
+            require("async-texture",a.downloaded!=0,"a flush cleared the name of a texture that was updated but never set");
+            for(auto *t:{&a,&b,&c,&flushed,&hole,&solid,&alphaOnly,&noKey}) deleteTexture(t);
+            unbindTextures();
+            VibeRant_FinishUpdate(0);
+        }
         std::array<float,18> modelVertices={-.8f,-.8f,1,.8f,-.8f,1,.8f,.8f,1,-.8f,-.8f,1,.8f,.8f,1,-.8f,.8f,1};
         std::array<float,18> modelNext=modelVertices, normals={}; std::array<float,12> uvs={};
         for(int i=2;i<18;i+=3) normals[i]=1;

@@ -4,6 +4,7 @@
 // Windows SDK headers must precede the game's boolean macro.
 #include "viberant_present.h"
 #include "viberant_thread.h"
+#include "texture_upload.h"
 
 #include "../../command.h"
 #include "../../doomstat.h"
@@ -82,6 +83,7 @@ struct ProducerStats
 	std::array<UINT64, std::size(kMainBatchNames)> mainBatches{};
 	Duration syncWait{}, frameWait{}, worstFrameWait{}, spaceWait{}, batchWait{};
 	UINT64 frames = 0, bytes = 0, peakBytes = 0, spaceWaits = 0, frameWaits = 0, wakes = 0, batchPasses = 0, batchWaits = 0;
+	UINT64 textureUploads = 0, textureUploadBytes = 0; // queued without a sync
 };
 
 struct WorkerStats
@@ -435,6 +437,8 @@ void Enqueue(Command command, size_t extra, RecordKind kind, Copy copy)
 	copy(reinterpret_cast<std::byte *>(record + 1) + sizeof(Command));
 	queue->frameBytes += size;
 	queue->Publish(size);
+	if (size == remaining)
+		++totalWraps;
 }
 
 template<class Command>
@@ -516,13 +520,14 @@ void LogQueuePerf(double seconds, const ProducerStats &sample)
 		if (wrote > 0)
 			usedMain += std::min(static_cast<size_t>(wrote), sizeof mainReasons - usedMain - 1);
 	}
-	I_OutputMsg("VibeRant perf: driver thread: on; per frame: worker busy %.2f ms (worst %.2f), main waited %.2f ms for the previous frame (worst %.2f) and %.2f ms for queue space; queue %.2f MB per frame (peak %.2f); frame waits %llu, space waits %llu; %.1f commands per frame found the worker asleep; syncs %.1f per second (%.2f ms waited)%s; batch passes per frame: %.2f on the driver thread, %.2f on the main thread%s; batch waits %llu (%.2f ms)\n",
+	I_OutputMsg("VibeRant perf: driver thread: on; per frame: worker busy %.2f ms (worst %.2f), main waited %.2f ms for the previous frame (worst %.2f) and %.2f ms for queue space; queue %.2f MB per frame (peak %.2f); frame waits %llu, space waits %llu; %.1f commands per frame found the worker asleep; syncs %.1f per second (%.2f ms waited)%s; batch passes per frame: %.2f on the driver thread, %.2f on the main thread%s; batch waits %llu (%.2f ms); texture uploads queued per second: %.1f (%.2f MB)\n",
 		Milliseconds(work.busy) / frames, Milliseconds(work.worstFrameBusy), Milliseconds(sample.frameWait) / frames,
 		Milliseconds(sample.worstFrameWait), Milliseconds(sample.spaceWait) / frames, sample.bytes / (1048576.0 * frames),
 		sample.peakBytes / 1048576.0, static_cast<unsigned long long>(sample.frameWaits),
 		static_cast<unsigned long long>(sample.spaceWaits), sample.wakes / frames, syncs / seconds,
 		Milliseconds(sample.syncWait), reasons, sample.batchPasses / frames, mainBatches / frames, mainReasons,
-		static_cast<unsigned long long>(sample.batchWaits), Milliseconds(sample.batchWait));
+		static_cast<unsigned long long>(sample.batchWaits), Milliseconds(sample.batchWait), sample.textureUploads / seconds,
+		sample.textureUploadBytes / 1048576.0);
 }
 
 } // namespace
@@ -557,7 +562,6 @@ boolean VibeRant_DriverAbandoned(void) { return abandoned; }
 
 SYNC_DRIVER(boolean, Init, Window, (), ())
 SYNC_DRIVER(void, SetPalette, Palette, (RGBA_t *palette), (palette))
-SYNC_DRIVER(void, UpdateTexture, TextureUpdate, (GLMipmap_t *texture), (texture))
 SYNC_DRIVER(void, DeleteTexture, TextureDelete, (GLMipmap_t *texture), (texture))
 SYNC_DRIVER(void, ReadRect, Readback, (INT32 x, INT32 y, INT32 w, INT32 h, INT32 stride, UINT16 *dest), (x, y, w, h, stride, dest))
 SYNC_DRIVER(void, ClearMipMapCache, TextureFlush, (), ())
@@ -905,18 +909,83 @@ void VibeRant_PostImgRedraw(float points[SCREENVERTS][SCREENVERTS][2])
 	Enqueue([=] { impl::VibeRant_PostImgRedraw(time, type); });
 }
 
+namespace
+{
+
+struct alignas(kAlignment) TextureUpload
+{
+	impl::QueuedTexture upload;
+
+	void operator()(std::byte *data)
+	{
+		impl::UploadQueuedTexture(upload, upload.hasData ? data : nullptr);
+	}
+};
+
+// Uploads a texture without waiting for the driver thread, and says whether it did. The driver thread gets a copy of
+// the texture as it is now: its format, flags, size, and pixels (the game puts the data back in its cache as soon as the
+// upload returns, and changes the GLMipmap_t when it likes), under a name the main thread gives it here, so that the
+// game's draws can bind it by name at once. They run after the upload on the driver thread, which is the order the
+// synchronous upload had. What the upload gave the game's GLMipmap_t is what the main thread does here as well: its name
+// (`downloaded`), and TF_TRANSPARENT for a hole in a chromakeyed texture (UpdateTextureInternal's loop finds those;
+// the walls the game builds from the flag come after the upload).
+// list is for SetTexture, which also puts the texture in the list a flush clears.
+// A texture is uploaded with a sync instead when its format isn't one the driver converts, when its pixels
+// are too big for the queue, and when there are no names left to give. DeleteTexture, a flush, and the other texture
+// calls that change what names mean still sync first, so they find every queued texture there.
+bool QueueTextureUpload(GLMipmap_t *texture, bool list)
+{
+	// As UpdateTextureInternal's test of whether there is anything to convert
+	const UINT8 *pixels = static_cast<const UINT8 *>(texture->data);
+	const bool hasData = texture->width > 0 && texture->height > 0 && pixels;
+	size_t bytes = 0;
+	if (hasData && !TextureSourceBytes(texture->format, texture->width, texture->height, &bytes))
+		return false;
+	// A big texture would wait for much of the queue to empty, and is rare
+	if (!Fits<TextureUpload>(bytes) || bytes > queue->capacity / 4)
+		return false;
+	const UINT32 name = texture->downloaded ? texture->downloaded : impl::ReserveTextureName();
+	if (!name)
+		return false;
+
+	UINT32 flags = texture->flags;
+	if (hasData && (flags & TF_CHROMAKEYED)
+		&& TextureHasChromakeyHole(texture->format, pixels, texture->width, texture->height, HWR_PATCHES_CHROMAKEY_COLORINDEX))
+		flags |= TF_TRANSPARENT;
+	texture->flags = flags;
+	texture->downloaded = name;
+
+	Enqueue(TextureUpload{{name, list ? texture : nullptr, texture->format, flags, texture->width, texture->height, list, hasData}},
+		bytes, RecordKind::Draw, [=](std::byte *data) { if (bytes) std::memcpy(data, pixels, bytes); });
+	++stats.textureUploads;
+	stats.textureUploadBytes += bytes;
+	return true;
+}
+
+} // namespace
+
 void VibeRant_SetTexture(GLMipmap_t *texture)
 {
 	if (!Queued())
 		return impl::VibeRant_SetTexture(texture);
 	if (texture && !texture->downloaded)
 	{
+		if (QueueTextureUpload(texture, true))
+			return;
 		Sync(SyncReason::TextureUpload);
 		return impl::VibeRant_SetTexture(texture);
 	}
 	const UINT32 name = texture ? texture->downloaded : 0;
 	const bool brightmap = texture && (texture->flags & TF_BRIGHTMAP);
 	Enqueue([=] { impl::BindTextureName(name, brightmap); });
+}
+
+void VibeRant_UpdateTexture(GLMipmap_t *texture)
+{
+	if (Queued() && texture && QueueTextureUpload(texture, false))
+		return;
+	Sync(SyncReason::TextureUpdate);
+	impl::VibeRant_UpdateTexture(texture);
 }
 
 void VibeRant_SetSpecialState(hwdspecialstate_t state, INT32 value)
