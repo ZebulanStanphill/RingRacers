@@ -164,8 +164,52 @@ set(BinLibs
 	WindowsApp.lib
 )
 
-# The engine is compiled with clang-cl, while this executable uses MSVC link.exe.
-# Resolve compiler-rt from that exact compiler, rather than another LLVM on PATH.
+# Optional ThinLTO link using lld-link through a wrapper that strips MSBuild's MSVC-only /WINMD flags.
+set(RR_LLD_LINK "" CACHE FILEPATH "lld-link used to link the ThinLTO UWP executable")
+if(RR_LLD_LINK)
+	if(NOT EXISTS "${RR_LLD_LINK}")
+		message(FATAL_ERROR "RR_LLD_LINK does not exist: ${RR_LLD_LINK}")
+	endif()
+	set(_lld_wrapper "${CMAKE_CURRENT_BINARY_DIR}/lld-link-uwp.exe")
+	if(NOT EXISTS "${_lld_wrapper}")
+		message(FATAL_ERROR "${_lld_wrapper} not found; build.ps1 builds it")
+	endif()
+	file(TO_NATIVE_PATH "${RR_LLD_LINK}" _lld_link_native)
+	set(_lld_cfg "${CMAKE_CURRENT_BINARY_DIR}/lld-link-uwp.txt")
+	set(_lld_cfg_content "${_lld_link_native}\n")
+	if(NOT EXISTS "${_lld_cfg}")
+		set(_lld_cfg_old "")
+	else()
+		file(READ "${_lld_cfg}" _lld_cfg_old)
+	endif()
+	if(NOT _lld_cfg_old STREQUAL _lld_cfg_content)
+		file(WRITE "${_lld_cfg}" "${_lld_cfg_content}")
+	endif()
+	file(TO_NATIVE_PATH "${CMAKE_CURRENT_BINARY_DIR}" _lld_dir_native)
+	set(_lld_props "${CMAKE_CURRENT_BINARY_DIR}/lld-link.props")
+	set(_lld_props_content
+		"<Project xmlns=\"http://schemas.microsoft.com/developer/msbuild/2003\">\n"
+		"  <PropertyGroup>\n"
+		"    <LinkToolExe>lld-link-uwp.exe</LinkToolExe>\n"
+		"    <LinkToolPath>${_lld_dir_native}\\</LinkToolPath>\n"
+		"  </PropertyGroup>\n"
+		"</Project>\n")
+	string(CONCAT _lld_props_text ${_lld_props_content})
+	if(NOT EXISTS "${_lld_props}")
+		set(_lld_props_old "")
+	else()
+		file(READ "${_lld_props}" _lld_props_old)
+	endif()
+	if(NOT _lld_props_old STREQUAL _lld_props_text)
+		file(WRITE "${_lld_props}" "${_lld_props_text}")
+	endif()
+	set_target_properties(${PROJECT_NAME} PROPERTIES VS_USER_PROPS "${_lld_props}")
+	# Match MSVC link.exe's AppContainer PE subsystem and OS version (6.2 instead of lld-link's default 6.0).
+	target_link_options(${PROJECT_NAME} PRIVATE /SUBSYSTEM:WINDOWS,6.02 /OSVERSION:6.02)
+endif()
+
+# The engine is compiled with clang-cl. Resolve compiler-rt from that exact compiler,
+# rather than another LLVM on PATH.
 option(RR_PGO_GENERATE "Link the engine's instrumentation runtime" OFF)
 set(RR_PGO_CLANG_CL "" CACHE FILEPATH "clang-cl used to build the engine")
 if(RR_PGO_GENERATE)

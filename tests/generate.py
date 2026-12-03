@@ -265,6 +265,10 @@ def generate(engine, output):
     for callback in ("CheckLine", "GetSectors", "GetPrecipSectors"):
         prefix = game_map.function("PIT_" + callback).split("\n\tif (P_BoxOnLineSide", 1)[0]
         if callback == "CheckLine":
+            # ThinLTO can inline P_BlockLinesIteratorInternal into P_CheckPosition; PIT_CheckLine
+            # must stay noinline so LLVM cannot use its g_tm.thing dereference to drop the null-mover guard.
+            if "ATTRNOINLINE FUNCNOINLINE" not in prefix.split("{", 1)[0]:
+                raise ValueError("PIT_CheckLine must keep ATTRNOINLINE FUNCNOINLINE under ThinLTO")
             # The test stands in for the fault of reading through a cleared g_tm.thing.
             if prefix.count(mover_read) != 1:
                 raise ValueError("PIT_CheckLine no longer reads g_tm.thing before its box test as the test expects")

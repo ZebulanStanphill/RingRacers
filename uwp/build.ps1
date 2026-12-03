@@ -77,8 +77,18 @@ if ($LASTEXITCODE -ne 0) { throw "Could not list committed PGO profiles" }
 if ($Pgo -eq "auto") { $Pgo = if ($RawProfiles.Count) { "use" } else { "off" } }
 Write-Host "PGO mode: $Pgo"
 $ClangCl = (Get-Command clang-cl -ErrorAction Stop).Source
+$LlvmBin = Split-Path $ClangCl
+$LlvmLib = Join-Path $LlvmBin "llvm-lib.exe"
+$LldLink = Join-Path $LlvmBin "lld-link.exe"
+foreach ($ToolPath in $LlvmLib, $LldLink) {
+	if (-not (Test-Path $ToolPath)) {
+		throw "$ToolPath was not found beside $ClangCl."
+	}
+}
 $EnginePgo = @("-DSRB2_CONFIG_PGO_GENERATE=OFF", "-DSRB2_CONFIG_PGO_USE=")
 $AppPgo = @("-DRR_PGO_GENERATE=OFF", "-DRR_PGO_CLANG_CL=$($ClangCl.Replace('\', '/'))")
+$EngineLto = @("-DCMAKE_AR=$($LlvmLib.Replace('\', '/'))", "-DSRB2_CONFIG_THINLTO=ON")
+$AppLto = @("-DRR_LLD_LINK=$($LldLink.Replace('\', '/'))")
 if ($Pgo -eq "generate") {
 	$EnginePgo = @("-DSRB2_CONFIG_PGO_GENERATE=ON", "-DSRB2_CONFIG_PGO_USE=")
 	$AppPgo[0] = "-DRR_PGO_GENERATE=ON"
@@ -118,7 +128,7 @@ if ($Pgo -eq "use") {
 
 Push-Location $Source
 try {
-	Exec { cmake --preset $Preset "-DCMAKE_C_COMPILER=$ClangCl" "-DCMAKE_CXX_COMPILER=$ClangCl" @EnginePgo }
+	Exec { cmake --preset $Preset "-DCMAKE_C_COMPILER=$ClangCl" "-DCMAKE_CXX_COMPILER=$ClangCl" @EngineLto @EnginePgo }
 	Exec { cmake --build --preset $Preset }
 }
 finally {
@@ -164,10 +174,14 @@ if (-not (Test-Path (Join-Path $Angle "bin/UAP/x64/libGLESv2.dll"))) {
 	Expand-Archive -Force $AnglePackage $Angle
 }
 
+New-Item -ItemType Directory -Force $UwpBuild | Out-Null
+$LldWrapper = Join-Path $UwpBuild "lld-link-uwp.exe"
+Exec { & $ClangCl /nologo /O2 /std:c++17 /EHsc (Join-Path $Root "lld_link_uwp.cpp") "/Fe:$LldWrapper" "/Fo:$(Join-Path $UwpBuild 'lld_link_uwp.obj')" }
+
 # The package's version ends with the Build workflow's run number, so each build's package is newer than the last; a
 # local build ends in 0
 $PackageRevision = if ($env:GITHUB_RUN_NUMBER) { $env:GITHUB_RUN_NUMBER } else { "0" }
-Exec { cmake -S $Root -B $UwpBuild -G "Visual Studio 17 2022" -A x64 @AppPgo "-DRR_PACKAGE_REVISION=$PackageRevision" "-DRR_DIR=$($LibBuild.Replace('\', '/'))" "-DSDL_DIR=$($SdlOut.Replace('\', '/'))" "-DANGLE_DIR=$($Angle.Replace('\', '/'))" }
+Exec { cmake -S $Root -B $UwpBuild -G "Visual Studio 17 2022" -A x64 @AppLto @AppPgo "-DRR_PACKAGE_REVISION=$PackageRevision" "-DRR_DIR=$($LibBuild.Replace('\', '/'))" "-DSDL_DIR=$($SdlOut.Replace('\', '/'))" "-DANGLE_DIR=$($Angle.Replace('\', '/'))" }
 Exec { cmake --build $UwpBuild --config Release }
 
 Write-Host ""

@@ -415,7 +415,7 @@ if(SRB2_CONFIG_ENABLE_WEBM_MOVIES)
 	target_compile_definitions(SRB2SDL2 PRIVATE -DSRB2_CONFIG_ENABLE_WEBM_MOVIES)
 endif()
 
-# [UWP]: Settings for the UWP build: libuwp, the Xbox One CPU target, and the optional profile-guided optimization (PGO) options.
+# [UWP]: Settings for the UWP build: libuwp, the Xbox One CPU target, optional ThinLTO, and optional profile-guided optimization (PGO) options.
 if(SRB2_CONFIG_UWP)
 	target_link_libraries(SRB2SDL2 PRIVATE LIBUWP)
 
@@ -429,17 +429,22 @@ if(SRB2_CONFIG_UWP)
 		# difference of two coordinates), which changes results where upstream's fixed-point math overflows.
 		target_compile_options(SRB2SDL2 PRIVATE "/clang:-fwrapv")
 
+		set(_clang_prefix "")
+		if(CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+			set(_clang_prefix "/clang:")
+		endif()
+		option(SRB2_CONFIG_THINLTO "Build the UWP engine with ThinLTO" OFF)
+		if(SRB2_CONFIG_THINLTO)
+			target_compile_options(SRB2SDL2 PRIVATE "${_clang_prefix}-flto=thin")
+		endif()
+
 		option(SRB2_CONFIG_PGO_GENERATE "Instrument the UWP engine for PGO" OFF)
 		set(SRB2_CONFIG_PGO_USE "" CACHE FILEPATH "Merged LLVM instrumentation profile (.profdata)")
 		if(SRB2_CONFIG_PGO_GENERATE AND SRB2_CONFIG_PGO_USE)
 			message(FATAL_ERROR "PGO generation and use are mutually exclusive")
 		endif()
-		set(_pgo_prefix "")
-		if(CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
-			set(_pgo_prefix "/clang:")
-		endif()
 		if(SRB2_CONFIG_PGO_GENERATE)
-			target_compile_options(SRB2SDL2 PRIVATE "${_pgo_prefix}-fprofile-instr-generate")
+			target_compile_options(SRB2SDL2 PRIVATE "${_clang_prefix}-fprofile-instr-generate")
 			target_compile_definitions(SRB2SDL2 PRIVATE SRB2_PGO_GENERATE)
 			target_sources(SRB2SDL2 PRIVATE sdl/i_uwppgo.cpp)
 		elseif(SRB2_CONFIG_PGO_USE)
@@ -447,9 +452,9 @@ if(SRB2_CONFIG_UWP)
 				message(FATAL_ERROR "SRB2_CONFIG_PGO_USE must name an existing .profdata file")
 			endif()
 			target_compile_options(SRB2SDL2 PRIVATE
-				"${_pgo_prefix}-fprofile-instr-use=${SRB2_CONFIG_PGO_USE}"
-				"${_pgo_prefix}-Wno-profile-instr-unprofiled"
-				"${_pgo_prefix}-Wno-profile-instr-out-of-date")
+				"${_clang_prefix}-fprofile-instr-use=${SRB2_CONFIG_PGO_USE}"
+				"${_clang_prefix}-Wno-profile-instr-unprofiled"
+				"${_clang_prefix}-Wno-profile-instr-out-of-date")
 		endif()
 	endif()
 endif()

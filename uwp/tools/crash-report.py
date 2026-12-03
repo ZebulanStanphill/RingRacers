@@ -18,7 +18,7 @@ def read_map(path):
             continue
         m = re.match(r"\s*([0-9a-fA-F]{4}):([0-9a-fA-F]{8})\s+(\S+)\s+([0-9a-fA-F]{16})\s+(.*)$", line) if insyms else None
         if m and int(m[4], 16):
-            syms.append((int(m[4], 16) - base, m[3], m[5].split()[-1] if m[5].split() else ""))
+            syms.append((int(m[4], 16) - base, re.sub(r"\.llvm\.\d+$", "", m[3]), m[5].split()[-1] if m[5].split() else ""))
     syms.sort()
     return syms
 

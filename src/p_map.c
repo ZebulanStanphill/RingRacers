@@ -1971,7 +1971,9 @@ static boolean P_UsingStepUp(mobj_t *thing)
 // PIT_CheckLine
 // Adjusts g_tm.floorz and g_tm.ceilingz as lines are contacted
 //
-static BlockItReturn_t PIT_CheckLine(line_t *ld)
+// [ZE]: Keep PIT_CheckLine out of line so LTO cannot inline it into P_BlockLinesIteratorInternal
+// and use its dereference of g_tm.thing to infer g_tm.thing != NULL and drop the null-mover guard.
+static ATTRNOINLINE FUNCNOINLINE BlockItReturn_t PIT_CheckLine(line_t *ld)
 {
 	const fixed_t thingtop = g_tm.thing->z + g_tm.thing->height;
 	opening_t open = {0};

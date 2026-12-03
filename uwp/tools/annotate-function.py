@@ -29,7 +29,7 @@ for line in open(mapfile, errors="replace"):
         continue
     m = re.match(r"\s*([0-9a-fA-F]{4}):([0-9a-fA-F]{8})\s+(\S+)\s+([0-9a-fA-F]{16})\s+(.*)$", line)
     if m and int(m[4], 16):
-        syms.append((int(m[4], 16) - base, m[3]))
+        syms.append((int(m[4], 16) - base, re.sub(r"\.llvm\.\d+$", "", m[3])))
 syms.sort()
 starts = [s[0] for s in syms]
 

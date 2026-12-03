@@ -62,7 +62,8 @@ def read_map(path):
             if addr == 0:
                 continue
             obj = m[5].split()[-1] if m[5].split() else ""
-            syms.append((addr - base, undecorate(m[3]), obj))
+            sym = re.sub(r"\.llvm\.\d+$", "", m[3])
+            syms.append((addr - base, undecorate(sym), obj))
     syms.sort()
     return syms
 
