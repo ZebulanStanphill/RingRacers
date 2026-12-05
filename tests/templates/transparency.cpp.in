@@ -6,6 +6,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <numeric>
+#include <random>
 #include <set>
 #include <vector>
 #include "doomstat.h"
@@ -132,6 +134,7 @@ boolean HWR_DrawModel(gl_vissprite_t *spr) {
 @@SHADOW_SHEAR@@
 @@SPRITE_VERTICES@@
 #define ABS(x) ((x) < 0 ? -(x) : (x))
+@@SORT_MACROS@@
 @@DRAW_NODES@@
 @@ADD_WALL@@
 static std::vector<std::pair<sector_t *, boolean>> fogFaces;
@@ -149,34 +152,18 @@ void HWR_RenderWall(FOutVector *, FSurfaceInfo *surf, FBITFIELD, boolean, INT32 
     draws.push_back(-light);
     composite(pixel, {surf->PolyColor.s.red/255.f, surf->PolyColor.s.green/255.f, surf->PolyColor.s.blue/255.f}, 0.5f);
 }
-// qsort may reorder equivalent elements. Exercise a second legal ordering so
-// this regression also fails on hosts whose libc happens to keep ties stable.
-static bool reverseSortTies;
-static void NodeSort(void *base, size_t count, size_t size,
-    int (*compare)(const void *, const void *)) {
-    std::qsort(base, count, size, compare);
-    if (!reverseSortTies) return;
-    assert(size == sizeof(size_t));
-    auto *indices = static_cast<size_t *>(base);
-    for (size_t first = 0, end; first < count; first = end) {
-        for (end = first+1; end < count && compare(&indices[first], &indices[end]) == 0; ++end) {}
-        std::reverse(indices+first, indices+end);
-    }
-}
-#define qsort NodeSort
 @@CREATE_NODES@@
-#undef qsort
 @@BEGIN_SPRITES@@
 @@END_SPRITES@@
 @@SPRITE_SHADOW@@
 @@DRAW_SPRITE@@
 @@DRAW_SPRITES@@
 
-// The pass's five buffers (the draw nodes, their index, and the transparent sprite pass's three arrays) are kept
+// The pass's six buffers (the draw nodes, their index and sort keys, and the transparent sprite pass's three arrays) are kept
 // between passes, so these are what a finished pass leaves allocated.
 static std::vector<void *> keptBuffers() {
     std::vector<void *> kept;
-    for (void *p : {(void *)sortnode, (void *)sortindex, (void *)hwr_transbounds, (void *)hwr_transobjects, (void *)hwr_transmerged})
+    for (void *p : {(void *)sortnode, (void *)sortindex, (void *)hwr_drawnodekeys, (void *)hwr_transbounds, (void *)hwr_transobjects, (void *)hwr_transmerged})
         if (p) kept.push_back(p);
     return kept;
 }
@@ -187,7 +174,7 @@ static void assertOnlyKept() {
 }
 // The zone frees them with the level and clears the pointers that own them; the capacities are left as they are.
 static void endLevel() {
-    for (void **owner : {(void **)&sortnode, (void **)&sortindex, (void **)&hwr_transbounds, (void **)&hwr_transobjects, (void **)&hwr_transmerged})
+    for (void **owner : {(void **)&sortnode, (void **)&sortindex, (void **)&hwr_drawnodekeys, (void **)&hwr_transbounds, (void **)&hwr_transobjects, (void **)&hwr_transmerged})
         if (*owner) { release(*owner); *owner = nullptr; }
     assert(allocations.empty());
 }
@@ -205,7 +192,7 @@ static void reset() {
     gl_viewludsin = gl_viewcos = gl_fovlud = 1; gl_viewludcos = gl_viewsin = 0;
     draws.clear(); colors.clear(); pixel = {0,0,1};
     waterStates.clear(); waterState=0;
-    fogFaces.clear(); reverseSortTies=false;
+    fogFaces.clear();
 }
 static void sprite(float depth, UINT32 frame = FF_TRANS50, float lateral = 0) {
     auto i = gl_visspritecount++;
@@ -468,9 +455,8 @@ static void Run(bool d3d12) {
     // survive CUTEXTRA's strict interior check. Submit blue before red, at each
     // height, even as other visible planes change the length/content of a run.
     unsigned fogCases = 0;
-    for (bool reverse : {false,true})
     for (int eye : {16,64,112}) for (int surrounding : {0,1,2,3,8,17,33}) {
-        reset(); reverseSortTies=reverse;
+        reset();
         viewz=eye*FRACUNIT;
         sector_t red{}, blue{};
         extracolormap_t redMap{}, blueMap{};
@@ -519,13 +505,72 @@ static void Run(bool d3d12) {
         expectedFaces.insert(expectedFaces.end(),oneRun.begin(),oneRun.end());
         assert(fogFaces==expectedFaces); ++fogCases;
     }
+    // The two sorts of the draw nodes by themselves, on counts around the insertion-sorted run and well past it, against
+    // std::sort with the orders' definitions: later drawcounts first for any nodes, and farther from the view first and then
+    // later drawcounts first for planes. The drawcounts are unique, as the engine's are, so each order is strict.
+    unsigned sortCases = 0, tieCases = 0, controlCaught = 0;
+    {
+        auto *savedNode = sortnode; auto *savedIndex = sortindex; fixed_t savedViewz = viewz;
+        std::mt19937 rng(0x50127);
+        for (size_t count : {0,1,2,3,15,16,17,31,32,33,100,257,1000,2049})
+        for (int pattern = 0; pattern < 7; ++pattern) {
+            std::vector<planeinfo_t> planes(count); std::vector<polyplaneinfo_t> polys(count); std::vector<wallinfo_t> walls(count);
+            std::vector<gl_drawnode_t> nodes(count); std::vector<size_t> index(count), expected(count);
+            std::vector<INT32> counts(count);
+            std::iota(counts.begin(), counts.end(), 0);
+            if (pattern == 0 || pattern == 5) std::shuffle(counts.begin(), counts.end(), rng);
+            if (pattern == 2) std::reverse(counts.begin(), counts.end());
+            if (pattern == 3) for (size_t k = 0; k + 1 < count; k += 7) std::swap(counts[k], counts[k + 1]);
+            if (pattern == 4) for (size_t k = 0; k < count; ++k) counts[k] = (INT32)(k < count / 2 ? 2 * k : 2 * (count - k) - 1);
+            if (pattern == 6) for (size_t k = 0; k < count; ++k) counts[k] = (INT32)(count - k) * 1000003 % 2000003;
+            viewz = (fixed_t)((int)(rng() % 9) - 4) * FRACUNIT;
+            // Heights from a few values, on both sides of the view, so that many planes are the same distance away
+            auto height = [&] { return (fixed_t)((int)(rng() % 7) - 3) * FRACUNIT + viewz; };
+            bool allPlanes = pattern != 1 && pattern != 4;
+            for (size_t k = 0; k < count; ++k) {
+                memset((void *)&nodes[k], 0, sizeof(nodes[k]));
+                int kind = allPlanes ? 0 : (int)(rng() % 3);
+                if (kind == 0) { planes[k] = {}; planes[k].drawcount = counts[k]; planes[k].fixedheight = height(); nodes[k].plane = &planes[k]; }
+                else if (kind == 1) { polys[k] = {}; polys[k].drawcount = counts[k]; nodes[k].polyplane = &polys[k]; }
+                else { walls[k] = {}; walls[k].drawcount = counts[k]; nodes[k].wall = &walls[k]; }
+            }
+            auto drawcount = [&](size_t n) { return nodes[n].plane ? nodes[n].plane->drawcount : nodes[n].polyplane ? nodes[n].polyplane->drawcount : nodes[n].wall->drawcount; };
+            std::iota(index.begin(), index.end(), 0);
+            if (pattern != 3) std::shuffle(index.begin(), index.end(), rng);
+            sortnode = nodes.data(); sortindex = index.data();
+
+            expected = index;
+            std::sort(expected.begin(), expected.end(), [&](size_t a, size_t b) { return drawcount(a) > drawcount(b); });
+            std::vector<size_t> input = index;
+            HWR_SortDrawNodes(index.data(), count);
+            assert(index == expected); ++sortCases;
+            // The next sort takes the same nodes in any order, since its order is strict.
+            if (allPlanes) {
+                auto distance = [&](size_t n) { return ABS(nodes[n].plane->fixedheight - viewz); };
+                std::vector<size_t> byPlane = input, byDistanceOnly = input;
+                std::sort(byPlane.begin(), byPlane.end(), [&](size_t a, size_t b) {
+                    return distance(a) != distance(b) ? distance(a) > distance(b) : drawcount(a) > drawcount(b); });
+                std::stable_sort(byDistanceOnly.begin(), byDistanceOnly.end(), [&](size_t a, size_t b) { return distance(a) > distance(b); });
+                HWR_SortDrawNodePlanes(input.data(), count);
+                assert(input == byPlane); ++sortCases;
+                // Negative control: the same planes ordered by distance alone would not be the production order, so
+                // the inputs do contain equal distances that the drawcount decides.
+                if (byDistanceOnly != byPlane) { ++controlCaught; }
+                for (size_t k = 1; k < count; ++k) if (distance(input[k]) == distance(input[k - 1])) { ++tieCases; break; }
+            }
+        }
+        assert(hwr_drawnodekeyscapacity >= 2 * 2049);
+        assert(sortCases > 0 && tieCases > 0 && controlCaught > 0);
+        sortnode = savedNode; sortindex = savedIndex; viewz = savedViewz;
+    }
+    cases += sortCases;
     // The buffers stay between passes, grow when a pass needs more, and are not used after the level's end frees them.
     {
         endLevel();
         reset(); sprite(32); sprite(96); wall(64); finish(); order({1,-1,0});
         auto *node = sortnode; auto *index = sortindex; auto *objects = hwr_transobjects;
         auto *bounds = hwr_transbounds; auto *merged = hwr_transmerged; size_t live = allocations.size();
-        assert(live == 5);
+        assert(live == 5); // the first sort has one node to sort, which takes no keys
         reset(); sprite(32); sprite(96); wall(64); finish(); order({1,-1,0}); // the same pass again: nothing allocated
         assert(sortnode == node && sortindex == index && hwr_transobjects == objects && hwr_transbounds == bounds
             && hwr_transmerged == merged && allocations.size() == live); ++cases;
@@ -538,6 +583,7 @@ static void Run(bool d3d12) {
         large(); auto grown = draws;
         assert(grown.size() == 80 && hwr_sortnodecapacity >= 80 && hwr_sortindexcapacity >= 80);
         assert(hwr_transboundscapacity >= 40 && hwr_transobjectscapacity >= 40 && hwr_transmergedcapacity >= 80);
+        assert(hwr_drawnodekeyscapacity >= 80);
         endLevel(); large(); assert(draws == grown); ++cases; // after the level: pointers cleared, capacities stale
         reset(); sprite(32); sprite(96); wall(64); finish(); order({1,-1,0}); ++cases; // small in grown (dirty) buffers
         large(); assert(draws == grown); ++cases;
