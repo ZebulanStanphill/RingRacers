@@ -47,24 +47,21 @@ UINT64 SlopeDivEx(unsigned int num, unsigned int den)
 	return ans <= SLOPERANGE ? ans : SLOPERANGE;
 }
 
+// [ZE]: AngleFixed's table. Upstream's AngleFixed walked the angle's set bits from the top, adding a weight that started
+// at 180 degrees and was halved, truncating, for every bit position (a loop of up to 32 steps). Bit k's weight is
+// 45 << (k - 13) for k >= 13, so those bits add (af >> 13) * 45 together; bits 12 to 8 weigh 22, 11, 5, 2, and 1 (the
+// truncated halvings of 45), which this table adds up for each pattern of those five bits (index bit 4 is bit 12);
+// bits 7 to 0 weigh 0. The sum is at most 524287 * 45 + 41 = 23592956, so nothing overflows.
+static const UINT8 kAngleFixedLow[32] =
+{
+	 0,  1,  2,  3,  5,  6,  7,  8, 11, 12, 13, 14, 16, 17, 18, 19,
+	22, 23, 24, 25, 27, 28, 29, 30, 33, 34, 35, 36, 38, 39, 40, 41,
+};
+
 fixed_t AngleFixed(angle_t af)
 {
-	angle_t wa = ANGLE_180;
-	fixed_t wf = 180*FRACUNIT;
-	fixed_t rf = 0*FRACUNIT;
-
-	while (af)
-	{
-		while (af < wa)
-		{
-			wa /= 2;
-			wf /= 2;
-		}
-		rf += wf;
-		af -= wa;
-	}
-
-	return rf;
+	// [ZE]: Upstream's loop is replaced by the sum described above the table.
+	return (fixed_t)((af >> 13) * 45u + kAngleFixedLow[(af >> 8) & 31u]);
 }
 
 static FUNCMATH angle_t AngleAdj(const fixed_t fa, const fixed_t wf,
