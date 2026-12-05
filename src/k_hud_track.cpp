@@ -21,6 +21,7 @@
 #include "g_game.h"
 #include "k_battle.h"
 #include "k_hud.h"
+#include "k_hud_track_sight.hpp" // [ZE]: Sight checks asked once per tic
 #include "k_kart.h"
 #include "k_objects.h"
 #include "k_specialstage.h"
@@ -44,6 +45,15 @@ extern "C" consvar_t cv_debughudtracker, cv_battleufotest, cv_kartdebugwaypoints
 
 namespace
 {
+
+// [ZE]: Upstream called P_CheckSight(stplyr->mo, mobj) at every use, every frame. The answer only changes when the game
+// logic runs, so each view asks it once per tic and pair (k_hud_track_sight.hpp).
+srb2::hud_sight::SightCache g_sightCache;
+
+bool is_in_sight(const mobj_t* mobj)
+{
+	return g_sightCache.check(stplyr->mo, mobj, [&] { return P_CheckSight(stplyr->mo, const_cast<mobj_t*>(mobj)) != 0; });
+}
 
 enum class Visibility
 {
@@ -218,7 +228,10 @@ struct TargetTracking
 		return nullptr;
 	}
 
-	bool is_player_nametag_on_screen() const
+	// [ZE]: Upstream's is_player_nametag_on_screen asked P_CheckSight here, for every racer, before knowing whether the
+	// racer was on the screen at all. This is what is left of it once that goes last (is_player_nametag_in_sight), so
+	// K_drawTargetHUD can project the nametag first.
+	bool is_player_nametag_candidate() const
 	{
 		const player_t* player = mobj->player;
 
@@ -245,7 +258,12 @@ struct TargetTracking
 			return false;
 		}
 
-		if (!P_CheckSight(stplyr->mo, const_cast<mobj_t*>(mobj)))
+		return true;
+	}
+
+	bool is_player_nametag_in_sight() const
+	{
+		if (!is_in_sight(mobj)) // [ZE]: Upstream: P_CheckSight(stplyr->mo, const_cast<mobj_t*>(mobj))
 		{
 			// Can't see
 			return false;
@@ -405,7 +423,7 @@ bool is_object_tracking_target(const mobj_t* mobj)
 
 	case MT_SPRAYCAN:
 		return !(mobj->renderflags & (RF_TRANSMASK | RF_DONTDRAW)) && // the spraycan wasn't collected yet
-			P_CheckSight(stplyr->mo, const_cast<mobj_t*>(mobj));
+			is_in_sight(mobj); // [ZE]: Upstream: P_CheckSight(stplyr->mo, const_cast<mobj_t*>(mobj))
 
 	case MT_FLOATINGITEM:
 		if (mobj->threshold != KDROP_STONESHOETRAP)
@@ -420,7 +438,7 @@ bool is_object_tracking_target(const mobj_t* mobj)
 			return (mobj->target && !P_MobjWasRemoved(mobj->target) && (
 				(mobj->target->player && stplyr == mobj->target->player)
 				|| (mobj->target->player && G_SameTeam(stplyr, mobj->target->player))
-			) && P_CheckSight(stplyr->mo, const_cast<mobj_t*>(mobj)));
+			) && is_in_sight(mobj)); // [ZE]: Upstream: P_CheckSight(stplyr->mo, const_cast<mobj_t*>(mobj))
 		return false;
 	}
 }
@@ -567,7 +585,8 @@ Visibility is_object_visible(const mobj_t* mobj)
 
 	default:
 		// Transparent when not visible.
-		return P_CheckSight(stplyr->mo, const_cast<mobj_t*>(mobj)) ? Visibility::kVisible : Visibility::kTransparent;
+		// [ZE]: Upstream: P_CheckSight(stplyr->mo, const_cast<mobj_t*>(mobj))
+		return is_in_sight(mobj) ? Visibility::kVisible : Visibility::kTransparent;
 	}
 }
 
@@ -1018,23 +1037,31 @@ void K_drawTargetHUD(const vector3_t* origin, player_t* player)
 
 		tr.nametag = nametag;
 
-		if (tr.is_player_nametag_on_screen())
-		{
-			fixed_t headOffset = 36*mobj->scale;
-			if (stplyr->mo->eflags & MFE_VERTICALFLIP)
+		// [ZE]: Upstream checked sight first (is_player_nametag_on_screen), then projected the nametag and kept it if it
+		// was on the screen. The projection doesn't depend on the sight check and the sight check is by far the more
+		// expensive, so the nametag is projected first and only an on-screen racer is checked for sight.
+		if (srb2::hud_sight::nametag_shown(
+			[&] { return tr.is_player_nametag_candidate(); },
+			[&]
 			{
-				pos.z -= headOffset;
-			}
-			else
-			{
-				pos.z += headOffset;
-			}
-			K_ObjectTracking(&tr.result, &pos, false);
+				// [ZE]: Moved inside the projection step of nametag_shown so it runs before the sight check.
+				fixed_t headOffset = 36*mobj->scale;
+				if (stplyr->mo->eflags & MFE_VERTICALFLIP)
+				{
+					pos.z -= headOffset;
+				}
+				else
+				{
+					pos.z += headOffset;
+				}
+				K_ObjectTracking(&tr.result, &pos, false);
 
-			if (tr.result.onScreen == true)
-			{
-				targetList.push_back(tr);
-			}
+				// [ZE]: Upstream checked this inside an if after the sight check; nametag_shown checks it before.
+				return tr.result.onScreen == true;
+			},
+			[&] { return tr.is_player_nametag_in_sight(); }))
+		{
+			targetList.push_back(tr);
 		}
 	}
 

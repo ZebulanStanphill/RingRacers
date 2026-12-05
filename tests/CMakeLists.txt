@@ -30,6 +30,8 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     "${RR_SOURCE_DIR}/src/p_map.c"
     "${RR_SOURCE_DIR}/src/p_maputl.c"
     "${RR_SOURCE_DIR}/src/p_sight.c"
+    "${RR_SOURCE_DIR}/src/k_hud_track.cpp"
+    "${RR_SOURCE_DIR}/src/k_hud_track_sight.hpp"
     "${RR_SOURCE_DIR}/src/p_maputl.h"
     "${RR_SOURCE_DIR}/src/p_polyobj.c"
     "${RR_SOURCE_DIR}/src/r_state.h"
@@ -205,6 +207,7 @@ regression(wipe_math wipe)
 regression(view_interpolation view_interp)
 regression(pathfind pathfind)
 regression(waypoint_memo waypoint_memo)
+regression(target_sight target_sight)
 regression(waypoint_best waypoint_best)
 regression(hypot_multiplier hypot_multiplier)
 regression(angle_fixed angle_fixed)

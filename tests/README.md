@@ -184,6 +184,28 @@ Use the CTest filter under Running to select the cases below by name.
   controls (the wrap guard removed or one step loose, no starting remainder, no wrap to 0 or one frame early, `istexture`
   ignored, the last frame skipped, the step taken before the write, and leveltime not divided by speed) must each be caught.
 
+- **Target HUD sight checks:** `target_sight` extracts the production sight cache and nametag order from
+  `src/k_hud_track_sight.hpp` (between its `BEGIN SIGHT CACHE` and `END SIGHT CACHE` markers) and runs them against
+  stubs of the engine's tic, level, sector array, and mobj fields, and a stand-in for `P_CheckSight` that counts its
+  calls and answers from a hash of what the cache's argument says the answer depends on (the level stamp, and each
+  mobj's identity, position, height, and subsector). A nametag decision must ask its tests in order, racer then
+  screen then sight, and never ask for sight when the racer failed the first or the tag landed off the screen. The cache
+  must answer a pair again in the same tic without asking (a false answer too), keep four split-screen views' answers
+  to themselves, including views at one spot, and ask again after any one of the tic, level time, level start, map,
+  game state, sector array, or sector count changes (each tried alone, and changing it back), after any field of
+  either mobj's pose changes, and for a missing mobj always. Pairs past the table's capacity must still be answered
+  correctly, and six seeds of 4,000 random steps (queries, tics, level changes, and pose changes) must always equal
+  the stand-in's answer now. Twenty-nine negative controls (copies of the production text with one piece changed:
+  each stamp field not compared or not read, each pose field not compared, a key without the looker or the target,
+  a hit that ignores the poses, a table that is not cleared or never filled, a stamp that is not updated, a false
+  answer stored as true, and sight asked before the screen, the racer, or without the screen test) must each fail a
+  check. `generate.py` also checks, with comments stripped, that `k_hud_track.cpp` calls `P_CheckSight` exactly once, in
+  `is_in_sight` with the view player as looker, that `K_drawTargetHUD` decides a nametag with one
+  `nametag_shown` call whose arguments are the racer test, the projection (which says whether the tag is on the
+  screen), and the sight check, in that order, and that the earlier `is_player_nametag_on_screen` is gone. What the test
+  doesn't cover: that `K_drawTargetHUD` and its draws run as before is shown by the pushes it makes (checked as text),
+  and the real `P_CheckSight` is a stub.
+
 - **Blockmap line walks:** `block_lines` compares the production walks and the
   three callback rejection prefixes against a frozen pre-table walk. The
   production walks are the per-cell line table (`P_BuildLineCells`), the batch

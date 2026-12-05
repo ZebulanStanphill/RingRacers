@@ -1,0 +1,448 @@
+// The target HUD's sight checks (src/k_hud_track_sight.hpp, used by src/k_hud_track.cpp): the cache that answers
+// P_CheckSight(stplyr->mo, mobj) once per tic and pair, and the order in which a racer's nametag is checked (the racer,
+// then where the tag lands on the screen, and only then whether the racer can be seen). The production code is
+// extracted from the header between its BEGIN and END markers and runs here against the engine's real names for what it
+// reads (the tic, the level, the sector array, and the two mobjs' positions) as small stubs. The stand-in for
+// P_CheckSight counts its calls and answers from a hash of exactly what the cache's argument says it depends on, so a
+// cache that returns an answer after any of that changed returns a wrong one, and every check says which.
+//
+// The negative controls are copies of the production text with one piece changed (one stamp field or pose field not
+// compared, or not read, a key that ignores the looker or the target, a hit that ignores the pose, a table that isn't
+// cleared or is never filled, a false answer stored as true, and a nametag that asks for sight before the screen).
+// Each must fail at least one check, or the checks aren't tight enough.
+//
+// A failed check prints its name, so a failing run neither aborts nor dumps core.
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <functional>
+#include <memory>
+#include <random>
+#include <string>
+#include <vector>
+
+using fixed_t = std::int32_t;
+using tic_t = std::uint32_t;
+using INT16 = std::int16_t;
+enum gamestate_t { GS_LEVEL, GS_INTERMISSION, GS_TITLESCREEN };
+
+struct subsector_t { int id; };
+struct sector_t { int id; };
+struct mobj_t
+{
+	fixed_t x, y, z, height;
+	subsector_t* subsector;
+};
+
+// What the engine's globals hold (src/doomstat.h, g_game.h, g_state.h, p_tick.h, r_state.h)
+tic_t gametic, leveltime, levelstarttic;
+INT16 gamemap;
+gamestate_t gamestate;
+sector_t* sectors;
+std::size_t numsectors;
+
+static unsigned failures;
+static bool verbose;
+#define CHECK(condition) do { if (!(condition)) { ++failures; if (verbose) std::fprintf(stderr, "CHECK FAILED: %s (target_sight.cpp.in line %d)\n", #condition, __LINE__); } } while (0)
+
+// The production code, and a copy of it for each negative control
+namespace production
+{
+@@PRODUCTION@@
+}
+
+// A cache and a nametag decision, whichever copy of the production code they come from
+struct CacheBox
+{
+	virtual ~CacheBox() = default;
+	virtual bool check(const mobj_t* looker, const mobj_t* target, const std::function<bool()>& raw) = 0;
+};
+
+struct Ops
+{
+	const char* name;
+	std::unique_ptr<CacheBox> (*make)();
+	bool (*shown)(const std::function<bool()>&, const std::function<bool()>&, const std::function<bool()>&);
+};
+
+#define OPS(NS) \
+	struct Box : CacheBox \
+	{ \
+		SightCache cache; \
+		bool check(const mobj_t* looker, const mobj_t* target, const std::function<bool()>& raw) override \
+		{ \
+			return cache.check(looker, target, [&] { return raw(); }); \
+		} \
+	}; \
+	static std::unique_ptr<CacheBox> make() { return std::make_unique<Box>(); } \
+	static bool shown(const std::function<bool()>& a, const std::function<bool()>& b, const std::function<bool()>& c) \
+	{ \
+		return nametag_shown(a, b, c); \
+	} \
+	static const Ops ops = { #NS, make, shown };
+
+namespace production
+{
+OPS(production)
+}
+
+@@MUTANTS@@
+
+// The world the stand-in reads: eight mobjs, two sector arrays, and the stand-in's answer
+static std::array<subsector_t, 4> subsectorList;
+static std::array<mobj_t, 64> mobjList;
+static std::array<sector_t, 4> sectorsA, sectorsB;
+static unsigned rawCalls;
+static int forced = -1; // 0 or 1 answers that, -1 answers from the hash
+
+static std::uint64_t mix(std::uint64_t z)
+{
+	z += 0x9e3779b97f4a7c15ULL;
+	z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+	z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+	return z ^ (z >> 31);
+}
+
+static std::uint64_t poseHash(const mobj_t& m)
+{
+	std::uint64_t h = 1 + std::uint64_t(&m - mobjList.data()); // which mobj it is, as well as where
+	for (std::uint64_t part : {std::uint64_t(std::uint32_t(m.x)), std::uint64_t(std::uint32_t(m.y)),
+		std::uint64_t(std::uint32_t(m.z)), std::uint64_t(std::uint32_t(m.height)),
+		std::uint64_t(reinterpret_cast<std::uintptr_t>(m.subsector))})
+		h = mix(h ^ part);
+	return h;
+}
+
+// What the engine says P_CheckSight reads, as a number that changes with any of it
+static std::uint64_t levelHash()
+{
+	std::uint64_t h = 7;
+	for (std::uint64_t part : {std::uint64_t(gametic), std::uint64_t(leveltime), std::uint64_t(levelstarttic),
+		std::uint64_t(std::uint16_t(gamemap)), std::uint64_t(gamestate),
+		std::uint64_t(reinterpret_cast<std::uintptr_t>(sectors)), std::uint64_t(numsectors)})
+		h = mix(h ^ part);
+	return h;
+}
+
+static bool truth(const mobj_t* looker, const mobj_t* target)
+{
+	return (mix(levelHash() ^ mix(poseHash(*looker)) ^ (mix(poseHash(*target)) << 1)) & 1) != 0;
+}
+
+// P_CheckSight's stand-in
+static bool rawSight(const mobj_t* looker, const mobj_t* target)
+{
+	++rawCalls;
+	return forced >= 0 ? forced != 0 : truth(looker, target);
+}
+
+static void resetWorld()
+{
+	for (size_t i = 0; i < subsectorList.size(); ++i)
+		subsectorList[i].id = int(i);
+	for (size_t i = 0; i < sectorsA.size(); ++i)
+		sectorsA[i].id = sectorsB[i].id = int(i);
+	for (size_t i = 0; i < mobjList.size(); ++i)
+		mobjList[i] = {fixed_t(i * 64 * 65536), fixed_t(i * 32 * 65536), 0, 56 * 65536, &subsectorList[i % 4]};
+	gametic = 1000;
+	leveltime = 100;
+	levelstarttic = 900;
+	gamemap = 5;
+	gamestate = GS_LEVEL;
+	sectors = sectorsA.data();
+	numsectors = 4;
+	rawCalls = 0;
+	forced = -1;
+}
+
+static bool ask(CacheBox& cache, size_t looker, size_t target)
+{
+	return cache.check(&mobjList[looker], &mobjList[target],
+		[&] { return rawSight(&mobjList[looker], &mobjList[target]); });
+}
+
+// Each field of the level stamp and each field of a pose: how to change one to a different value
+struct Change { const char* name; std::function<void()> apply; };
+
+static std::vector<Change> levelChanges()
+{
+	return {
+		{"gametic", [] { ++gametic; }},
+		{"leveltime", [] { ++leveltime; }},
+		{"levelstarttic", [] { ++levelstarttic; }},
+		{"gamemap", [] { ++gamemap; }},
+		{"gamestate", [] { gamestate = GS_INTERMISSION; }},
+		{"sectors", [] { sectors = sectors == sectorsA.data() ? sectorsB.data() : sectorsA.data(); }},
+		{"numsectors", [] { ++numsectors; }},
+	};
+}
+
+static std::vector<Change> poseChanges(size_t mobj)
+{
+	mobj_t& m = mobjList[mobj];
+	return {
+		{"x", [&m] { m.x += 65536; }},
+		{"y", [&m] { m.y += 65536; }},
+		{"z", [&m] { m.z += 65536; }},
+		{"height", [&m] { m.height += 65536; }},
+		{"subsector", [&m] { m.subsector = m.subsector == &subsectorList[3] ? &subsectorList[0] : &subsectorList[3]; }},
+	};
+}
+
+static void suite(const Ops& ops)
+{
+	// A racer's nametag: the racer first, then the screen, then sight, and each only when the one before said yes
+	{
+		struct Case { bool candidate, onScreen, seen; bool shown; int onScreenCalls, sightCalls; };
+		const Case cases[] = {
+			{false, true, true, false, 0, 0}, // a spectator, hidden on this screen, or too far: no projection, no sight
+			{true, false, true, false, 1, 0}, // behind the camera or off to the side: projected, never asked for sight
+			{true, true, false, false, 1, 1}, // on the screen but behind a wall
+			{true, true, true, true, 1, 1},
+		};
+		for (const Case& c : cases)
+		{
+			int candidateCalls = 0, onScreenCalls = 0, sightCalls = 0;
+			std::string order;
+			const bool shown = ops.shown(
+				[&] { ++candidateCalls; order += 'C'; return c.candidate; },
+				[&] { ++onScreenCalls; order += 'P'; return c.onScreen; },
+				[&] { ++sightCalls; order += 'S'; return c.seen; });
+			CHECK(shown == c.shown);
+			CHECK(candidateCalls == 1);
+			CHECK(onScreenCalls == c.onScreenCalls);
+			CHECK(sightCalls == c.sightCalls);
+			CHECK(order == std::string("CPS").substr(0, 1 + c.onScreenCalls + c.sightCalls));
+		}
+	}
+
+	// The same pair, asked again in the same tic, is answered from the cache (a false answer too); another pair is another question
+	{
+		resetWorld();
+		auto cache = ops.make();
+		forced = 1;
+		CHECK(ask(*cache, 0, 1) == true);
+		CHECK(ask(*cache, 0, 1) == true);
+		CHECK(ask(*cache, 0, 1) == true);
+		CHECK(rawCalls == 1);
+		forced = 0;
+		CHECK(ask(*cache, 0, 2) == false);
+		CHECK(ask(*cache, 0, 2) == false);
+		CHECK(rawCalls == 2);
+		CHECK(ask(*cache, 0, 1) == true); // the first answer is still there
+		CHECK(ask(*cache, 0, 2) == false);
+		CHECK(rawCalls == 2);
+		CHECK(ask(*cache, 1, 0) == false); // the other direction is another question
+		CHECK(rawCalls == 3);
+	}
+
+	// Splitscreen: four views ask about the same racers in the same tic, and none of them takes another's answer or
+	// throws it out
+	{
+		resetWorld();
+		auto cache = ops.make();
+		for (int frame = 0; frame < 3; ++frame)
+			for (size_t looker = 0; looker < 4; ++looker)
+				for (size_t target = 4; target < 20; ++target)
+					CHECK(ask(*cache, looker, target) == truth(&mobjList[looker], &mobjList[target]));
+		CHECK(rawCalls == 4 * 16);
+		const unsigned before = rawCalls;
+		++gametic; // the next tic asks every pair again, once
+		for (int frame = 0; frame < 2; ++frame)
+			for (size_t looker = 0; looker < 4; ++looker)
+				for (size_t target = 4; target < 20; ++target)
+					CHECK(ask(*cache, looker, target) == truth(&mobjList[looker], &mobjList[target]));
+		CHECK(rawCalls == before + 4 * 16);
+	}
+
+	// Two views at one spot (so with the same pose) asking about the same racer keep their own answers: the stand-in
+	// also depends on which mobj is asking, as P_CheckSight does through the mobj itself
+	{
+		resetWorld();
+		mobjList[1] = mobjList[0];
+		auto cache = ops.make();
+		unsigned differ = 0;
+		for (size_t target = 4; target < 40; ++target)
+		{
+			const bool a = truth(&mobjList[0], &mobjList[target]), b = truth(&mobjList[1], &mobjList[target]);
+			differ += a != b;
+			CHECK(ask(*cache, 0, target) == a);
+			CHECK(ask(*cache, 1, target) == b);
+			CHECK(ask(*cache, 0, target) == a);
+			CHECK(ask(*cache, 1, target) == b);
+		}
+		CHECK(differ > 8);
+		CHECK(rawCalls < 4 * 36); // 36 racers asked about four times each, most from the cache
+	}
+
+	// A table filled by eight views at one spot, each asking about every racer, answers every pair for itself (the
+	// pairs that share a racer or a view meet along the table's probes)
+	{
+		resetWorld();
+		for (size_t i = 1; i < 8; ++i)
+			mobjList[i] = mobjList[0];
+		auto cache = ops.make();
+		for (int pass = 0; pass < 2; ++pass)
+			for (size_t target = 8; target < mobjList.size(); ++target)
+				for (size_t looker = 0; looker < 8; ++looker)
+					CHECK(ask(*cache, looker, target) == truth(&mobjList[looker], &mobjList[target]));
+		for (size_t target = 8; target < mobjList.size(); ++target)
+			for (size_t looker = 8; looker-- > 0;)
+				CHECK(ask(*cache, looker, target) == truth(&mobjList[looker], &mobjList[target]));
+	}
+
+	// Distinct targets at the exact same pose keep distinct answers even when their hashes collide along the probes
+	{
+		resetWorld();
+		std::array<mobj_t, 256> samePoseTargets;
+		samePoseTargets.fill(mobjList[2]);
+		auto cache = ops.make();
+		forced = 1;
+		for (size_t t = 0; t < 128; ++t)
+			CHECK(cache->check(&mobjList[0], &samePoseTargets[t],
+				[&] { return rawSight(&mobjList[0], &samePoseTargets[t]); }) == true);
+		forced = 0;
+		for (size_t t = 128; t < 256; ++t)
+			CHECK(cache->check(&mobjList[0], &samePoseTargets[t],
+				[&] { return rawSight(&mobjList[0], &samePoseTargets[t]); }) == false);
+	}
+
+	// Anything in the level's stamp changing is a new question, and so is changing it back
+	for (const Change& change : levelChanges())
+	{
+		resetWorld();
+		auto cache = ops.make();
+		forced = 1;
+		CHECK(ask(*cache, 2, 3) == true);
+		CHECK(ask(*cache, 2, 3) == true);
+		CHECK(rawCalls == 1);
+		change.apply();
+		forced = 0;
+		const bool after = ask(*cache, 2, 3);
+		if (verbose && after != false)
+			std::fprintf(stderr, "  (stamp field %s)\n", change.name);
+		CHECK(after == false);
+		CHECK(rawCalls == 2);
+		CHECK(ask(*cache, 2, 3) == false);
+		CHECK(rawCalls == 2);
+	}
+
+	// Anything in either mobj's pose changing is a new question, whichever mobj it is
+	for (size_t which = 0; which < 2; ++which)
+	{
+		const size_t looker = 2, target = 3;
+		for (const Change& change : poseChanges(which == 0 ? looker : target))
+		{
+			resetWorld();
+			auto cache = ops.make();
+			forced = 1;
+			CHECK(ask(*cache, looker, target) == true);
+			CHECK(rawCalls == 1);
+			change.apply();
+			forced = 0;
+			const bool after = ask(*cache, looker, target);
+			if (verbose && after != false)
+				std::fprintf(stderr, "  (%s's %s)\n", which == 0 ? "looker" : "target", change.name);
+			CHECK(after == false);
+			CHECK(rawCalls == 2);
+			CHECK(ask(*cache, looker, target) == false);
+			CHECK(rawCalls == 2);
+			// Another pair that kept its poses keeps its answer
+			forced = 1;
+			CHECK(ask(*cache, 10, 11) == true);
+			forced = 0;
+			CHECK(ask(*cache, 10, 11) == true);
+		}
+	}
+
+	// A missing mobj is never cached
+	{
+		resetWorld();
+		auto cache = ops.make();
+		forced = 1;
+		CHECK(cache->check(nullptr, &mobjList[1], [&] { return rawSight(nullptr, &mobjList[1]); }) == true);
+		CHECK(cache->check(nullptr, &mobjList[1], [&] { return rawSight(nullptr, &mobjList[1]); }) == true);
+		CHECK(cache->check(&mobjList[0], nullptr, [&] { return rawSight(&mobjList[0], nullptr); }) == true);
+		CHECK(cache->check(&mobjList[0], nullptr, [&] { return rawSight(&mobjList[0], nullptr); }) == true);
+		CHECK(rawCalls == 4);
+	}
+
+	// More pairs than the table holds are still all answered correctly (the ones that don't fit are asked again)
+	{
+		resetWorld();
+		auto cache = ops.make();
+		for (int pass = 0; pass < 3; ++pass)
+			for (size_t looker = 0; looker < 4; ++looker)
+				for (size_t target = 0; target < mobjList.size(); ++target)
+					CHECK(ask(*cache, looker, target) == truth(&mobjList[looker], &mobjList[target]));
+		// 256 pairs ask through three passes: far fewer than 768 raw calls, since most of them were answered from the cache
+		CHECK(rawCalls < 768 && rawCalls >= 256);
+	}
+
+	// Random runs: queries, tics and levels passing, and poses changing, every answer equal to the stand-in's now
+	for (unsigned seed = 1; seed <= 6; ++seed)
+	{
+		std::mt19937 rng(seed);
+		resetWorld();
+		auto cache = ops.make();
+		unsigned hits = 0, asked = 0;
+		for (int step = 0; step < 4000; ++step)
+		{
+			const unsigned what = rng() % 20;
+			if (what < 14)
+			{
+				const size_t looker = rng() % 6, target = rng() % 10;
+				const unsigned before = rawCalls;
+				const bool answer = ask(*cache, looker, target);
+				++asked;
+				hits += rawCalls == before;
+				CHECK(answer == truth(&mobjList[looker], &mobjList[target]));
+			}
+			else if (what < 16)
+			{
+				++gametic;
+				++leveltime;
+			}
+			else if (what < 17)
+			{
+				levelChanges()[rng() % 7].apply();
+			}
+			else
+			{
+				poseChanges(rng() % 10)[rng() % 5].apply();
+			}
+		}
+		CHECK(hits > 0 && hits < asked);
+	}
+}
+
+int main()
+{
+	// The production code first: no check may fail
+	verbose = true;
+	suite(production::ops);
+	if (failures != 0)
+	{
+		std::fprintf(stderr, "CHECK FAILED: %u checks failed on the production code\n", failures);
+		return 1;
+	}
+	std::printf("production: all checks passed\n");
+
+	// Then each negative control: it must fail at least one
+	verbose = false;
+	for (const Ops* mutant : mutants)
+	{
+		failures = 0;
+		suite(*mutant);
+		std::printf("%s: %u checks failed\n", mutant->name, failures);
+		if (failures == 0)
+		{
+			std::fprintf(stderr, "CHECK FAILED: the negative control %s was not noticed\n", mutant->name);
+			return 1;
+		}
+	}
+	std::printf("all %zu negative controls fail a check\n", sizeof(mutants) / sizeof(mutants[0]));
+	return 0;
+}
