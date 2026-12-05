@@ -262,7 +262,7 @@ int main()
 	shared_bytes_round_trip();
 	sector_origin_round_trip();
 
-	// The placement of the hot fields is for 64-bit builds, where the structure is 784 bytes (the pools in z_zone.cpp).
+	// The placement of the hot fields is for 64-bit builds, where the structure is 776 bytes in Release and 784 with PARANOIA (at most the 784-byte pools in z_zone.cpp).
 	if (sizeof(void *) != 8)
 	{
 		std::printf("mobj-layout: not a 64-bit build, hot field placement not checked\n");

@@ -1114,9 +1114,9 @@ untouched padding.
   must be at the same offset: the test checks each one, then fills every `precipmobj_t` field with its own byte pattern
   and reads the bytes back at `mobj_t`'s offsets, which would show an overlap or a shifted field. On a 64-bit build it also
   checks the packing of the hot fields (`src/p_mobj.c` asserts the same at compile time): `x`, `y`, `z`, and `radius`
-  fill one aligned 16-byte chunk, `flags` through `resetinterp` fit in 72 bytes (nominal cache lines 4 and 5), the
+  fill 16 contiguous bytes inside the first 64 bytes, `flags` through `resetinterp` fit in 72 bytes (nominal cache lines 4 and 5), the
   interpolation fields share one line, `P_CheckPosition`'s fields touch at most four lines, and `mobj_t` is at most the
-  784 bytes of the level pool's blocks. Negative controls run the same checks against layouts that break each rule (a
+  784 bytes of the level pool's blocks (776 in Release, 784 with `PARANOIA`). Negative controls run the same checks against layouts that break each rule (a
   shared field moved in one structure only, the master layout, the first change's layout with `radius` alone moved, a hot
   field far from the rest, a structure that grew) and must catch each.
 - **Fork version text:** `fork_version` compiles the production `src/fork_version.h`, which formats the version shown on
