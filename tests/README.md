@@ -158,6 +158,18 @@ Use the CTest filter under Running to select the cases below by name.
   be caught.
   `python3 tools/hypotmul.py > src/t_hypotmul.c` regenerates the table.
 
+- **Texture animation step:** `texture_anim` compiles the production `P_AnimateTextures` (the texture animation part of
+  `P_UpdateSpecials`, which divides once per animation) and `anim_t` from `p_spec.c`, and compares the function with a
+  frozen copy of the earlier loop (`fixtures/texture-anim-baseline.c`, two divisions per frame). Leveltime, the animation
+  list, and the translation table are the harness's. The whole table must match after every call: for every speed from 1
+  to 100 and frame count from 1 to 64, with and without `istexture`, at about 160 times each (the first 40 tics, the
+  wraps of the frame number and their neighbors, powers of two, long races, and the last 70 values of the 32-bit range,
+  where `leveltime / speed + numpics` wraps at speed 1); frame counts up to 65,536 at speeds up to `UINT32_MAX`; frame
+  counts of 0 or below (never defined, but the earlier loop wrote nothing); 400,000 random lists of up to 11 animations
+  with overlapping ranges, so the order of writes matters; and every tic of a 20-minute race. Nine generated negative
+  controls (the wrap guard removed or one step loose, no starting remainder, no wrap to 0 or one frame early, `istexture`
+  ignored, the last frame skipped, the step taken before the write, and leveltime not divided by speed) must each be caught.
+
 - **Blockmap line walks:** `block_lines` compares the production walks and the
   three callback rejection prefixes against a frozen pre-table walk. The
   production walks are the per-cell line table (`P_BuildLineCells`), the batch
