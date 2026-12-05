@@ -149,6 +149,52 @@ void HWR_SetCurrentTexture(GLMipmap_t *texture)
 	}
 }
 
+// [ZE]: Makes room in collectVertexArray for iNumPts more vertices. Upstream's HWR_ProcessPolygon grew the array like this.
+static void HWR_ReserveBatchVertices(FUINT iNumPts)
+{
+	while (collectVertexArraySize + (int)iNumPts > collectVertexArrayAllocSize)
+	{
+		FOutVector* new_array;
+		// [ZE]: need more space for vertices in collectVertexArray
+		collectVertexArrayAllocSize *= 2;
+		new_array = malloc(collectVertexArrayAllocSize * sizeof(FOutVector));
+		memcpy(new_array, collectVertexArray, collectVertexArraySize * sizeof(FOutVector));
+		free(collectVertexArray);
+		collectVertexArray = new_array;
+	}
+}
+
+// [ZE]: Adds an entry for the iNumPts vertices that now start at collectVertexArray[collectVertexArraySize], which
+// the caller has written, and counts them. The rest of upstream's HWR_ProcessPolygon.
+static void HWR_AddBatchPolygon(FSurfaceInfo *pSurf, FUINT iNumPts, FBITFIELD PolyFlags, int shader, boolean horizonSpecial)
+{
+	// [ZE]: Upstream's polygonArray and unsortedVertexArray are the collect arrays here.
+	if (collectPolygonArraySize == collectPolygonArrayAllocSize)
+	{
+		PolygonArrayEntry* new_array;
+		// ran out of space, make new array double the size
+		collectPolygonArrayAllocSize *= 2;
+		new_array = malloc(collectPolygonArrayAllocSize * sizeof(PolygonArrayEntry));
+		memcpy(new_array, collectPolygonArray, collectPolygonArraySize * sizeof(PolygonArrayEntry));
+		free(collectPolygonArray);
+		collectPolygonArray = new_array;
+		// [ZE]: Upstream also redid the index array here. It belongs to the sort now.
+	}
+
+	// [ZE]: add the polygon data to the collect arrays
+
+	collectPolygonArray[collectPolygonArraySize].surf = *pSurf;
+	collectPolygonArray[collectPolygonArraySize].vertsIndex = collectVertexArraySize;
+	collectPolygonArray[collectPolygonArraySize].numVerts = iNumPts;
+	collectPolygonArray[collectPolygonArraySize].polyFlags = PolyFlags;
+	collectPolygonArray[collectPolygonArraySize].brightmap = current_brightmap;
+	collectPolygonArray[collectPolygonArraySize].texture = current_texture;
+	collectPolygonArray[collectPolygonArraySize].shader = shader;
+	collectPolygonArray[collectPolygonArraySize].horizonSpecial = horizonSpecial;
+	collectPolygonArraySize++;
+	collectVertexArraySize += iNumPts;
+}
+
 // If batching is enabled, this function collects the polygon data and the chosen texture
 // for later use in HWR_RenderBatches. Otherwise the rendering backend is used to
 // render the polygon immediately.
@@ -156,47 +202,14 @@ void HWR_ProcessPolygon(FSurfaceInfo *pSurf, FOutVector *pOutVerts, FUINT iNumPt
 {
 	if (currently_batching)
 	{
+		// [ZE]: Upstream's null check, then the vertices go to the collect array and the polygon that names them after.
 		if (!pSurf)
 			I_Error("Got a null FSurfaceInfo in batching");// nulls should not come in the stuff that batching currently applies to
-		// [ZE]: Upstream's polygonArray and unsortedVertexArray are the collect arrays here.
-		if (collectPolygonArraySize == collectPolygonArrayAllocSize)
-		{
-			PolygonArrayEntry* new_array;
-			// ran out of space, make new array double the size
-			collectPolygonArrayAllocSize *= 2;
-			new_array = malloc(collectPolygonArrayAllocSize * sizeof(PolygonArrayEntry));
-			memcpy(new_array, collectPolygonArray, collectPolygonArraySize * sizeof(PolygonArrayEntry));
-			free(collectPolygonArray);
-			collectPolygonArray = new_array;
-			// [ZE]: Upstream also redid the index array here. It belongs to the sort now.
-		}
 
-		while (collectVertexArraySize + (int)iNumPts > collectVertexArrayAllocSize)
-		{
-			FOutVector* new_array;
-			// [ZE]: need more space for vertices in collectVertexArray
-			collectVertexArrayAllocSize *= 2;
-			new_array = malloc(collectVertexArrayAllocSize * sizeof(FOutVector));
-			memcpy(new_array, collectVertexArray, collectVertexArraySize * sizeof(FOutVector));
-			free(collectVertexArray);
-			collectVertexArray = new_array;
-		}
-
-		// [ZE]: add the polygon data to the collect arrays
-
-		collectPolygonArray[collectPolygonArraySize].surf = *pSurf;
-		collectPolygonArray[collectPolygonArraySize].vertsIndex = collectVertexArraySize;
-		collectPolygonArray[collectPolygonArraySize].numVerts = iNumPts;
-		collectPolygonArray[collectPolygonArraySize].polyFlags = PolyFlags;
-		collectPolygonArray[collectPolygonArraySize].brightmap = current_brightmap;
-		collectPolygonArray[collectPolygonArraySize].texture = current_texture;
-		collectPolygonArray[collectPolygonArraySize].shader = shader;
-		collectPolygonArray[collectPolygonArraySize].horizonSpecial = horizonSpecial;
-		collectPolygonArraySize++;
-
-		// [ZE]: The vertices go to the collect array.
+		// [ZE]: Reserve room, copy the vertices in, then add the polygon.
+		HWR_ReserveBatchVertices(iNumPts);
 		memcpy(&collectVertexArray[collectVertexArraySize], pOutVerts, iNumPts * sizeof(FOutVector));
-		collectVertexArraySize += iNumPts;
+		HWR_AddBatchPolygon(pSurf, iNumPts, PolyFlags, shader, horizonSpecial);
 	}
 	else
 	{
@@ -204,6 +217,36 @@ void HWR_ProcessPolygon(FSurfaceInfo *pSurf, FOutVector *pOutVerts, FUINT iNumPt
 			HWD.pfnSetShader(shader);
 		HWD.pfnDrawPolygon(pSurf, pOutVerts, iNumPts, PolyFlags);
 	}
+}
+
+// [ZE]: The two halves of HWR_ProcessPolygon for a caller that builds a polygon's vertices itself, so that it writes
+// them where they stay instead of in a buffer that is copied (the copy was 0.62% of the 3D view on Xbox).
+// Begin returns room for iNumPts vertices in the collect array, and Commit adds the polygon that names them, with the
+// texture selected at that moment, exactly as HWR_ProcessPolygon(pSurf, thoseVertices, ...) does. Only while batching.
+// Nothing may add a polygon (HWR_ProcessPolygon, another Begin) or start or render a batch between the two: that
+// could move the array or take the room.
+FOutVector *HWR_BeginBatchPolygon(FUINT iNumPts)
+{
+	// [ZE]: A caller that isn't batching has no collect array to write to.
+	if (!currently_batching)
+		I_Error("HWR_BeginBatchPolygon without HWR_StartBatching");
+
+	// [ZE]: Room for them, and the place they go.
+	HWR_ReserveBatchVertices(iNumPts);
+	return &collectVertexArray[collectVertexArraySize];
+}
+
+// [ZE]: See HWR_BeginBatchPolygon.
+void HWR_CommitBatchPolygon(FSurfaceInfo *pSurf, FUINT iNumPts, FBITFIELD PolyFlags, int shader, boolean horizonSpecial)
+{
+	if (!currently_batching)
+		I_Error("HWR_CommitBatchPolygon without HWR_StartBatching");
+	// [ZE]: The null check HWR_ProcessPolygon makes.
+	if (!pSurf)
+		I_Error("Got a null FSurfaceInfo in batching");// nulls should not come in the stuff that batching currently applies to
+
+	// [ZE]: The vertices are in the collect array already.
+	HWR_AddBatchPolygon(pSurf, iNumPts, PolyFlags, shader, horizonSpecial);
 }
 
 // [ZE]: What the sort compares, copied out of polygonArray so that comparisons stay in one

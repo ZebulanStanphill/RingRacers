@@ -804,6 +804,26 @@ Use the CTest filter under Running to select the cases below by name.
   that order. An unflagged wall must still draw after the occluder. The checks
   fail if the key builder drops the flagged group.
 
+- **Planes written into the batch:** `plane_batch_polygon` adds random polygon streams
+  (3 to 40 vertices, random surface info, flags, shaders, horizon flags, and selected
+  textures and brightmaps) to the production batch three ways: through
+  `HWR_ProcessPolygon`, through `HWR_BeginBatchPolygon` with the vertices written at the
+  pointer it returns and then `HWR_CommitBatchPolygon` (what `HWR_RenderPlane` does while
+  batching), and with both mixed in one batch. A frozen copy of what `HWR_ProcessPolygon`
+  did before the two were split out of it takes the same stream, and the collect arrays,
+  their counts, and their allocation sizes must match it bit for bit after every stream.
+  The streams start from arrays of one polygon and three vertices, from two and 64, and
+  from sizes that never grow, so both arrays grow several times, and one polygon
+  outgrows a two-vertex array by five doublings. The production text of
+  `HWR_RenderPlane` is also checked: between its `HWR_BeginBatchPolygon` and
+  `HWR_CommitBatchPolygon` it must not call `HWR_ProcessPolygon`, start or render a
+  batch, select a texture, or name a collect array, since any of those could move the
+  array or take the room it was given, and the call upstream made must stay for the
+  case of no batching. Six negative controls (`plane_batch_polygon_*_control`) break one
+  piece each (a commit that forgets the vertices, an early growth, a lost texture, a
+  begin that returns the array's start, a polygon added between the calls, and the arrays
+  touched between them) and must fail.
+
 - **Batch stage on the driver thread:** `batch_pass` draws random polygon streams
   through three implementations and requires the same driver calls, in the same
   order, with the same arguments, in every pass: the batching code as it was before
