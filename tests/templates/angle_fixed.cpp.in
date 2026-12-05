@@ -1,0 +1,131 @@
+// Checks AngleFixed's multiply and 32-entry table against a frozen copy of upstream's bit-by-bit loop
+// (fixtures/angle-fixed-baseline.c). The production table and function are extracted from tables.c.
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <random>
+#include <unistd.h>
+#include "doomdef.h"
+#include "tables.h"
+#include "m_fixed.h"
+
+extern "C" void I_Error(const char *, ...) { std::fprintf(stderr, "I_Error\n"); _exit(1); }
+
+@@REFERENCE@@
+@@VERSIONS@@
+
+typedef fixed_t (*AngleFixedFn)(angle_t);
+
+struct Variant
+{
+	const char *name;
+	AngleFixedFn fn;
+};
+
+static void Check(bool ok, const char *what)
+{
+	if (!ok)
+	{
+		std::printf("FAILED: %s\n", what);
+		std::fflush(stdout);
+		_exit(1);
+	}
+}
+
+static unsigned long long compared;
+static unsigned long long mismatches;
+static bool stopAtFirst; // a wrong version is done once it has been caught
+
+static bool Compare(AngleFixedFn candidate, angle_t af)
+{
+	++compared;
+	if (OriginalAngleFixed(af) != candidate(af))
+	{
+		++mismatches;
+		return false;
+	}
+	return true;
+}
+
+static bool Done() { return stopAtFirst && mismatches; }
+
+static void run_checks(const Variant &v)
+{
+	std::mt19937_64 rng(5);
+
+	// Edge cases.
+	for (angle_t af : {(angle_t)0, (angle_t)1, (angle_t)0xFF, (angle_t)0x100, (angle_t)ANGLE_90, (angle_t)ANGLE_180, (angle_t)ANGLE_270, (angle_t)0xFFFFFFFFu,
+	                   (angle_t)0x7FFFFFFFu, (angle_t)0x80000001u, (angle_t)0x1FFF, (angle_t)0x2000, (angle_t)0x20FF})
+		Compare(v.fn, af);
+
+	// Every bit by itself, with and without the bits above it set, and every run of bits from the top and from the bottom.
+	for (int k = 0; k < 32 && !Done(); ++k)
+	{
+		const angle_t bit = (angle_t)1 << k;
+		Compare(v.fn, bit);
+		Compare(v.fn, bit - 1);
+		Compare(v.fn, bit | (bit - 1));
+		Compare(v.fn, ~(bit - 1));
+		Compare(v.fn, ~bit);
+		Compare(v.fn, bit ^ 0xAAAAAAAAu);
+		Compare(v.fn, bit ^ 0x55555555u);
+		for (int j = 0; j < 32; ++j)
+			Compare(v.fn, bit | ((angle_t)1 << j));
+	}
+
+	// All 32 patterns of bits 12 to 8 (the table's index) over bit 13 and 7 boundaries and a spread of high and low parts.
+	const angle_t highs[] = {0, 1, 2, 3, 0x7FFFF, 0x40000, 0x20000, 0x55555, 0x2AAAA, 0x7FFFE, 0x12345, 0x6789A};
+	const angle_t lows[] = {0x00, 0x01, 0x7F, 0x80, 0xAA, 0x55, 0xFE, 0xFF};
+	for (angle_t hi : highs)
+		for (angle_t idx = 0; idx < 32 && !Done(); ++idx)
+			for (angle_t lo : lows)
+				Compare(v.fn, (hi << 13) | (idx << 8) | lo);
+
+	// Every value of the 24 bits above the low byte, with the low byte all clear and all set.
+	for (uint64_t prefix = 0; prefix < ((uint64_t)1 << 24) && !Done(); ++prefix)
+	{
+		Compare(v.fn, (angle_t)(prefix << 8));
+		Compare(v.fn, (angle_t)(prefix << 8) | 0xFF);
+	}
+
+	// Random angles, over all 32 bits and with a random number of bits kept.
+	for (int n = 0; n < 3000000 && !Done(); ++n)
+	{
+		angle_t af = (angle_t)rng();
+		af &= (angle_t)(0xFFFFFFFFull << (rng() % 32));
+		Compare(v.fn, af | (angle_t)(rng() & ((rng() % 2) ? 0xFFu : 0)));
+	}
+}
+
+int main()
+{
+	std::printf("AngleFixed table\n");
+
+	// The constants the argument relies on, from the baseline's own start values.
+	Check(ANGLE_180 == (angle_t)1 << 31, "the loop starts at bit 31");
+	Check(180 * FRACUNIT == 45 * ((fixed_t)1 << 18), "the starting weight is 45 << 18");
+	Check(sizeof(angle_t) == 4 && sizeof(fixed_t) == 4, "angles and fixed-point values are 32 bits");
+	Check(OriginalAngleFixed(0xFFFFFFFFu) == (fixed_t)((0xFFFFFFFFu >> 13) * 45u + 41u), "the largest result is 524287 * 45 + 41");
+	Check(OriginalAngleFixed(0xFFFFFFFFu) < INT32_MAX, "the largest result fits in 32 bits");
+
+	static const Variant variants[] = {
+@@VARIANT_LIST@@
+	};
+	compared = mismatches = 0;
+	run_checks(variants[0]);
+	std::printf("  production: %llu angles, %llu differences\n", compared, mismatches);
+	Check(mismatches == 0, "the production AngleFixed returns what the frozen copy returns");
+	Check(compared > 33000000, "enough angles were compared");
+
+	// Negative controls: each wrong version must differ from the frozen copy for some angle.
+	for (size_t m = 1; m < sizeof variants / sizeof variants[0]; ++m)
+	{
+		compared = mismatches = 0;
+		stopAtFirst = true;
+		run_checks(variants[m]);
+		std::printf("  negative control %s: %s\n", variants[m].name, mismatches ? "caught" : "NOT CAUGHT");
+		Check(mismatches != 0, "a deliberately wrong AngleFixed is caught");
+	}
+	std::printf("ok\n");
+	return 0;
+}

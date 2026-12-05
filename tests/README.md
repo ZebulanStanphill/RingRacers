@@ -158,6 +158,20 @@ Use the CTest filter under Running to select the cases below by name.
   be caught.
   `python3 tools/hypotmul.py > src/t_hypotmul.c` regenerates the table.
 
+- **Angle to fixed point:** `angle_fixed` compiles the production `AngleFixed` and its 32-entry table (the section of
+  `tables.c` that starts at `// [ZE]: AngleFixed's table.`) next to a frozen copy of upstream's loop that halves a weight
+  for every bit (`fixtures/angle-fixed-baseline.c`). It first checks the constants the argument uses (the loop starts at
+  bit 31 with 45 << 18, angles and fixed-point values are 32 bits, and the largest result, 524,287 * 45 + 41, fits).
+  Then it compares both functions on edge cases, every bit alone and in pairs, every run of bits from either end, all 32
+  patterns of bits 12 to 8 (the table's index) over several high parts and low bytes, every one of the 2^24 values of the
+  bits above the low byte with the low byte clear and with it set (the result doesn't depend on the low byte), and 3
+  million random angles: about 36.6 million, none different. The low byte and the rest of the argument cover the whole
+  range by construction (the result is a function of `af >> 8`, and bit k's weight is fixed), and a one-off run of the
+  two functions over all 2^32 angles on four threads also found no difference. Ten generated negative controls (the
+  table's bit-12 entries rounded up, its last entry, and an entry in its first row, the high shift one less or one more,
+  the high weight 46, the index shifted one bit either way, its mask cut to four bits, and the low byte's top bit
+  added) must each be caught.
+
 - **Blockmap line walks:** `block_lines` compares the production walks and the
   three callback rejection prefixes against a frozen pre-table walk. The
   production walks are the per-cell line table (`P_BuildLineCells`), the batch

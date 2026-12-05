@@ -336,6 +336,45 @@ def generate_hypot_multiplier(engine, templates, output):
     }, output / "hypot_multiplier.cpp")
 
 
+def generate_angle_fixed(engine, templates, output):
+    tables = Source(engine / "src/tables.c")
+    production = tables.section("// [ZE]: AngleFixed's table.", "static FUNCMATH angle_t AngleAdj(")
+    # Each negative control makes one piece of the table or the multiplication wrong.
+    mutations = {
+        "BIT_12_ROUNDED_UP": ("\t22, 23, 24, 25, 27, 28, 29, 30, 33, 34, 35, 36, 38, 39, 40, 41,",
+                              "\t23, 24, 25, 26, 28, 29, 30, 31, 34, 35, 36, 37, 39, 40, 41, 42,"),
+        "LAST_ENTRY": ("38, 39, 40, 41,", "38, 39, 40, 42,"),
+        "FIRST_ROW_ENTRY": (" 0,  1,  2,  3,  5,  6,  7,  8, 11,", " 0,  1,  2,  3,  5,  6,  7,  9, 11,"),
+        "HIGH_SHIFT_12": ("(af >> 13) * 45u", "(af >> 12) * 45u"),
+        "HIGH_SHIFT_14": ("(af >> 13) * 45u", "(af >> 14) * 45u"),
+        "HIGH_WEIGHT_46": ("(af >> 13) * 45u", "(af >> 13) * 46u"),
+        "INDEX_SHIFT_9": ("kAngleFixedLow[(af >> 8) & 31u]", "kAngleFixedLow[(af >> 9) & 31u]"),
+        "INDEX_SHIFT_7": ("kAngleFixedLow[(af >> 8) & 31u]", "kAngleFixedLow[(af >> 7) & 31u]"),
+        "INDEX_MASK_15": ("kAngleFixedLow[(af >> 8) & 31u]", "kAngleFixedLow[(af >> 8) & 15u]"),
+        "LOW_BYTE_ADDED": ("kAngleFixedLow[(af >> 8) & 31u]", "kAngleFixedLow[(af >> 8) & 31u] + ((af >> 7) & 1u)"),
+    }
+    for name, (original, replacement) in mutations.items():
+        if production.count(original) != 1 or original == replacement:
+            raise ValueError(f"Could not inject the AngleFixed {name} negative control")
+    renamed = ("AngleFixed", "kAngleFixedLow")
+
+    def version(space, text):
+        return ("".join(f"#define {name} {space}_{name}\n" for name in renamed) + text + "\n"
+                + "".join(f"#undef {name}\n" for name in renamed))
+
+    blocks = [version("prod", production)]
+    listing = ['\t\t{"production", prod_AngleFixed},']
+    for name, (original, replacement) in mutations.items():
+        space = "mut_" + name.lower()
+        blocks.append(version(space, production.replace(original, replacement)))
+        listing.append(f'\t\t{{"{name}", {space}_AngleFixed}},')
+    render(templates / "angle_fixed.cpp.in", {
+        "REFERENCE": (templates.parent / "fixtures/angle-fixed-baseline.c").read_text(encoding="utf-8"),
+        "VERSIONS": "\n".join(blocks),
+        "VARIANT_LIST": "\n".join(listing),
+    }, output / "angle_fixed.cpp")
+
+
 def generate(engine, output):
     output.mkdir(parents=True, exist_ok=True)
     templates = Path(__file__).parent / "templates"
@@ -345,6 +384,7 @@ def generate(engine, output):
     generate_waypoint_memo(engine, templates, output)
     generate_waypoint_best(engine, templates, output)
     generate_hypot_multiplier(engine, templates, output)
+    generate_angle_fixed(engine, templates, output)
     render(templates / "split_projection.cpp.in", {
         "TRANSFORM": Source(engine / "src/hardware/r_viberant/r_viberant.cpp").function("VibeRant_SetTransform"),
         "FRUSTUM": Source(engine / "src/hardware/hw_clip.c").section("#define RMUL", "// SRB2CB I don't think"),
