@@ -1,0 +1,255 @@
+// The height of a drop shadow's ground (R_GetShadowZ) and the call that HWR_DrawDropShadow makes, against a frozen
+// copy of the code before they stopped looking up the ceiling of an object that isn't flipped (and the floor of one that
+// is), and before the hardware renderer gave the function the state it had interpolated itself.
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+#include "doomdef.h"
+#include "r_defs.h"
+#include "r_state.h"
+#include "r_things.h"
+#include "r_fps.h"
+#include "p_local.h"
+#include "p_slopes.h"
+#include "k_hitlag.h"
+#undef min
+#undef max
+// The engine initializes its interpolated states with {0}.
+#pragma clang diagnostic ignored "-Wmissing-field-initializers"
+#define CHECK(condition) do { if (!(condition)) { std::fprintf(stderr, "CHECK FAILED: %s (shadow_z.cpp.in line %d)\n", #condition, __LINE__); std::exit(1); } } while (0)
+
+void I_Error(const char *, ...) { std::abort(); }
+UINT8 paused;
+fixed_t rendertimefrac;
+tic_t leveltime;
+sector_t *sectors;
+static bool interpolating;
+boolean R_UsingFrameInterpolation() { return interpolating; }
+#ifdef __USE_C_FIXEDMUL__
+@@FIXED_MUL@@
+#endif
+
+// What the lookups were asked, and how many times.
+static int interpolations, floor_lookups, ceiling_lookups, custom_lookups;
+static subsector_t subs[4];
+static pslope_t custom_slope;
+static fixed_t lerp(fixed_t a, fixed_t b, fixed_t frac) { return (fixed_t)(a + (((int64_t)b - a) * frac >> FRACBITS)); }
+void R_InterpolateMobjState(mobj_t *m, fixed_t frac, interpmobjstate_t *out)
+{
+    interpolations++;
+    if (frac == FRACUNIT) { out->x = m->x; out->y = m->y; out->z = m->z; }
+    else { out->x = lerp(m->old_x, m->x, frac); out->y = lerp(m->old_y, m->y, frac); out->z = lerp(m->old_z, m->z, frac); }
+    out->subsector = &subs[(uint32_t)(out->x >> FRACBITS) & 3];
+    out->scale = m->scale; out->angle = m->angle;
+    out->spritexscale = m->spritexscale; out->spriteyscale = m->spriteyscale;
+    out->spritexoffset = m->spritexoffset; out->spriteyoffset = m->spriteyoffset;
+}
+boolean R_CustomShadowZ(mobj_t *thing, fixed_t *z, pslope_t **slope)
+{
+    custom_lookups++;
+    if (thing->type != MT_SHADOW) return false;
+    *z = thing->z - 5 * FRACUNIT; *slope = (thing->momx & 1) ? &custom_slope : nullptr;
+    return true;
+}
+static fixed_t mix(const void *a, fixed_t x, fixed_t y) { return (fixed_t)(((uintptr_t)a >> 4) * 2654435761u + (uint32_t)x * 40503u + (uint32_t)y * 9973u) & 0x3FFFFF; }
+fixed_t P_MobjFloorZ(const mobj_t *mobj, const sector_t *sector, const sector_t *boundsec, fixed_t x, fixed_t y, const line_t *line, boolean lowest, boolean perfect)
+{
+    CHECK(!boundsec && !line && !lowest && !perfect && sector && mobj);
+    floor_lookups++;
+    return sector->floorheight + (mix(sector, x, y) & 0xFFFF) - mobj->radius / 2;
+}
+fixed_t P_MobjCeilingZ(const mobj_t *mobj, const sector_t *sector, const sector_t *boundsec, fixed_t x, fixed_t y, const line_t *line, boolean lowest, boolean perfect)
+{
+    CHECK(!boundsec && !line && lowest && !perfect && sector && mobj);
+    ceiling_lookups++;
+    return sector->ceilingheight - (mix(sector, x, y) & 0xFFFF) + mobj->radius / 2;
+}
+fixed_t P_GetSectorFloorZAt(const sector_t *s, fixed_t x, fixed_t y) { return s->floorheight + (mix(s, x, y) & 0x7FFF); }
+fixed_t P_GetSectorCeilingZAt(const sector_t *s, fixed_t x, fixed_t y) { return s->ceilingheight - (mix(s, x, y) & 0x7FFF); }
+fixed_t P_GetFFloorTopZAt(const ffloor_t *f, fixed_t x, fixed_t y) { return *f->topheight + (mix(f, x, y) & 0x3FFF); }
+fixed_t P_GetFFloorBottomZAt(const ffloor_t *f, fixed_t x, fixed_t y) { return *f->bottomheight - (mix(f, x, y) & 0x3FFF); }
+
+// The frozen text
+@@FROZEN@@
+// The production text
+@@PRODUCTION@@
+// HWR_DrawDropShadow from where it interpolates to where it has the ground (production, and the same with the calls it
+// had before)
+static fixed_t DrawShadowGround(mobj_t *thing, pslope_t **slope)
+{
+    fixed_t groundz;
+    pslope_t *groundslope;
+@@CALL@@
+    *slope = groundslope;
+    return groundz;
+}
+static fixed_t DrawShadowGroundBefore(mobj_t *thing, pslope_t **slope)
+{
+    fixed_t groundz;
+    pslope_t *groundslope;
+@@CALL_BEFORE@@
+    *slope = groundslope;
+    return groundz;
+}
+
+static uint32_t state = 7;
+static uint32_t rnd() { state = state * 1664525u + 1013904223u; return state >> 8; }
+static fixed_t rfixed(int bits) { return (fixed_t)(rnd() & ((1u << bits) - 1)) - (fixed_t)(1u << (bits - 1)); }
+
+struct World
+{
+    std::vector<sector_t> sectorlist;
+    std::vector<pslope_t> slopes;
+    std::vector<ffloor_t> ffloors;
+    std::vector<pslope_t *> slopepointers;
+    std::vector<fixed_t> heights;
+    std::vector<msecnode_t> nodes;
+    mobj_t thing;
+};
+
+static void build(World &w)
+{
+    const size_t numsec = 6;
+    w.sectorlist.assign(numsec, sector_t{});
+    w.slopes.assign(16, pslope_t{});
+    w.slopepointers.assign(64, nullptr);
+    w.heights.assign(64, 0);
+    w.ffloors.assign(24, ffloor_t{});
+    w.nodes.assign(5, msecnode_t{});
+    for (auto &sl : w.slopes) sl.zdelta = rfixed(17);
+    for (auto &h : w.heights) h = rfixed(22);
+    size_t used = 0;
+    for (size_t i = 0; i < numsec; i++)
+    {
+        sector_t &s = w.sectorlist[i];
+        s.floorheight = rfixed(22); s.ceilingheight = s.floorheight + (rnd() & 0xFFFFF);
+        s.f_slope = (rnd() & 1) ? &w.slopes[rnd() % w.slopes.size()] : nullptr;
+        s.c_slope = (rnd() & 1) ? &w.slopes[rnd() % w.slopes.size()] : nullptr;
+        s.heightsec = (rnd() % 5 == 0) ? (INT32)(rnd() % numsec) : -1;
+        ffloor_t *prev = nullptr;
+        for (unsigned n = rnd() % 4; n && used < w.ffloors.size(); n--, used++)
+        {
+            ffloor_t &f = w.ffloors[used];
+            f.topheight = &w.heights[used]; f.bottomheight = &w.heights[w.heights.size() - 1 - used];
+            w.slopepointers[used] = (rnd() & 1) ? &w.slopes[rnd() % w.slopes.size()] : nullptr;
+            w.slopepointers[w.slopepointers.size() - 1 - used] = (rnd() & 1) ? &w.slopes[rnd() % w.slopes.size()] : nullptr;
+            f.t_slope = &w.slopepointers[used]; f.b_slope = &w.slopepointers[w.slopepointers.size() - 1 - used];
+            f.fofflags = (ffloortype_e)(((rnd() & 3) ? FOF_EXISTS : 0) | ((rnd() & 3) ? FOF_RENDERPLANES : 0) | ((rnd() & 3) == 0 ? FOF_SWIMMABLE : 0));
+            f.alpha = rnd() % 256;
+            f.next = nullptr;
+            if (prev) prev->next = &f; else s.ffloors = &f;
+            prev = &f;
+        }
+    }
+    sectors = w.sectorlist.data();
+    for (auto &sub : subs) sub.sector = &w.sectorlist[rnd() % numsec];
+    mobj_t &m = w.thing;
+    std::memset(&m, 0, sizeof m);
+    m.type = (rnd() % 7 == 0) ? MT_SHADOW : MT_PLAYER;
+    m.eflags = (rnd() & 1) ? MFE_VERTICALFLIP : 0;
+    if (rnd() & 1) m.eflags |= MFE_DAMAGEHITLAG;
+    m.x = rfixed(26); m.y = rfixed(26); m.z = rfixed(22);
+    m.old_x = m.x + rfixed(14); m.old_y = m.y + rfixed(14); m.old_z = m.z + rfixed(14);
+    m.height = rnd() & 0x7FFFF; m.radius = rnd() & 0x3FFFF;
+    m.momx = rfixed(18); m.momy = rfixed(18); m.momz = rfixed(18);
+    m.sprxoff = rfixed(16); m.spryoff = rfixed(16); m.sprzoff = rfixed(16);
+    m.hitlag = (INT32)(rnd() % 4);
+    m.subsector = subs + (rnd() & 3);
+    const unsigned count = rnd() % 4;
+    msecnode_t *prev = nullptr;
+    for (unsigned i = 0; i < count; i++)
+    {
+        w.nodes[i].m_sector = &w.sectorlist[rnd() % numsec];
+        if (prev) prev->m_sectorlist_next = &w.nodes[i]; else m.touching_sectorlist = &w.nodes[i];
+        prev = &w.nodes[i];
+    }
+}
+static void settings()
+{
+    interpolating = rnd() & 1;
+    paused = (rnd() % 4) == 0;
+    rendertimefrac = (fixed_t)(rnd() & 0xFFFF);
+    leveltime = rnd();
+}
+static void counts_reset() { interpolations = floor_lookups = ceiling_lookups = custom_lookups = 0; }
+
+// Gives the production code the state R_GetShadowZ would make: the same arguments the function itself uses.
+static interpmobjstate_t interpolated(mobj_t *thing)
+{
+    interpmobjstate_t interp = {0};
+    if (R_UsingFrameInterpolation() && !paused) R_InterpolateMobjState(thing, rendertimefrac, &interp);
+    else R_InterpolateMobjState(thing, FRACUNIT, &interp);
+    return interp;
+}
+
+int main()
+{
+    unsigned flipped = 0, custom = 0, sloped = 0, ffloor_hits = 0, differs_when_moved = 0;
+    for (unsigned round = 0; round < 40000; round++)
+    {
+        World w;
+        build(w);
+        settings();
+        mobj_t *thing = &w.thing;
+        const bool isflipped = (thing->eflags & MFE_VERTICALFLIP) != 0;
+        const bool iscustom = thing->type == MT_SHADOW;
+        flipped += isflipped; custom += iscustom;
+
+        counts_reset();
+        pslope_t *want_slope = nullptr;
+        const fixed_t want = FrozenGetShadowZ(thing, &want_slope);
+        CHECK(interpolations == (iscustom ? 0 : 1));
+        CHECK(floor_lookups == (iscustom ? 0 : 1) && ceiling_lookups == (iscustom ? 0 : 1));
+        sloped += want_slope != nullptr;
+
+        // R_GetShadowZ
+        counts_reset();
+        pslope_t *got_slope = reinterpret_cast<pslope_t *>(1);
+        const fixed_t got = R_GetShadowZ(thing, &got_slope);
+        CHECK(got == want && got_slope == want_slope);
+        CHECK(interpolations == (iscustom ? 0 : 1));
+        // Only the lookup the result reads is made, and none at all for a custom shadow.
+        CHECK(floor_lookups == (iscustom || isflipped ? 0 : 1));
+        CHECK(ceiling_lookups == (iscustom || !isflipped ? 0 : 1));
+        CHECK(custom_lookups == 1);
+        counts_reset();
+        CHECK(R_GetShadowZ(thing, nullptr) == want);
+
+        // R_GetShadowZInterpolated, given the state R_GetShadowZ would make (built from fresh calls)
+        interpmobjstate_t given = interpolated(thing);
+        counts_reset();
+        got_slope = reinterpret_cast<pslope_t *>(1);
+        CHECK(R_GetShadowZInterpolated(thing, &given, &got_slope) == want && got_slope == want_slope);
+        CHECK(interpolations == 0);
+        CHECK(floor_lookups == (iscustom || isflipped ? 0 : 1));
+        CHECK(ceiling_lookups == (iscustom || !isflipped ? 0 : 1));
+        CHECK(R_GetShadowZInterpolated(thing, &given, nullptr) == want);
+
+        // The state is what it reads: a moved one (as HWR_DrawDropShadow's hitlag and sprite offsets move its own) can differ.
+        if (!iscustom)
+        {
+            interpmobjstate_t moved = given;
+            moved.x += rfixed(20); moved.y += rfixed(20); moved.z += rfixed(20);
+            if (R_GetShadowZInterpolated(thing, &moved, nullptr) != want) differs_when_moved++;
+        }
+
+        // HWR_DrawDropShadow's call, as it was and as it is
+        counts_reset();
+        pslope_t *before_slope = nullptr;
+        const fixed_t before = DrawShadowGroundBefore(thing, &before_slope);
+        const int before_interpolations = interpolations;
+        counts_reset();
+        pslope_t *after_slope = nullptr;
+        const fixed_t after = DrawShadowGround(thing, &after_slope);
+        CHECK(after == before && after_slope == before_slope);
+        CHECK(before_interpolations == (iscustom ? 1 : 2));
+        CHECK(interpolations == 1);
+        ffloor_hits += !iscustom && thing->touching_sectorlist && thing->touching_sectorlist->m_sector->ffloors;
+    }
+    // The inputs reach every branch.
+    CHECK(flipped > 15000 && flipped < 25000 && custom > 3000 && sloped > 3000 && ffloor_hits > 1000);
+    CHECK(differs_when_moved > 3000);
+    std::puts("shadow z passed");
+}

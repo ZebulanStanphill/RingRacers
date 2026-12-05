@@ -21,7 +21,7 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     ${smoke_sources} addons/shader-smoke/build.py addons/shader-smoke/D_ShaderSmoke_v1.pk3
     ${templates} fixtures/sprite-rotation-baseline.c source.py generate.py title_replay.py title_fixture.py title-shifts.ignorelist fixtures/title-map.json fixtures/title-znodes.bin fixtures/rhi_glsl_fragment_postimg.glsl fixtures/water-palace-horizons.json fixtures/water-palace-water.json
     fixtures/block-lines-baseline.c fixtures/batch-sort-baseline.c fixtures/batch-pass-baseline.c fixtures/sprite-sort-baseline.c fixtures/pathfind-baseline.c
-    fixtures/mapped-patch-baseline.c fixtures/thing-check-order-baseline.inc fixtures/thing-walk-baseline.c fixtures/node-walk-baseline.inc fixtures/sight-lines-baseline.c fixtures/waypoint-best-baseline.inc fixtures/fixed-hypot-baseline.c
+    fixtures/mapped-patch-baseline.c fixtures/thing-check-order-baseline.inc fixtures/thing-walk-baseline.c fixtures/node-walk-baseline.inc fixtures/sight-lines-baseline.c fixtures/waypoint-best-baseline.inc fixtures/fixed-hypot-baseline.c fixtures/shadow-z-baseline.inc
     "${RR_SOURCE_DIR}/src/p_setup.cpp"
     "${RR_SOURCE_DIR}/src/r_defs.h"
     "${RR_SOURCE_DIR}/src/k_pathfind.c"
@@ -163,6 +163,15 @@ regression(skybox_visibility_desktop skybox_visibility HWRENDER)
 regression(skybox_visibility_uwp skybox_visibility HWRENDER _UWP)
 regression(shadow_draw shadow_draw)
 regression(drop_shadow_color drop_shadow_color)
+# The height of a drop shadow's ground against the frozen function, and the same test against copies of the production
+# text with one piece broken each (tests/generate.py)
+regression(shadow_z shadow_z)
+file(GLOB shadow_z_controls "${CMAKE_CURRENT_BINARY_DIR}/generated/shadow_z_*.cpp")
+foreach(control ${shadow_z_controls})
+    get_filename_component(control_name "${control}" NAME_WE)
+    regression(${control_name}_control ${control_name})
+    set_tests_properties(${control_name}_control PROPERTIES PASS_REGULAR_EXPRESSION "CHECK FAILED:")
+endforeach()
 regression(overlay_blend overlay_blend)
 regression(split_projection split_projection)
 regression(software_shear software_shear)

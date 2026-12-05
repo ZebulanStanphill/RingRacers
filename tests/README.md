@@ -804,6 +804,26 @@ Use the CTest filter under Running to select the cases below by name.
   that order. An unflagged wall must still draw after the occluder. The checks
   fail if the key builder drops the flagged group.
 
+- **Drop shadow height:** `shadow_z` runs the production `R_GetShadowZ` and
+  `R_GetShadowZInterpolated` against a frozen copy of `R_GetShadowZ` from before they
+  looked up only the floor or the ceiling and could be given the object's interpolated
+  state (`fixtures/shadow-z-baseline.inc`), over 40,000 random worlds: sectors with
+  floor and ceiling slopes, `heightsec`, and 3D floors with slopes and every
+  combination of the flags the loop reads, objects touching up to three of them,
+  flipped and not, with the custom shadow height of `MT_SHADOW` (sloped and not), and
+  frame interpolation on and off, paused or not, at random fractions. The result and
+  the slope must match the frozen function's. Counters in the mocks check that an
+  object that isn't flipped never asks for its ceiling and a flipped one never asks for
+  its floor (the frozen function asks for both), that the interpolated entry point
+  interpolates nothing, that `R_GetShadowZ` interpolates once, and that a custom shadow
+  height interpolates nothing. The test also compiles the production section of
+  `HWR_DrawDropShadow` from its own interpolation to the call, with hitlag jitter
+  and sprite offsets, against the same section with the earlier call restored, and
+  requires the same ground and slope and one interpolation instead of two (the call
+  must be given the state as it was before the hitlag and sprite offsets moved
+  its own copy). Four negative controls (`shadow_z_*_control`) look up both heights,
+  swap them, ignore the given state, and pass the moved state, and must fail.
+
 - **Planes written into the batch:** `plane_batch_polygon` adds random polygon streams
   (3 to 40 vertices, random surface info, flags, shaders, horizon flags, and selected
   textures and brightmaps) to the production batch three ways: through

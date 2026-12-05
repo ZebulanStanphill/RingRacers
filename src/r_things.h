@@ -68,6 +68,8 @@ extern INT16 screenheightarray[MAXVIDWIDTH];
 patch_t *R_CacheSpriteBrightMap(const spriteinfo_t *sprinfo, UINT8 frame);
 
 fixed_t R_GetShadowZ(mobj_t *thing, pslope_t **shadowslope);
+// [ZE]: R_GetShadowZ with the object's interpolated state given, as R_GetShadowZ would interpolate it
+fixed_t R_GetShadowZInterpolated(mobj_t *thing, const interpmobjstate_t *interp, pslope_t **shadowslope);
 fixed_t R_GetSpriteDirectionalLighting(angle_t angle);
 
 //SoM: 6/5/2000: Light sprites correctly!

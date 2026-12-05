@@ -1324,13 +1324,16 @@ patch_t *R_CacheSpriteBrightMap(const spriteinfo_t *sprinfo, UINT8 frame)
 // Get the first visible floor below the object for shadows
 // shadowslope is filled with the floor's slope, if provided
 //
-fixed_t R_GetShadowZ(
-	mobj_t *thing, pslope_t **shadowslope)
+// [ZE]: The body is R_ShadowZ, which takes the object's interpolated state when the caller has it already.
+// R_GetShadowZ, which upstream's callers use, interpolates it as upstream's function did.
+static fixed_t R_ShadowZ(
+	mobj_t *thing, const interpmobjstate_t *given, pslope_t **shadowslope)
 {
 	fixed_t halfHeight;
 	boolean isflipped = thing->eflags & MFE_VERTICALFLIP;
-	fixed_t floorz;
-	fixed_t ceilingz;
+	// [ZE]: Only one of the two is looked up and read (see below).
+	fixed_t floorz = 0;
+	fixed_t ceilingz = 0;
 	fixed_t z, groundz = isflipped ? INT32_MAX : INT32_MIN;
 	pslope_t *slope, *groundslope = NULL;
 	msecnode_t *node;
@@ -1346,20 +1349,34 @@ fixed_t R_GetShadowZ(
 	}
 
 	// for frame interpolation
-	interpmobjstate_t interp = {0};
+	// [ZE]: Upstream always interpolated here; a caller that has the state already gives it, and the rest is as upstream.
+	interpmobjstate_t own = {0};
 
-	if (R_UsingFrameInterpolation() && !paused)
+	if (!given)
 	{
-		R_InterpolateMobjState(thing, rendertimefrac, &interp);
+		// [ZE]: Upstream's interpolation, into own.
+		if (R_UsingFrameInterpolation() && !paused)
+		{
+			R_InterpolateMobjState(thing, rendertimefrac, &own);
+		}
+		else
+		{
+			R_InterpolateMobjState(thing, FRACUNIT, &own);
+		}
+
+		given = &own;
 	}
-	else
-	{
-		R_InterpolateMobjState(thing, FRACUNIT, &interp);
-	}
+
+	// [ZE]: What upstream's local interp was.
+	const interpmobjstate_t &interp = *given;
 
 	halfHeight = interp.z + (thing->height >> 1);
-	floorz = P_GetFloorZ(thing, interp.subsector->sector, interp.x, interp.y, NULL);
-	ceilingz = P_GetCeilingZ(thing, interp.subsector->sector, interp.x, interp.y, NULL);
+	// [ZE]: Upstream looked up both. The end of the function reads the ceiling of a flipped object and the floor of
+	// the others, and neither lookup changes anything, so only the one that is read is made.
+	if (isflipped)
+		ceilingz = P_GetCeilingZ(thing, interp.subsector->sector, interp.x, interp.y, NULL);
+	else
+		floorz = P_GetFloorZ(thing, interp.subsector->sector, interp.x, interp.y, NULL);
 
 #define CHECKZ (isflipped ? z > halfHeight && z < groundz : z < halfHeight && z > groundz)
 
@@ -1408,6 +1425,21 @@ fixed_t R_GetShadowZ(
 #undef CHECKZ
 
 	return groundz;
+}
+
+fixed_t R_GetShadowZ(
+	mobj_t *thing, pslope_t **shadowslope)
+{
+	return R_ShadowZ(thing, NULL, shadowslope);
+}
+
+// [ZE]: R_GetShadowZ for a caller that has interpolated the object's state already (the same call upstream's function
+// makes: R_InterpolateMobjState at rendertimefrac when frame interpolation is on and the game isn't paused, and at
+// FRACUNIT otherwise), to save doing it twice.
+fixed_t R_GetShadowZInterpolated(
+	mobj_t *thing, const interpmobjstate_t *interp, pslope_t **shadowslope)
+{
+	return R_ShadowZ(thing, interp, shadowslope);
 }
 
 static void R_SkewShadowSprite(

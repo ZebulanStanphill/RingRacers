@@ -4688,6 +4688,10 @@ static void HWR_DrawDropShadow(mobj_t *thing, fixed_t scale)
 		R_InterpolateMobjState(thing, FRACUNIT, &interp);
 	}
 
+	// [ZE]: R_GetShadowZ interpolates the object's state itself, with the same arguments as above and before the
+	// hitlag and sprite offsets below move this copy of it, so it is given that state instead of making it again.
+	const interpmobjstate_t shadowinterp = interp;
+
 	// hitlag vibrating
 	if (thing->hitlag > 0 && (thing->eflags & MFE_DAMAGEHITLAG))
 	{
@@ -4712,7 +4716,7 @@ static void HWR_DrawDropShadow(mobj_t *thing, fixed_t scale)
 	interp.y += thing->spryoff;
 	interp.z += thing->sprzoff;
 
-	groundz = R_GetShadowZ(thing, &groundslope);
+	groundz = R_GetShadowZInterpolated(thing, &shadowinterp, &groundslope); // [ZE]: Upstream called R_GetShadowZ(thing, &groundslope).
 
 	// [ZE]: Cache the shadow patch lookup and refresh it when a newly loaded file can replace the patch.
 	{

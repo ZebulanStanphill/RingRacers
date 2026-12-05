@@ -685,6 +685,43 @@ def generate(engine, output):
             "\t// Check if this sprite needs to be rendered like a shadow", "\tif (!shadowskew)"),
         "FIXED_MUL": Source(engine / "src/m_fixed.c").function("FixedMul"),
     }, output / "shadow_draw.cpp")
+    # R_GetShadowZ and the call HWR_DrawDropShadow makes, against the frozen function (fixtures/shadow-z-baseline.inc).
+    # Each negative control changes one piece of the argument and the same test must fail on it.
+    shadow_z = "\n".join(shadow_software.function(name) for name in ["R_ShadowZ", "R_GetShadowZ", "R_GetShadowZInterpolated"])
+    shadow_call = function_section(shadow_hardware, "HWR_DrawDropShadow",
+        "\tinterpmobjstate_t interp = {0};", "\n\n\t// [ZE]: Cache the shadow patch lookup")
+    copy_line = "\tconst interpmobjstate_t shadowinterp = interp;\n"
+    call_line = "\tgroundz = R_GetShadowZInterpolated(thing, &shadowinterp, &groundslope);"
+    call_end = shadow_call.index(call_line) + len(call_line)
+    call_end = shadow_call.index("\n", call_end)
+    shadow_call_before = (shadow_call[:shadow_call.index(call_line)] + "\tgroundz = R_GetShadowZ(thing, &groundslope);"
+                          + shadow_call[call_end:]).replace(copy_line, "")
+    if copy_line not in shadow_call or copy_line in shadow_call_before or "R_GetShadowZInterpolated" in shadow_call_before:
+        raise ValueError("Could not restore the call HWR_DrawDropShadow made before the shadow z change")
+    lookups = ("\tif (isflipped)\n\t\tceilingz = P_GetCeilingZ(thing, interp.subsector->sector, interp.x, interp.y, NULL);\n"
+               "\telse\n\t\tfloorz = P_GetFloorZ(thing, interp.subsector->sector, interp.x, interp.y, NULL);")
+    shadow_z_mutations = {
+        "both_lookups": (shadow_z, lookups, "\tceilingz = P_GetCeilingZ(thing, interp.subsector->sector, interp.x, interp.y, NULL);\n"
+                                          "\tfloorz = P_GetFloorZ(thing, interp.subsector->sector, interp.x, interp.y, NULL);"),
+        "swapped_lookups": (shadow_z, "\tif (isflipped)\n\t\tceilingz", "\tif (!isflipped)\n\t\tceilingz"),
+        "ignores_given_state": (shadow_z, "\tif (!given)\n", "\tif (true || !given)\n"),
+        "call_passes_moved_state": (shadow_call, "&shadowinterp, &groundslope", "&interp + shadowinterp.x * 0, &groundslope"),
+    }
+    for name, (text, old, new_text) in shadow_z_mutations.items():
+        if text.count(old) != 1:
+            raise ValueError(f"Could not inject the shadow z {name} negative control")
+    shadow_z_parts = {
+        "FIXED_MUL": Source(engine / "src/m_fixed.c").function("FixedMul"),
+        "FROZEN": Source(templates.parent / "fixtures/shadow-z-baseline.inc").section(
+            "static fixed_t FrozenGetShadowZ(", "\n// END"),
+        "PRODUCTION": shadow_z, "CALL": shadow_call, "CALL_BEFORE": shadow_call_before}
+    render(templates / "shadow_z.cpp.in", shadow_z_parts, output / "shadow_z.cpp")
+    for name, (text, old, new_text) in shadow_z_mutations.items():
+        render(templates / "shadow_z.cpp.in", {
+            **shadow_z_parts,
+            "PRODUCTION": shadow_z.replace(old, new_text) if text is shadow_z else shadow_z,
+            "CALL": shadow_call.replace(old, new_text) if text is shadow_call else shadow_call,
+        }, output / f"shadow_z_{name}.cpp")
     shadow_cache = Source(engine / "src/hardware/hw_cache.c")
     shadow_parts = {
         "COLOR_MAP": shadow_hardware.function("HWR_ShadowColorMap").replace("= Z_Malloc(", "= (UINT8 *)Z_Malloc("),
