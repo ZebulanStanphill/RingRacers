@@ -1,0 +1,233 @@
+// Checks the texture animation step of P_UpdateSpecials (P_AnimateTextures, which divides once per animation) against a frozen
+// copy of the earlier loop (fixtures/texture-anim-baseline.c), which divided twice per frame. The production function and the
+// anim_t it walks are extracted from p_spec.c; the animation list, leveltime, and the translation table are the harness's.
+#include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <vector>
+#include <unistd.h>
+#include "doomdef.h"
+
+// A failing check ends the process with a status and no core dump, like the other tests that run deliberate failures.
+extern "C" void __assert_fail(const char *expr, const char *file, unsigned line, const char *) noexcept
+{
+	std::fflush(stdout);
+	std::fprintf(stderr, "%s:%u: assertion failed: %s\n", file, line, expr);
+	_exit(1);
+}
+
+extern "C" void I_Error(const char *, ...) { std::fprintf(stderr, "I_Error\n"); _exit(1); }
+
+@@ANIM_T@@
+// What the production function reads as the file's own globals.
+static anim_t *lastanim;
+static anim_t *anims = nullptr;
+static tic_t leveltime;
+static INT32 *texturetranslation;
+
+@@REFERENCE@@
+@@PRODUCTION@@
+@@MUTANTS@@
+
+typedef void (*AnimateFn)(void);
+
+static void Check(bool ok, const char *what)
+{
+	if (!ok)
+	{
+		std::printf("FAILED: %s\n", what);
+		std::fflush(stdout);
+		_exit(1);
+	}
+}
+
+static std::mt19937_64 rng(11);
+
+static std::vector<anim_t> list;
+static std::vector<INT32> before, tableA, tableB;
+
+static void Fill(size_t size)
+{
+	before.resize(size);
+	for (size_t k = 0; k < size; ++k)
+		before[k] = (INT32)(rng() & 0x7fffffff);
+}
+
+// Runs a function on the list at a time, from a copy of the same starting table, and returns what it left.
+static std::vector<INT32> &Run(AnimateFn fn, tic_t time, std::vector<INT32> &table)
+{
+	table = before;
+	anims = list.data();
+	lastanim = list.data() + list.size();
+	leveltime = time;
+	texturetranslation = table.data();
+	fn();
+	return table;
+}
+
+static bool Same(AnimateFn fn, tic_t time)
+{
+	return Run(fn, time, tableA) == Run(OriginalAnimateTextures, time, tableB);
+}
+
+static anim_t Make(INT32 base, INT32 numpics, tic_t speed, bool texture)
+{
+	anim_t a;
+	a.istexture = texture;
+	a.basepic = base;
+	a.numpics = numpics;
+	a.picnum = base + numpics - 1;
+	a.speed = speed;
+	return a;
+}
+
+static const tic_t MAXTIME = 0xffffffffu;
+
+// Times worth checking for an animation of this speed and frame count: the start, the first changes, and every wrap of
+// the frame number (multiples of speed times numpics, and their neighbors), then the end of the range.
+static std::vector<tic_t> Times(tic_t speed, INT32 numpics)
+{
+	std::vector<tic_t> t;
+	for (tic_t k = 0; k < 40; ++k)
+		t.push_back(k);
+	const uint64_t period = (uint64_t)speed * (uint64_t)(numpics > 0 ? numpics : 1);
+	for (uint64_t m = 1; m <= 3; ++m)
+		for (int d = -1; d <= 1; ++d)
+			t.push_back((tic_t)(period * m + d));
+	for (uint64_t k = 1; k <= 4; ++k)
+		for (int d = -1; d <= 1; ++d)
+			t.push_back((tic_t)(speed * k + d));
+	for (tic_t k = 0; k < 4; ++k)
+		t.push_back(35 * 60 * 60 * (1 + k * 7)); // a minute-aligned race length in tics
+	for (int bit = 8; bit < 32; bit += 3)
+		for (int d = -1; d <= 1; ++d)
+			t.push_back((tic_t)(((uint64_t)1 << bit) + d));
+	// Near the end of the range, where leveltime / speed + numpics would wrap (only when speed is 1 or 2, or the
+	// frame count is large), and where it can't.
+	for (uint64_t k = 0; k < 70; ++k)
+		t.push_back((tic_t)(MAXTIME - k));
+	t.push_back((tic_t)(MAXTIME / speed));
+	t.push_back((tic_t)(MAXTIME / speed - numpics));
+	t.push_back((tic_t)(MAXTIME / speed + numpics));
+	return t;
+}
+
+int main()
+{
+	std::printf("P_AnimateTextures against the earlier loop\n");
+
+	// One animation at a time: every speed from 1 to 100 and frame count from 1 to 64 (a frame count of 1 can't be defined, but
+	// the formulas agree there too), with and without istexture.
+	unsigned long long scenarios = 0, wraps = 0;
+	AnimateFn production = P_AnimateTextures;
+	for (tic_t speed = 1; speed <= 100; ++speed)
+		for (INT32 numpics = 1; numpics <= 64; ++numpics)
+			for (int texture = 0; texture < 2; ++texture)
+			{
+				list.assign(1, Make(5, numpics, speed, texture));
+				Fill(5 + 64 + 8);
+				for (tic_t t : Times(speed, numpics))
+				{
+					Check(Same(production, t), "the production loop leaves the table the frozen copy leaves");
+					++scenarios;
+					wraps += (uint64_t)(t / speed) + (uint64_t)(numpics - 1) > MAXTIME;
+				}
+			}
+	std::printf("  %llu single-animation scenarios, %llu of them past the point where the step would wrap\n", scenarios, wraps);
+	Check(wraps > 3000, "the scenarios reach the part of the range where the step would wrap");
+
+	// Frame counts around and above 64, up to 65,536 frames, across the whole range of times.
+	for (INT32 numpics : {65, 100, 127, 128, 129, 255, 256, 257, 1000, 1023, 1024, 4095, 4096, 65535, 65536})
+		for (tic_t speed : {1u, 2u, 3u, 8u, 35u, 100u, 1000u, 0x7fffffffu, 0x80000000u, 0xffffffffu})
+		{
+			list.assign(1, Make(3, numpics, speed, 1));
+			Fill(3 + (size_t)numpics + 4);
+			for (tic_t t : Times(speed, numpics))
+				Check(Same(production, t), "the production loop leaves the table the frozen copy leaves (many frames)");
+		}
+
+	// An animation with no frames, or a negative count, runs no frames in the earlier loop. Neither can be defined (the
+	// engine stops at fewer than two), but the new loop must not write.
+	for (INT32 numpics : {0, -1, -2, INT32_MIN})
+	{
+		list.assign(1, Make(5, numpics, 3, 1));
+		Fill(32);
+		for (tic_t t : {0u, 1u, 100u, MAXTIME})
+			Check(Same(production, t), "an animation with no frames writes nothing");
+	}
+
+	// Several animations in one list, with ranges that overlap, repeat, and touch: the later one overwrites the earlier, in the
+	// same order in both.
+	unsigned long long lists = 0;
+	for (unsigned s = 0; s < 400000; ++s)
+	{
+		list.clear();
+		const unsigned count = (unsigned)(rng() % 12);
+		const INT32 span = (INT32)(8 + rng() % 120);
+		for (unsigned k = 0; k < count; ++k)
+		{
+			const INT32 numpics = (INT32)(1 + rng() % 40);
+			const INT32 base = (INT32)(rng() % (uint64_t)span);
+			tic_t speed;
+			switch (rng() % 4)
+			{
+				case 0: speed = 1; break;
+				case 1: speed = (tic_t)(1 + rng() % 8); break;
+				case 2: speed = (tic_t)(1 + rng() % 400); break;
+				default: speed = (tic_t)(rng() | 1); break;
+			}
+			list.push_back(Make(base, numpics, speed, rng() % 8 != 0));
+		}
+		Fill((size_t)span + 48);
+		tic_t t;
+		switch (rng() % 5)
+		{
+			case 0: t = (tic_t)(rng() % 3000); break;
+			case 1: t = (tic_t)(rng() % 3000000); break;
+			case 2: t = (tic_t)rng(); break;
+			case 3: t = MAXTIME - (tic_t)(rng() % 100); break;
+			default: t = MAXTIME / 2 + (tic_t)(rng() % 100); break;
+		}
+		Check(Same(production, t), "the production loop leaves the table the frozen copy leaves (lists)");
+		++lists;
+	}
+	std::printf("  %llu random lists of animations\n", lists);
+
+	// The whole list is walked once per tic as a level plays: a race of 20 minutes, each tic checked for a handful of animations.
+	list.assign({Make(0, 4, 3, 1), Make(10, 8, 2, 1), Make(30, 3, 7, 1), Make(40, 16, 1, 1)});
+	Fill(80);
+	for (tic_t t = 0; t < 35 * 60 * 20; ++t)
+		Check(Same(production, t), "every tic of a long race matches");
+	std::printf("  every tic of a 20-minute race\n");
+
+	// Negative controls: each wrong version must change the table in some scenario.
+	struct Mutant { const char *name; AnimateFn fn; };
+	const Mutant mutants[] = {
+@@MUTANT_LIST@@
+	};
+	for (const Mutant &m : mutants)
+	{
+		bool caught = false;
+		for (tic_t speed = 1; speed <= 12 && !caught; ++speed)
+			for (INT32 numpics = 1; numpics <= 20 && !caught; ++numpics)
+				for (int texture = 0; texture < 2 && !caught; ++texture)
+				{
+					list.assign(1, Make(5, numpics, speed, texture));
+					Fill(40);
+					for (tic_t t : Times(speed, numpics))
+						if (!Same(m.fn, t))
+						{
+							caught = true;
+							break;
+						}
+				}
+		std::printf("  negative control %s: %s\n", m.name, caught ? "caught" : "NOT CAUGHT");
+		Check(caught, "a deliberately wrong version is caught");
+	}
+	std::printf("ok\n");
+	return 0;
+}

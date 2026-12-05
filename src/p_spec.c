@@ -6082,15 +6082,63 @@ void P_CheckMobjTouchingSectorActions(mobj_t *mobj, boolean continuous, boolean 
 
 #undef TELEPORTED
 
+// [ZE]: Points each frame of every animated texture at the frame it shows at leveltime.
+// Upstream computed pic = basepic + ((leveltime/speed + i) % numpics) for every frame i of an animation, two hardware
+// divisions each (1.5% of game logic on Xbox One X). Because leveltime/speed is loop-invariant and frames advance
+// consecutively modulo numpics, this divides once, takes one remainder, and steps from there.
+// Exactness: upstream's formula is UINT32 arithmetic (tic_t, + INT32 i, % INT32 numpics; i and numpics >= 0). While
+// step + (numpics - 1) <= UINT32_MAX, (step + i) % numpics equals (step % numpics) advanced i times with wrap to 0 at
+// numpics; past that bound the original formula runs. P_InitPicAnims guarantees anims holds only textures (istexture 1),
+// numpics >= 2, and speed >= 0 (speed 0 still traps on leveltime/anim->speed before any table write).
+static void P_AnimateTextures(void)
+{
+	anim_t *anim;
+	INT32 i;
+	INT32 pic;
+
+	for (anim = anims; anim < lastanim; anim++)
+	{
+		tic_t step;
+		tic_t numpics;
+
+		if (anim->numpics <= 0)
+			continue; // upstream's loop ran no frames
+
+		numpics = (tic_t)anim->numpics;
+		step = leveltime/anim->speed;
+
+		if (step <= UINT32_MAX - (numpics - 1))
+		{
+			step %= numpics;
+			for (i = 0; i < anim->numpics; i++)
+			{
+				pic = anim->basepic + step;
+				if (anim->istexture)
+					texturetranslation[anim->basepic+i] = pic;
+				if (++step == numpics)
+					step = 0;
+			}
+		}
+		else
+		{
+			// Upstream's formula, where step + i would wrap
+			for (i = 0; i < anim->numpics; i++)
+			{
+				pic = anim->basepic + ((step + i) % anim->numpics);
+				if (anim->istexture)
+					texturetranslation[anim->basepic+i] = pic;
+			}
+		}
+	}
+}
+
 /** Animate planes, scroll walls, etc. and keeps track of level timelimit and exits if time is up.
   *
   * \sa P_CheckTimeLimit, P_CheckPointLimit
   */
 void P_UpdateSpecials(void)
 {
-	anim_t *anim;
-	INT32 i;
-	INT32 pic;
+	// [ZE]: Upstream declared anim, i, and pic inside P_UpdateSpecials; they moved into P_AnimateTextures.
 	size_t j;
 
 	levelflat_t *foundflats; // for flat animation
@@ -6102,15 +6150,8 @@ void P_UpdateSpecials(void)
 	P_CheckPointLimit();
 
 	// ANIMATE TEXTURES
-	for (anim = anims; anim < lastanim; anim++)
-	{
-		for (i = 0; i < anim->numpics; i++)
-		{
-			pic = anim->basepic + ((leveltime/anim->speed + i) % anim->numpics);
-			if (anim->istexture)
-				texturetranslation[anim->basepic+i] = pic;
-		}
-	}
+	// [ZE]: upstream's loop was here (it divided twice per frame of each animation); P_AnimateTextures does the same with one division per animation
+	P_AnimateTextures();
 
 	// ANIMATE FLATS
 	/// \todo do not check the non-animate flat.. link the animated ones?

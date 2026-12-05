@@ -235,6 +235,39 @@ def generate_waypoint_best(engine, templates, output):
     }, output / "waypoint_best.cpp")
 
 
+def generate_texture_anim(engine, templates, output):
+    spec = Source(engine / "src/p_spec.c")
+    production = spec.function("P_AnimateTextures")
+    # Each negative control makes the step wrong in one way. The first loop is the fast path, the second upstream's formula.
+    fast_loop = "\t\t\tfor (i = 0; i < anim->numpics; i++)\n"
+    fast_write = "\t\t\t\tif (anim->istexture)\n"
+    mutations = {
+        "GUARD_REMOVED": ("if (step <= UINT32_MAX - (numpics - 1))", "if (1)"),
+        "GUARD_ONE_STEP_LOOSE": ("if (step <= UINT32_MAX - (numpics - 1))", "if (step <= UINT32_MAX - (numpics - 2))"),
+        "NO_STARTING_REMAINDER": ("\t\t\tstep %= numpics;\n", ""),
+        "NO_WRAP_TO_ZERO": ("if (++step == numpics)", "if (++step > numpics)"),
+        "WRAP_ONE_EARLY": ("if (++step == numpics)", "if (++step == numpics - 1)"),
+        "ISTEXTURE_IGNORED": (fast_write, "\t\t\t\tif (1)\n"),
+        "LAST_FRAME_SKIPPED": (fast_loop, "\t\t\tfor (i = 0; i < anim->numpics - 1; i++)\n"),
+        "STEP_BEFORE_WRITE": ("\t\t\t\tpic = anim->basepic + step;\n", "\t\t\t\tif (++step == numpics) step = 0;\n\t\t\t\tpic = anim->basepic + step;\n"),
+        "NOT_DIVIDED_BY_SPEED": ("step = leveltime/anim->speed;", "step = leveltime;"),
+    }
+    mutants = []
+    for name, (original, replacement) in mutations.items():
+        if production.count(original) < 1 or original == replacement:
+            raise ValueError(f"Could not inject the texture animation {name} negative control")
+        text = production.replace(original, replacement, 1)
+        text = text.replace("P_AnimateTextures(void)", f"Mutant{name}(void)", 1)
+        mutants.append((name, text))
+    render(templates / "texture_anim.cpp.in", {
+        "ANIM_T": spec.section("/** Animated texture descriptor", "#if defined(_MSC_VER)"),
+        "REFERENCE": (templates.parent / "fixtures/texture-anim-baseline.c").read_text(encoding="utf-8"),
+        "PRODUCTION": production,
+        "MUTANTS": "\n".join(text for _, text in mutants),
+        "MUTANT_LIST": "\n".join(f'\t\t{{"{name}", Mutant{name}}},' for name, _ in mutants),
+    }, output / "texture_anim.cpp")
+
+
 HYPOT_GUARD = re.compile(r"if \(x == INT32_MIN \|\| y == INT32_MIN\)\s*return FixedHypotUpstream\(x, y\);")
 
 
@@ -385,6 +418,7 @@ def generate(engine, output):
     generate_waypoint_best(engine, templates, output)
     generate_hypot_multiplier(engine, templates, output)
     generate_angle_fixed(engine, templates, output)
+    generate_texture_anim(engine, templates, output)
     render(templates / "split_projection.cpp.in", {
         "TRANSFORM": Source(engine / "src/hardware/r_viberant/r_viberant.cpp").function("VibeRant_SetTransform"),
         "FRUSTUM": Source(engine / "src/hardware/hw_clip.c").section("#define RMUL", "// SRB2CB I don't think"),
