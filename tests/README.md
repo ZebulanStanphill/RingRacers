@@ -1078,6 +1078,16 @@ untouched padding.
   past-the-end result on a miss: nested folders, case variations, prefixes that are not directories (`map/` against
   `maps/`) and high-bit bytes. The texture-id memo's key (the first 8 characters, uppercased) is checked to match
   exactly when the old memo scan's `strncasecmp` over 8 characters matched.
+- **Object layout:** `mobj_layout` includes the engine's own `p_mobj.h` and `r_defs.h` (no engine code), under ASan and
+  UBSan. `precipmobj_t` and `degenmobj_t` are read through an `mobj_t` pointer by shared code, so every field they share
+  must be at the same offset: the test checks each one, then fills every `precipmobj_t` field with its own byte pattern
+  and reads the bytes back at `mobj_t`'s offsets, which would show an overlap or a shifted field. On a 64-bit build it also
+  checks the packing of the hot fields (`src/p_mobj.c` asserts the same at compile time): `x`, `y`, `z`, and `radius`
+  fill one aligned 16-byte chunk, `flags` through `resetinterp` fit in 72 bytes (nominal cache lines 4 and 5), the
+  interpolation fields share one line, `P_CheckPosition`'s fields touch at most four lines, and `mobj_t` is at most the
+  784 bytes of the level pool's blocks. Negative controls run the same checks against layouts that break each rule (a
+  shared field moved in one structure only, the master layout, the first change's layout with `radius` alone moved, a hot
+  field far from the rest, a structure that grew) and must catch each.
 - **Fork version text:** `fork_version` compiles the production `src/fork_version.h`, which formats the version shown on
   the title screen, in `version`, and in the startup log, under ASan and UBSan with no engine. Check a release (`v2.4_z1`,
   `v2.4_z1.1`, `v2.4.1_z1`, whatever the revision), a development build (`v2.4_z1-dev (1a2b3c4d)`, also before any release
