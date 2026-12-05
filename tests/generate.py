@@ -197,6 +197,89 @@ def generate_waypoint_memo(engine, templates, output):
     }, output / "waypoint_memo.cpp")
 
 
+def generate_target_sight(engine, templates, output):
+    """The target HUD's cached sight checks and nametag order (src/k_hud_track_sight.hpp), and what k_hud_track.cpp does with them."""
+    from source import syntax
+    header = Source(engine / "src/k_hud_track_sight.hpp")
+    cache = header.section("// BEGIN SIGHT CACHE", "// END SIGHT CACHE")
+
+    # The cpp must reach P_CheckSight only through the cache (one call, inside is_in_sight, whose looker is the view's
+    # player), must ask the nametag's candidate test, then its projection, then its sight, through nametag_shown, and
+    # must not keep the earlier is_player_nametag_on_screen that asked for sight before the projection.
+    track = Source(engine / "src/k_hud_track.cpp")
+    code = syntax(track.text)
+    if len(re.findall(r"\bP_CheckSight\s*\(", code)) != 1:
+        raise ValueError("k_hud_track.cpp must call P_CheckSight exactly once, in is_in_sight")
+    is_in_sight = syntax(track.function("is_in_sight"))
+    if not re.search(r"g_sightCache\.check\(\s*stplyr->mo\s*,\s*mobj\s*,[^;]*P_CheckSight\(\s*stplyr->mo\s*,", is_in_sight):
+        raise ValueError("is_in_sight must ask the cache about (stplyr->mo, mobj) and call P_CheckSight with the same pair")
+    if "is_player_nametag_on_screen" in code:
+        raise ValueError("k_hud_track.cpp still has is_player_nametag_on_screen, which asked for sight before the projection")
+    draw = syntax(track.function("K_drawTargetHUD"))
+    if len(re.findall(r"\bhud_sight::nametag_shown\s*\(", draw)) != 1:
+        raise ValueError("K_drawTargetHUD must decide a nametag with hud_sight::nametag_shown exactly once")
+    call = draw[draw.index("hud_sight::nametag_shown"):]
+    order = [call.find(name) for name in ("is_player_nametag_candidate", "K_ObjectTracking", "is_player_nametag_in_sight")]
+    if min(order) < 0 or order != sorted(order):
+        raise ValueError("nametag_shown's arguments must be the candidate test, the projection, and the sight check, in that order")
+    if "P_CheckSight" in draw or "is_in_sight(" in draw:
+        raise ValueError("K_drawTargetHUD must ask for sight only through is_player_nametag_in_sight")
+    if "tr.result.onScreen == true" not in call[:call.index("is_player_nametag_in_sight")]:
+        raise ValueError("The nametag's projection must say whether it landed on the screen before sight is asked")
+
+    # Each negative control changes one piece of the production code that the argument relies on.
+    stamp_fields = ["gametic_", "leveltime_", "levelstart_", "gamemap_", "gamestate_", "sectors_", "numsectors_"]
+    stamp_globals = ["gametic", "leveltime", "levelstarttic", "gamemap", "gamestate", "sectors", "numsectors"]
+    pose_fields = ["x", "y", "z", "height", "subsector"]
+    mutations = {}
+    for index, field in enumerate(stamp_fields):
+        if index == 0:
+            mutations[f"stamp_ignores_{field[:-1]}"] = (
+                "return gametic_ == other.gametic_\n\t\t\t&& leveltime_", "return leveltime_")
+        else:
+            mutations[f"stamp_ignores_{field[:-1]}"] = (f"\n\t\t\t&& {field} == other.{field}", "")
+    for index, name in enumerate(stamp_globals):
+        stamp = "return {gametic, leveltime, levelstarttic, gamemap, gamestate, sectors, numsectors};"
+        values = stamp_globals.copy()
+        values[index] = {"sectors": "nullptr", "gamestate": "gamestate_t(0)"}.get(name, "0")
+        mutations[f"stamp_reads_no_{name}"] = (stamp, "return {" + ", ".join(values) + "};")
+    for index, field in enumerate(pose_fields):
+        if index == 0:
+            mutations[f"pose_ignores_{field}"] = ("return x == other.x\n\t\t\t&& y", "return y")
+        else:
+            mutations[f"pose_ignores_{field}"] = (f"\n\t\t\t&& {field} == other.{field}", "")
+    mutations.update({
+        "key_ignores_looker": ("if (slot.looker == looker && slot.target == target)", "if (slot.target == target)"),
+        "key_ignores_target": ("if (slot.looker == looker && slot.target == target)", "if (slot.looker == looker)"),
+        "hit_ignores_poses": (
+            "if (slot.lookerPose == lookerPose && slot.targetPose == targetPose)", "if (true)"),
+        "table_kept_on_change": ("\t\t\tslots_.fill(Slot {});\n", ""),
+        "stamp_not_updated": ("\t\t\tstamp_ = now;\n", ""),
+        "never_stores": ("\t\t\t*open = Slot {true, looker, target, lookerPose, targetPose, result};\n", ""),
+        "stores_true": (
+            "*open = Slot {true, looker, target, lookerPose, targetPose, result};",
+            "*open = Slot {true, looker, target, lookerPose, targetPose, true};"),
+        "sight_before_screen": (
+            "\tif (!landsOnScreen())\n\t{\n\t\treturn false;\n\t}\n\n\treturn inSight();",
+            "\tif (!inSight())\n\t{\n\t\treturn false;\n\t}\n\n\treturn landsOnScreen();"),
+        "sight_without_candidate": (
+            "\tif (!candidate())\n\t{\n\t\treturn false;\n\t}\n\n\tif (!landsOnScreen())",
+            "\t(void)candidate;\n\tif (!landsOnScreen())"),
+        "sight_without_screen": (
+            "\tif (!landsOnScreen())\n\t{\n\t\treturn false;\n\t}\n\n\treturn inSight();",
+            "\t(void)landsOnScreen;\n\treturn inSight();"),
+    })
+    for name, (original, replacement) in mutations.items():
+        if cache.count(original) != 1:
+            raise ValueError(f"Could not inject the target sight {name} negative control")
+    namespaces = ""
+    for name, (original, replacement) in mutations.items():
+        namespaces += f"namespace mutant_{name}\n{{\n{cache.replace(original, replacement)}\nOPS(mutant_{name})\n}}\n\n"
+    namespaces += "static const Ops* const mutants[] = {\n" + "".join(
+        f"\t&mutant_{name}::ops,\n" for name in mutations) + "};\n"
+    render(templates / "target_sight.cpp.in", {"PRODUCTION": cache, "MUTANTS": namespaces}, output / "target_sight.cpp")
+
+
 def generate_waypoint_best(engine, templates, output):
     waypoint = Source(engine / "src/k_waypoint.cpp")
     production = waypoint.function("K_GetBestWaypointForMobj")
@@ -344,6 +427,7 @@ def generate(engine, output):
     generate_pathfind(engine, templates, output)
     generate_waypoint_memo(engine, templates, output)
     generate_waypoint_best(engine, templates, output)
+    generate_target_sight(engine, templates, output)
     generate_hypot_multiplier(engine, templates, output)
     render(templates / "split_projection.cpp.in", {
         "TRANSFORM": Source(engine / "src/hardware/r_viberant/r_viberant.cpp").function("VibeRant_SetTransform"),
