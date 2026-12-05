@@ -1,0 +1,236 @@
+// R_InterpolateMobjState and R_InterpolatePrecipMobjState reuse the subsector an object is linked to when the object did
+// not move horizontally this tic, instead of looking the point up in the BSP. The production functions are compared with
+// frozen copies of upstream's, which look it up whenever the frame is not FRACUNIT, on hand-made and random objects:
+// every field of the result must match, the production functions must make no lookup for an object with the same x and y
+// as the last tic and a subsector, and must still make one for every other object and frame that upstream makes it for.
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <map>
+#include <random>
+#include <utility>
+#include "doomdef.h"
+#include "doomstat.h"
+#include "r_defs.h"
+#include "r_main.h"
+#include "p_mobj.h"
+#include "d_player.h"
+#include "r_fps.h"
+#define CHECK(condition) do { if (!(condition)) { std::fprintf(stderr, "CHECK FAILED: %s (interp_static.cpp.in line %d)\n", #condition, __LINE__); std::exit(1); } } while (0)
+
+void I_Error(const char *, ...) { std::abort(); }
+fixed_t mapobjectscale = FRACUNIT;
+
+// The BSP: every distinct point has a subsector of its own, so a subsector found for another point can never match, and
+// every lookup is counted.
+static std::deque<subsector_t> testSubsectors;
+static std::map<std::pair<fixed_t, fixed_t>, subsector_t *> byPoint;
+static unsigned lookups;
+subsector_t *R_PointInSubsector(fixed_t x, fixed_t y)
+{
+	++lookups;
+	subsector_t *&found = byPoint[{x, y}];
+	if (!found)
+	{
+		testSubsectors.emplace_back();
+		found = &testSubsectors.back();
+	}
+	return found;
+}
+// What P_SetThingPosition does, without the counting.
+static subsector_t *Link(fixed_t x, fixed_t y)
+{
+	const unsigned before = lookups;
+	subsector_t *ss = R_PointInSubsector(x, y);
+	lookups = before;
+	return ss;
+}
+
+#ifdef __USE_C_FIXEDMUL__
+@@FIXED_MUL@@
+#endif
+@@LERP_FIXED@@
+@@LERP_ANGLE@@
+@@MOBJ@@
+@@PRECIP@@
+@@BASELINE@@
+
+static void Same(const interpmobjstate_t &a, const interpmobjstate_t &b)
+{
+	CHECK(a.x == b.x);
+	CHECK(a.y == b.y);
+	CHECK(a.z == b.z);
+	CHECK(a.scale == b.scale);
+	CHECK(a.subsector == b.subsector);
+	CHECK(a.angle == b.angle);
+	CHECK(a.spritexscale == b.spritexscale);
+	CHECK(a.spriteyscale == b.spriteyscale);
+	CHECK(a.spritexoffset == b.spritexoffset);
+	CHECK(a.spriteyoffset == b.spriteyoffset);
+}
+
+static int cases;
+static const fixed_t fracs[] = {0, 1, FRACUNIT / 4, FRACUNIT / 2, FRACUNIT - 1, FRACUNIT};
+
+// Compare one mobj at every frac. `wantLookups` is how many BSP lookups the production function should make for it at a
+// frac that is not FRACUNIT; the frozen copy always makes one there.
+static void CompareMobj(mobj_t *mo, unsigned wantLookups)
+{
+	for (fixed_t frac : fracs)
+	{
+		interpmobjstate_t got, want;
+		std::memset(&got, 0xAA, sizeof got);
+		std::memset(&want, 0x55, sizeof want);
+		const subsector_t *before = mo->subsector;
+
+		lookups = 0;
+		R_InterpolateMobjState(mo, frac, &got);
+		const unsigned made = lookups;
+		lookups = 0;
+		BaselineInterpolateMobjState(mo, frac, &want);
+		const unsigned baselineMade = lookups;
+
+		Same(got, want);
+		CHECK(mo->subsector == before); // the object itself is read, not changed
+		CHECK(baselineMade == (frac == FRACUNIT ? 0u : 1u)); // the counting works, and upstream looks the point up
+		CHECK(made == (frac == FRACUNIT ? 0u : wantLookups));
+		++cases;
+	}
+}
+
+static void ComparePrecip(precipmobj_t *mo, unsigned wantLookups)
+{
+	for (fixed_t frac : fracs)
+	{
+		interpmobjstate_t got, want;
+		std::memset(&got, 0xAA, sizeof got);
+		std::memset(&want, 0x55, sizeof want);
+		const subsector_t *before = mo->subsector;
+
+		lookups = 0;
+		R_InterpolatePrecipMobjState(mo, frac, &got);
+		const unsigned made = lookups;
+		lookups = 0;
+		BaselineInterpolatePrecipMobjState(mo, frac, &want);
+		const unsigned baselineMade = lookups;
+
+		Same(got, want);
+		CHECK(mo->subsector == before);
+		CHECK(baselineMade == (frac == FRACUNIT ? 0u : 1u));
+		CHECK(made == (frac == FRACUNIT ? 0u : wantLookups));
+		++cases;
+	}
+}
+
+static player_t playerData;
+
+static void Fill(mobj_t *mo, std::mt19937 &rng)
+{
+	std::memset(mo, 0, sizeof *mo);
+	auto r = [&]() { return (fixed_t)(rng() % 2000001) - 1000000; };
+	mo->z = r(); mo->old_z = r();
+	mo->scale = FRACUNIT + (rng() % 5000); mo->old_scale = FRACUNIT + (rng() % 5000);
+	mo->spritexscale = rng() % 100000; mo->old_spritexscale = rng() % 100000;
+	mo->spriteyscale = rng() % 100000; mo->old_spriteyscale = rng() % 100000;
+	mo->spritexoffset = r(); mo->spriteyoffset = r();
+	mo->angle = rng(); mo->old_angle = rng();
+	mo->resetinterp = (rng() & 1) != 0;
+	if (rng() & 1)
+	{
+		mo->player = &playerData;
+		playerData.drawangle = rng(); playerData.old_drawangle = rng();
+	}
+}
+
+int main()
+{
+	std::mt19937 rng(12345);
+	mobj_t mo;
+	precipmobj_t pm;
+
+	// Hand-made cases. A still object linked to a subsector: no lookup at any frac.
+	Fill(&mo, rng);
+	mo.x = mo.old_x = 5 * FRACUNIT; mo.y = mo.old_y = -7 * FRACUNIT + 3;
+	mo.subsector = Link(mo.x, mo.y);
+	CompareMobj(&mo, 0);
+
+	// The same with one coordinate, then both, different from last tic: upstream's lookup at the interpolated point.
+	mo.old_x = 4 * FRACUNIT;
+	CompareMobj(&mo, 1);
+	mo.old_x = mo.x; mo.old_y = mo.y - 1;
+	CompareMobj(&mo, 1);
+	mo.old_x = mo.x - 1; mo.old_y = mo.y + 1;
+	CompareMobj(&mo, 1);
+
+	// Not linked (a subsector of NULL): upstream's lookup, even for a still object. Also the value must not be NULL.
+	mo.old_x = mo.x; mo.old_y = mo.y;
+	mo.subsector = NULL;
+	CompareMobj(&mo, 1);
+	{
+		interpmobjstate_t got;
+		R_InterpolateMobjState(&mo, FRACUNIT / 2, &got);
+		CHECK(got.subsector == Link(mo.x, mo.y));
+	}
+
+	// Extreme coordinates: the lerp of a still object overflows nowhere.
+	mo.subsector = Link(INT32_MAX, INT32_MIN);
+	mo.x = mo.old_x = INT32_MAX; mo.y = mo.old_y = INT32_MIN;
+	CompareMobj(&mo, 0);
+	mo.old_x = INT32_MAX - 5 * FRACUNIT;
+	CompareMobj(&mo, 1);
+
+	// A stale subsector (not the point's own) is what upstream reads at FRACUNIT, and is what this reuses for a still object,
+	// so an object that was moved without being relinked draws in its linked subsector. This pins that assumption.
+	mo.x = mo.old_x = 100; mo.y = mo.old_y = 200;
+	mo.subsector = Link(0, 0);
+	{
+		interpmobjstate_t got;
+		lookups = 0;
+		R_InterpolateMobjState(&mo, FRACUNIT / 2, &got);
+		CHECK(lookups == 0);
+		CHECK(got.subsector == mo.subsector);
+		CHECK(got.subsector != Link(100, 200));
+	}
+
+	// Random objects: still or moving in x, y, both, or neither, linked or not, at every frac.
+	for (int i = 0; i < 20000; ++i)
+	{
+		Fill(&mo, rng);
+		auto r = [&]() { return (fixed_t)(rng() % 129) * FRACUNIT / 4 - 16 * FRACUNIT; };
+		mo.x = r(); mo.y = r(); mo.old_x = mo.x; mo.old_y = mo.y;
+		const unsigned kind = rng() % 4;
+		if (kind & 1) mo.old_x = r();
+		if (kind & 2) mo.old_y = r();
+		const bool linked = (rng() % 5) != 0;
+		mo.subsector = linked ? Link(mo.x, mo.y) : NULL;
+		const bool still = mo.old_x == mo.x && mo.old_y == mo.y;
+		CompareMobj(&mo, still && linked ? 0 : 1);
+	}
+
+	// Precipitation: the same, with the fields precipitation has.
+	for (int i = 0; i < 20000; ++i)
+	{
+		std::memset(&pm, 0, sizeof pm);
+		auto r = [&]() { return (fixed_t)(rng() % 129) * FRACUNIT / 4 - 16 * FRACUNIT; };
+		pm.x = r(); pm.y = r(); pm.old_x = pm.x; pm.old_y = pm.y; pm.z = r(); pm.old_z = r();
+		pm.angle = rng(); pm.old_angle = rng();
+		pm.spritexscale = rng() % 100000; pm.old_spritexscale = rng() % 100000;
+		pm.spriteyscale = rng() % 100000; pm.old_spriteyscale = rng() % 100000;
+		pm.spritexoffset = r(); pm.old_spritexoffset = r(); pm.spriteyoffset = r(); pm.old_spriteyoffset = r();
+		const unsigned kind = rng() % 4;
+		if (kind & 1) pm.old_x = r();
+		if (kind & 2) pm.old_y = r();
+		const bool linked = (rng() % 5) != 0;
+		pm.subsector = linked ? Link(pm.x, pm.y) : NULL;
+		const bool still = pm.old_x == pm.x && pm.old_y == pm.y;
+		ComparePrecip(&pm, still && linked ? 0 : 1);
+	}
+	pm.old_x = pm.x; pm.old_y = pm.y;
+	pm.subsector = NULL;
+	ComparePrecip(&pm, 1);
+
+	std::printf("interp_static: %d comparisons passed\n", cases);
+	return 0;
+}

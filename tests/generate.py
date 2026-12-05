@@ -1589,6 +1589,42 @@ def generate(engine, output):
         "CONTEXT": fps.function("R_SetViewContext"),
     }, output / "view_interp.cpp")
 
+    # R_InterpolateMobjState and R_InterpolatePrecipMobjState reuse the subsector of an object that did not move
+    # horizontally this tic. Each negative control changes one piece of that condition, and the same test must fail on it.
+    interp_mobj = fps.function("R_InterpolateMobjState")
+    interp_precip = fps.function("R_InterpolatePrecipMobjState")
+    interp_still = "(mobj->old_x == mobj->x && mobj->old_y == mobj->y && mobj->subsector)"
+    interp_mutations = {
+        "ignores_old_x": (interp_mobj, "mobj->old_x == mobj->x && mobj->old_y", "mobj->old_y"),
+        "ignores_old_y": (interp_mobj, "mobj->old_y == mobj->y && mobj->subsector", "mobj->subsector"),
+        "either_coordinate": (interp_mobj, interp_still, "((mobj->old_x == mobj->x || mobj->old_y == mobj->y) && mobj->subsector)"),
+        "ignores_null_subsector": (interp_mobj, "mobj->old_y == mobj->y && mobj->subsector)", "mobj->old_y == mobj->y)"),
+        "always_linked": (interp_mobj, interp_still, "(true)"),
+        "wrong_subsector": (interp_mobj, "? mobj->subsector :", "? R_PointInSubsector(0, 0) :"),
+        "lookup_at_frac_zero": (interp_mobj, "mobj->old_x == mobj->x && mobj->old_y == mobj->y && mobj->subsector",
+                                 "mobj->old_x == mobj->x && mobj->old_y == mobj->y && mobj->subsector && frac != 0"),
+        "precip_ignores_old_y": (interp_precip, "mobj->old_y == mobj->y && mobj->subsector", "mobj->subsector"),
+        "precip_ignores_null_subsector": (interp_precip, "mobj->old_y == mobj->y && mobj->subsector)", "mobj->old_y == mobj->y)"),
+        "precip_always_linked": (interp_precip, interp_still, "(true)"),
+    }
+    for name, (text, old, new) in interp_mutations.items():
+        if text.count(old) != 1:
+            raise ValueError(f"Could not inject the interpolated subsector {name} negative control")
+    interp_parts = {
+        "FIXED_MUL": Source(engine / "src/m_fixed.c").function("FixedMul"),
+        "LERP_FIXED": fps.function("R_LerpFixed"),
+        "LERP_ANGLE": fps.function("R_LerpAngle"),
+        "BASELINE": (templates.parent / "fixtures/interp-mobj-baseline.cpp").read_text(encoding="utf-8"),
+    }
+    render(templates / "interp_static.cpp.in", {**interp_parts, "MOBJ": interp_mobj, "PRECIP": interp_precip},
+           output / "interp_static.cpp")
+    for name, (text, old, new) in interp_mutations.items():
+        render(templates / "interp_static.cpp.in", {
+            **interp_parts,
+            "MOBJ": interp_mobj.replace(old, new) if text is interp_mobj else interp_mobj,
+            "PRECIP": interp_precip.replace(old, new) if text is interp_precip else interp_precip,
+        }, output / f"interp_static_{name}.cpp")
+
     render(templates / "point_subsector.cpp.in", {
         "POINT_ON_SIDE": renderer.function("R_PointOnSideOf") + renderer.function("R_PointOnSide"),
         "BUILD": Source(engine / "src/p_setup.cpp").function("P_BuildNodeWalk"),

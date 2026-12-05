@@ -671,6 +671,20 @@ Use the CTest filter under Running to select the cases below by name.
   others interpolating, and the sky view. The pre-fix implementation fails the
   undrawn-tics case. The clock, BSP lookup, and freelook setup are stubs; this is
   render-only state, and the Xbox title screen after EXIT GAME is untested.
+- **Interpolated subsector of a still object:** `interp_static` compiles the production `R_InterpolateMobjState` and
+  `R_InterpolatePrecipMobjState` next to frozen copies of upstream's (`fixtures/interp-mobj-baseline.cpp`), which look
+  the drawn point up in the BSP on every frame that is not `FRACUNIT`. Its stand-in BSP gives every distinct point a
+  subsector of its own and counts the lookups. It compares every field of the result at fracs 0, 1, a quarter, a
+  half, one less than a whole, and a whole, for hand-made objects (still, moving in x, y, or both, with and without a
+  subsector, at the extremes of the coordinate range) and 20,000 random objects and 20,000 random raindrops each:
+  all must match, the production functions must make no lookup for an object with the same x and y as last tic and a
+  subsector, and one lookup for every other object and frame, as the copies do. A pinned case shows that an object
+  linked to another point's subsector keeps it, as upstream's frame at `FRACUNIT` already does. Ten controls, each
+  the production text with one piece of the condition broken (an old coordinate not compared, either instead of both,
+  the subsector not checked, the shortcut always on, the wrong subsector, a lookup where there should be none, and
+  the same for rain), must each fail a check. That a linked subsector is the one `R_PointInSubsector` finds for the
+  object's point is argued from the code, not tested: `P_SetThingPosition` is the only place that sets it, and the
+  commit message lists the writers of `x` and `y` that skip it.
 - **Wipe math:** translate the production `PSWipeFull` HLSL function to native
   Clang vector arithmetic, with CPU texture sampling stubs. Compare against an
   independent scalar color oracle for crossfade, inversion, Mega Drive black/white

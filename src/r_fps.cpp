@@ -311,7 +311,12 @@ void R_InterpolateMobjState(mobj_t *mobj, fixed_t frac, interpmobjstate_t *out)
 	out->spritexoffset = mobj->spritexoffset;
 	out->spriteyoffset = mobj->spriteyoffset;
 
-	out->subsector = R_PointInSubsector(out->x, out->y);
+	// [ZE]: An object that did not move horizontally this tic has old_x == x and old_y == y, so the lerps above return x and y
+	// themselves, and the point is the one P_SetThingPosition looked up when it linked the object (see
+	// R_InterpolateMobjState in tests/templates/interp_static.cpp.in). Use that subsector instead of walking the BSP for it
+	// again every frame. Upstream called R_PointInSubsector here whenever frac was not FRACUNIT.
+	out->subsector = (mobj->old_x == mobj->x && mobj->old_y == mobj->y && mobj->subsector)
+		? mobj->subsector : R_PointInSubsector(out->x, out->y);
 
 	if (mobj->player)
 	{
@@ -349,7 +354,10 @@ void R_InterpolatePrecipMobjState(precipmobj_t *mobj, fixed_t frac, interpmobjst
 	out->spritexoffset = R_LerpFixed(mobj->old_spritexoffset, mobj->spritexoffset, frac);
 	out->spriteyoffset = R_LerpFixed(mobj->old_spriteyoffset, mobj->spriteyoffset, frac);
 
-	out->subsector = R_PointInSubsector(out->x, out->y);
+	// [ZE]: Precipitation never moves horizontally after P_SpawnPrecipMobj linked it, so this is almost always its own
+	// subsector (see R_InterpolateMobjState above, which has the same shortcut).
+	out->subsector = (mobj->old_x == mobj->x && mobj->old_y == mobj->y && mobj->subsector)
+		? mobj->subsector : R_PointInSubsector(out->x, out->y);
 
 	out->angle = R_LerpAngle(mobj->old_angle, mobj->angle, frac);
 }
