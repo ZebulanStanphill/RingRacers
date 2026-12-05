@@ -238,6 +238,23 @@ Use the CTest filter under Running to select the cases below by name.
   the first call stops, so skipping before it is not observable.) `generate.py` also fails unless the
   extracted opening has exactly one stop and three continues.
 
+- **Conveyors.** `scroll_carry` compares the production `T_Scroll` (extracted from `p_spec.c`) with a frozen copy of
+  upstream's, `fixtures/scroll-baseline.c`, on 60,000 seeded scenes and 16 hand-made ones. A scene has up to six
+  sectors with lines (0 to 4 each, with specials around the FOF range's limits, so the last-line `is3dblock` test is
+  exercised, including a sector with no lines), FOFs (missing, not existing, or listed after another with the same
+  master), things that are clipless, floating, both, pushed already, or ordinary, tag lists that name empty,
+  populated, and control sectors, and one to three scrollers of every type, with and without a control sector, a
+  velocity, and exclusivity. The stand-in `P_DoScrollMove` pushes as upstream's does and, per thing, can also move
+  one of its list entries to another sector's list or change another thing's flags, as a real move does, so what the
+  walk reads after a push is exercised. The Z functions are stand-ins that read only the thing and the sector (what
+  the audit in the commit shows of the real ones). Every push (thing, arguments, order), thing flag and momentum,
+  list order, offset, and scroller state must match. A counter on the sector's FOF list shows the production code
+  reading it fewer times, and a counter on the Z functions shows it never asking about a clipless or floating
+  thing. Generated negative controls each fail on both scroller types: a skip that also drops solid things, an
+  empty-list skip that also leaves one-thing sectors, one that tests the control sector's list, a last-line test
+  that stays true once a FOF line was seen, and a skip of clipless things that stops the walk. `generate.py` also
+  fails unless the skips appear four and two times, as the controls expect.
+
 - **Metal presenter, a window out of sight:** `metal_present_seen` runs the production
   decision of VibeRant Metal's presenter (`metal/mtl_present_seen.h`, plain C++; the
   presenter itself only builds on macOS) against a model of a `CAMetalLayer` with three

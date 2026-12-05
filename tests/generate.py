@@ -406,6 +406,30 @@ def generate(engine, output):
         "NO_RELEASE_AT_END": thing_walk_control("NoReleaseAtEndWalk", release_end, ""),
         "NO_RELEASE_ON_REMOVED_NEXT": thing_walk_control("NoReleaseOnRemovedNextWalk", release_skip, "\t\t\t\treturn true;"),
     }, output / "thing_walk.cpp")
+    spec_source = Source(engine / "src/p_spec.c")
+    scroll = spec_source.function("T_Scroll")
+    skip = "(MF_NOCLIP | MF_NOGRAVITY))\n"
+    empty_skip = "if (!psec->touching_thinglist)"
+    last_line = "\t\t\t\t\tis3dblock = false;"
+    skip_walk = re.compile(re.escape("if (thing->flags & (MF_NOCLIP | MF_NOGRAVITY))") + r"\n(\t+)continue;")
+    for part, count in ((skip, 4), (empty_skip, 2), (last_line, 2)):
+        if scroll.count(part) != count:
+            raise ValueError(f"Could not inject the scroll negative controls: {part!r} appears {scroll.count(part)} times")
+    if len(skip_walk.findall(scroll)) != 4:
+        raise ValueError("Could not inject the scroll negative controls: the clipless-thing skips")
+    def scroll_control(name, text):
+        return text.replace("void T_Scroll(scroll_t *s)", f"static void {name}(scroll_t *s)", 1)
+    render(templates / "scroll_carry.cpp.in", {
+        "REFERENCE": (templates.parent / "fixtures/scroll-baseline.c").read_text(encoding="utf-8"),
+        "PRODUCTION": scroll,
+        "NO_SOLID": scroll_control("NoSolidScroll", scroll.replace(skip, "(MF_NOCLIP | MF_NOGRAVITY | MF_SOLID))\n")),
+        "SINGLE_THING": scroll_control("SingleThingScroll", scroll.replace(
+            empty_skip, "if (!psec->touching_thinglist || !psec->touching_thinglist->m_thinglist_next)")),
+        "CONTROL_SECTOR": scroll_control("ControlSectorScroll", scroll.replace(empty_skip, "if (!sec->touching_thinglist)")),
+        "STICKY_3DBLOCK": scroll_control("Sticky3dBlockScroll", scroll.replace(last_line, "\t\t\t\t\t;")),
+        "BREAK_ON_SKIP": scroll_control("BreakOnSkipScroll", skip_walk.sub(
+            lambda m: "if (thing->flags & (MF_NOCLIP | MF_NOGRAVITY))\n" + m.group(1) + "break;", scroll)),
+    }, output / "scroll_carry.cpp")
     polyobj = Source(engine / "src/p_polyobj.c")
     setup_source = Source(engine / "src/p_setup.cpp")
     line_state = Source(engine / "src/r_state.h")

@@ -250,6 +250,7 @@ VibeRant aims to match Software. The following differences are intentional and c
 - **Lua userdata** *(works on Xbox)*. Every platform tracks pointers with Lua userdata, so freeing a pointer without userdata skips Lua.
 - **State bookkeeping** *(works on Xbox)*. Every platform gives each `P_SetMobjState`/`P_SetPlayerMobjState` nesting depth its own table and clears only recorded states. Calls that remove an mobj balance the nesting count instead of making later calls look nested.
 - **Interpolation list** *(works on Xbox)*. Every platform records each mobj's interpolation-list slot so removal needs no search.
+- **Conveyor scans** *(untested on Xbox)*. On every platform, a conveyor (`T_Scroll`'s carry and ceiling-carry scrollers, 2.5% of game logic in a 16-racer Joypolis race on Xbox One X) leaves a tagged sector that has nothing touching it before searching its FOFs for the one the conveyor belongs to, and passes over a clipless or floating thing (rings, sparkles, dust, and trails, which it never moves) without asking for the height of the plane under it. Which things a conveyor carries, in what order, and every sector and thing it changes are unchanged. `tests/README.md` has the test.
 
 ### Frame pacing and threads
 

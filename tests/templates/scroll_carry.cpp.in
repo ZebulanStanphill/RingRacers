@@ -1,0 +1,702 @@
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <deque>
+#include <map>
+#include <random>
+#include <string>
+#include <vector>
+
+using fixed_t = std::int32_t;
+using INT16 = std::int16_t;
+using INT32 = std::int32_t;
+using UINT32 = std::uint32_t;
+using boolean = bool;
+using mtag_t = std::int16_t;
+
+static constexpr fixed_t FRACUNIT = 1 << 16;
+
+// Upstream's FixedMul.
+static fixed_t FixedMul(fixed_t a, fixed_t b)
+{
+	return static_cast<fixed_t>((static_cast<std::int64_t>(a) * b) >> 16);
+}
+
+// Flag values are the harness's own; the code under test only ever tests them for being set.
+static constexpr UINT32 MF_NOCLIP = 1u << 0;
+static constexpr UINT32 MF_NOGRAVITY = 1u << 1;
+static constexpr UINT32 MF_SOLID = 1u << 2; // anything else a thing might have
+static constexpr UINT32 MFE_PUSHED = 1u << 0;
+static constexpr UINT32 FOF_EXISTS = 1u << 0;
+static constexpr UINT32 FOF_OTHER = 1u << 1;
+
+enum
+{
+	sc_side,
+	sc_floor,
+	sc_ceiling,
+	sc_carry,
+	sc_carry_ceiling,
+};
+
+struct mobj_t
+{
+	UINT32 flags = 0, eflags = 0;
+	fixed_t z = 0, height = 0;
+	fixed_t momx = 0, momy = 0;
+	fixed_t bias = 0; // what a slope adds to the plane height the stand-in Z functions return
+	int id = 0;
+	// What P_DoScrollMove does to the lists besides pushing, as P_TryMove would: a one-time move of one touching
+	// entry of this thing to another sector's list, and a change to another thing's flags.
+	int relinkSector = -1;
+	int mutateThing = -1;
+	UINT32 mutateFlags = 0;
+	bool relinked = false;
+};
+
+struct msecnode_t
+{
+	mobj_t *m_thing = nullptr;
+	msecnode_t *m_thinglist_next = nullptr;
+	int index = 0; // for the report of list order only
+};
+
+struct line_t
+{
+	INT16 special = 0;
+	INT32 args[2] = {0, 0};
+};
+
+// Counts the reads of a sector's FOF list, which the production code skips for a sector nothing touches.
+static unsigned ffloorReads;
+struct ffloor_t;
+struct FFloorHead
+{
+	ffloor_t *p = nullptr;
+	operator ffloor_t *() const
+	{
+		++ffloorReads;
+		return p;
+	}
+};
+
+struct ffloor_t
+{
+	line_t *master = nullptr;
+	UINT32 fofflags = 0;
+	ffloor_t *next = nullptr;
+};
+
+struct sector_t
+{
+	fixed_t floorheight = 0, ceilingheight = 0;
+	fixed_t floor_xoffs = 0, floor_yoffs = 0, ceiling_xoffs = 0, ceiling_yoffs = 0;
+	size_t linecount = 0;
+	line_t **lines = nullptr;
+	FFloorHead ffloors;
+	msecnode_t *touching_thinglist = nullptr;
+};
+
+struct side_t
+{
+	fixed_t textureoffset = 0, rowoffset = 0;
+};
+
+struct scroll_t
+{
+	fixed_t dx, dy;
+	INT32 affectee;
+	INT32 control;
+	fixed_t last_height;
+	fixed_t vdx, vdy;
+	INT32 accel;
+	INT32 exclusive;
+	int type;
+};
+
+static sector_t *sectors;
+static side_t *sides;
+
+// The tag lists: Tag_Iterate_Sectors(tag, p) is the pth sector tagged tag, or -1 past the last.
+static std::map<INT32, std::vector<INT32>> sectorTags;
+
+static INT32 Tag_Iterate_Sectors(const mtag_t tag, const size_t p)
+{
+	const auto found = sectorTags.find(tag);
+	if (found == sectorTags.end() || p >= found->second.size())
+		return -1;
+	return found->second[p];
+}
+
+#define ICNAME2(id) ICNT_##id
+#define ICNAME(id) ICNAME2(id)
+#define TAG_ITER(fn, tag, return_varname) for(size_t ICNAME(__LINE__) = 0; (return_varname = fn(tag, ICNAME(__LINE__))) >= 0; ICNAME(__LINE__)++)
+#define TAG_ITER_SECTORS(tag, return_varname) TAG_ITER(Tag_Iterate_Sectors, tag, return_varname)
+
+// P_GetSpecialBottomZ and P_GetSpecialTopZ read the mobj and two sectors and nothing else (see the commit's audit):
+// what they return here is a pure function of those, and the stand-in counts its calls for the report only.
+static unsigned zCalls, zCallsOnSkippable;
+static fixed_t StandInZ(const mobj_t *mobj, fixed_t plane, const sector_t *)
+{
+	++zCalls;
+	if (mobj->flags & (MF_NOCLIP | MF_NOGRAVITY))
+		++zCallsOnSkippable;
+	return plane + mobj->bias;
+}
+#define P_GetSpecialBottomZ(mobj, src, bound) StandInZ(mobj, (src)->floorheight, bound)
+#define P_GetSpecialTopZ(mobj, src, bound) StandInZ(mobj, (src)->ceilingheight, bound)
+
+struct Push
+{
+	int thing;
+	fixed_t dx, dy;
+	INT32 exclusive;
+};
+
+static std::vector<mobj_t> things;
+static std::vector<Push> pushes;
+static std::deque<msecnode_t> nodes;
+static std::vector<sector_t> sectorStorage;
+static std::vector<side_t> sideStorage;
+
+static void Relink(mobj_t *thing)
+{
+	// The thing's first touching entry, in sector order, moves to the head of another sector's list.
+	const size_t target = static_cast<size_t>(thing->relinkSector) % sectorStorage.size();
+	for (size_t s = 0; s < sectorStorage.size(); ++s)
+	{
+		if (s == target)
+			continue;
+		msecnode_t **link = &sectorStorage[s].touching_thinglist;
+		while (*link && (*link)->m_thing != thing)
+			link = &(*link)->m_thinglist_next;
+		if (!*link)
+			continue;
+		msecnode_t *node = *link;
+		*link = node->m_thinglist_next;
+		node->m_thinglist_next = sectorStorage[target].touching_thinglist;
+		sectorStorage[target].touching_thinglist = node;
+		return;
+	}
+}
+
+// What upstream's does to the thing it is given, with the effects a real move has on the lists.
+static void P_DoScrollMove(mobj_t *thing, fixed_t dx, fixed_t dy, INT32 exclusive)
+{
+	pushes.push_back({thing->id, dx, dy, exclusive});
+	thing->momx += dx;
+	thing->momy += dy;
+	if (exclusive)
+		thing->eflags |= MFE_PUSHED;
+	if (thing->mutateThing >= 0)
+		things[static_cast<size_t>(thing->mutateThing) % things.size()].flags ^= thing->mutateFlags;
+	if (thing->relinkSector >= 0 && !thing->relinked)
+	{
+		thing->relinked = true;
+		Relink(thing);
+	}
+}
+
+@@REFERENCE@@
+
+@@PRODUCTION@@
+
+@@NO_SOLID@@
+
+@@SINGLE_THING@@
+
+@@CONTROL_SECTOR@@
+
+@@STICKY_3DBLOCK@@
+
+@@BREAK_ON_SKIP@@
+
+// ---- The scenes ----
+
+struct FFloorSpec
+{
+	int master; // line index, or -1 for none
+	UINT32 fofflags;
+};
+
+struct SectorSpec
+{
+	fixed_t floor, ceiling;
+	std::vector<int> lines;
+	std::vector<FFloorSpec> ffloors;
+	std::vector<int> touching; // thing ids, head first
+};
+
+struct Scene
+{
+	std::vector<std::pair<INT16, INT32>> lines; // special, tag in args[0]
+	std::vector<SectorSpec> sectors;
+	std::vector<mobj_t> things;
+	std::map<INT32, std::vector<INT32>> tags;
+	size_t sides = 2;
+	std::vector<scroll_t> scrolls;
+};
+
+using Outcome = std::vector<std::int64_t>;
+
+using Scroller = void (*)(scroll_t *);
+
+static std::deque<line_t> lineStorage;
+static std::deque<std::vector<line_t *>> lineLists;
+static std::deque<ffloor_t> ffloorStorage;
+
+// Builds the scene, runs the scrolls in order, and flattens everything a scroll could have changed.
+static Outcome Run(const Scene &scene, Scroller scroller)
+{
+	lineStorage.clear();
+	lineLists.clear();
+	ffloorStorage.clear();
+	nodes.clear();
+	pushes.clear();
+	sectorTags = scene.tags;
+	things = scene.things;
+	for (size_t i = 0; i < things.size(); ++i)
+		things[i].id = static_cast<int>(i);
+	for (const auto &spec : scene.lines)
+	{
+		lineStorage.emplace_back();
+		lineStorage.back().special = spec.first;
+		lineStorage.back().args[0] = spec.second;
+	}
+	sectorStorage.assign(scene.sectors.size(), sector_t{});
+	sideStorage.assign(scene.sides, side_t{});
+	for (size_t i = 0; i < scene.sectors.size(); ++i)
+	{
+		const SectorSpec &spec = scene.sectors[i];
+		sector_t &sec = sectorStorage[i];
+		sec.floorheight = spec.floor;
+		sec.ceilingheight = spec.ceiling;
+		lineLists.emplace_back();
+		for (int l : spec.lines)
+			lineLists.back().push_back(&lineStorage[static_cast<size_t>(l)]);
+		sec.linecount = lineLists.back().size();
+		sec.lines = lineLists.back().data();
+		ffloor_t *prev = nullptr;
+		for (const FFloorSpec &f : spec.ffloors)
+		{
+			ffloorStorage.emplace_back();
+			ffloor_t &rover = ffloorStorage.back();
+			rover.master = f.master < 0 ? nullptr : &lineStorage[static_cast<size_t>(f.master)];
+			rover.fofflags = f.fofflags;
+			if (prev)
+				prev->next = &rover;
+			else
+				sec.ffloors.p = &rover;
+			prev = &rover;
+		}
+		msecnode_t *prevNode = nullptr;
+		for (int t : spec.touching)
+		{
+			nodes.emplace_back();
+			msecnode_t &node = nodes.back();
+			node.index = static_cast<int>(nodes.size()) - 1;
+			node.m_thing = &things[static_cast<size_t>(t)];
+			if (prevNode)
+				prevNode->m_thinglist_next = &node;
+			else
+				sec.touching_thinglist = &node;
+			prevNode = &node;
+		}
+	}
+	sectors = sectorStorage.data();
+	sides = sideStorage.data();
+
+	std::vector<scroll_t> scrolls = scene.scrolls;
+	for (scroll_t &s : scrolls)
+		scroller(&s);
+
+	Outcome out;
+	auto put = [&](std::int64_t v) { out.push_back(v); };
+	put(static_cast<std::int64_t>(pushes.size()));
+	for (const Push &p : pushes)
+	{
+		put(p.thing);
+		put(p.dx);
+		put(p.dy);
+		put(p.exclusive);
+	}
+	for (const mobj_t &t : things)
+	{
+		put(t.flags);
+		put(t.eflags);
+		put(t.momx);
+		put(t.momy);
+		put(t.relinked);
+	}
+	for (const sector_t &sec : sectorStorage)
+	{
+		put(sec.floor_xoffs);
+		put(sec.floor_yoffs);
+		put(sec.ceiling_xoffs);
+		put(sec.ceiling_yoffs);
+		// The list in order, by thing and by where the entry lives, so a moved entry shows.
+		for (const msecnode_t *n = sec.touching_thinglist; n; n = n->m_thinglist_next)
+			put(1 + n->index * 1000 + n->m_thing->id);
+		put(-1);
+	}
+	for (const side_t &side : sideStorage)
+	{
+		put(side.textureoffset);
+		put(side.rowoffset);
+	}
+	for (const scroll_t &s : scrolls)
+	{
+		put(s.last_height);
+		put(s.vdx);
+		put(s.vdy);
+	}
+	return out;
+}
+
+// One scene: one scroller on a control sector (index 0) with the given lines, a real sector (index 1) the FOF
+// lines point at, and the things the caller puts on their lists.
+static Scene Basic(int type, std::vector<std::pair<INT16, INT32>> lines)
+{
+	Scene scene;
+	scene.lines = lines;
+	scene.sectors.resize(2);
+	scene.sectors[0].floor = 32;
+	scene.sectors[0].ceiling = 96;
+	scene.sectors[1].floor = 0;
+	scene.sectors[1].ceiling = 128;
+	for (size_t l = 0; l < lines.size(); ++l)
+		scene.sectors[0].lines.push_back(static_cast<int>(l));
+	scene.tags[1] = {1};
+	scene.scrolls.push_back({FRACUNIT, 2 * FRACUNIT, 0, -1, 0, 0, 0, 0, 0, type});
+	return scene;
+}
+
+static mobj_t Thing(UINT32 flags, fixed_t z, fixed_t height)
+{
+	mobj_t t;
+	t.flags = flags;
+	t.z = z;
+	t.height = height;
+	return t;
+}
+
+static std::mt19937 rng(20261205);
+
+static fixed_t Pick(std::initializer_list<fixed_t> values)
+{
+	return *(values.begin() + rng() % values.size());
+}
+
+static Scene RandomScene()
+{
+	Scene scene;
+	const size_t lineCount = 1 + rng() % 8;
+	for (size_t l = 0; l < lineCount; ++l)
+	{
+		const INT16 special = static_cast<INT16>(Pick({0, 0, 99, 100, 100, 150, 299, 300, 400}));
+		scene.lines.push_back({special, static_cast<INT32>(rng() % 4)});
+	}
+	const size_t sectorCount = 1 + rng() % 6;
+	const size_t thingCount = 1 + rng() % 10;
+	for (size_t t = 0; t < thingCount; ++t)
+	{
+		mobj_t thing;
+		switch (rng() % 4)
+		{
+			case 0: thing.flags = MF_NOCLIP; break;
+			case 1: thing.flags = MF_NOGRAVITY; break;
+			case 2: thing.flags = MF_NOCLIP | MF_NOGRAVITY | (rng() % 2 ? MF_SOLID : 0u); break;
+			default: thing.flags = rng() % 2 ? MF_SOLID : 0u; break;
+		}
+		if (rng() % 3 == 0)
+			thing.flags = rng() % 2 ? MF_SOLID : 0u; // most things in a race are clipped and fall
+		thing.eflags = rng() % 6 == 0 ? MFE_PUSHED : 0u;
+		thing.z = Pick({0, 16, 32, 48, 64, 96});
+		thing.height = Pick({0, 16, 32, 64});
+		thing.bias = Pick({0, 0, 0, 16, -16});
+		thing.momx = static_cast<fixed_t>(rng() % 5) - 2;
+		thing.momy = static_cast<fixed_t>(rng() % 5) - 2;
+		if (rng() % 8 == 0)
+			thing.relinkSector = static_cast<int>(rng() % sectorCount);
+		if (rng() % 8 == 0)
+		{
+			thing.mutateThing = static_cast<int>(rng() % thingCount);
+			thing.mutateFlags = Pick({static_cast<fixed_t>(MF_NOCLIP), static_cast<fixed_t>(MF_NOGRAVITY),
+				static_cast<fixed_t>(MF_NOCLIP | MF_NOGRAVITY)});
+		}
+		scene.things.push_back(thing);
+	}
+	for (size_t s = 0; s < sectorCount; ++s)
+	{
+		SectorSpec spec;
+		spec.floor = Pick({0, 16, 32, 48, 64, 96});
+		spec.ceiling = Pick({32, 48, 64, 96, 128});
+		const size_t linecount = rng() % 5; // 0 is possible: no lines, is3dblock stays false
+		for (size_t i = 0; i < linecount; ++i)
+			spec.lines.push_back(static_cast<int>(rng() % lineCount));
+		const size_t fofs = rng() % 4;
+		for (size_t i = 0; i < fofs; ++i)
+		{
+			FFloorSpec f;
+			f.master = rng() % 5 == 0 ? -1 : static_cast<int>(rng() % lineCount);
+			f.fofflags = (rng() % 4 ? FOF_EXISTS : 0u) | (rng() % 2 ? FOF_OTHER : 0u);
+			spec.ffloors.push_back(f);
+		}
+		// Most sectors have things; a good share have none, which is the case the skip is for.
+		if (rng() % 3)
+		{
+			const size_t count = 1 + rng() % 5;
+			for (size_t i = 0; i < count; ++i)
+				spec.touching.push_back(static_cast<int>(rng() % thingCount));
+		}
+		scene.sectors.push_back(spec);
+	}
+	// A control sector's FOF lines usually have a FOF in the sectors their tag names.
+	for (INT32 tag = 0; tag < 4; ++tag)
+	{
+		const size_t members = rng() % 3;
+		for (size_t i = 0; i < members; ++i)
+			scene.tags[tag].push_back(static_cast<INT32>(rng() % sectorCount));
+	}
+	for (size_t s = 0; s < sectorCount; ++s)
+	{
+		for (int l : scene.sectors[s].lines)
+		{
+			if (scene.lines[static_cast<size_t>(l)].first < 100 || scene.lines[static_cast<size_t>(l)].first >= 300)
+				continue;
+			for (INT32 target : scene.tags[scene.lines[static_cast<size_t>(l)].second])
+			{
+				if (rng() % 4)
+					scene.sectors[static_cast<size_t>(target)].ffloors.push_back({l, (rng() % 5 ? FOF_EXISTS : 0u)});
+			}
+		}
+	}
+	// A thing must not appear twice in one list or the lists are not a model of the game's: one entry per list.
+	for (SectorSpec &spec : scene.sectors)
+	{
+		std::vector<int> unique;
+		for (int t : spec.touching)
+			if (std::find(unique.begin(), unique.end(), t) == unique.end())
+				unique.push_back(t);
+		spec.touching = unique;
+	}
+	scene.sides = 1 + rng() % 3;
+	const size_t scrolls = 1 + rng() % 3;
+	for (size_t i = 0; i < scrolls; ++i)
+	{
+		scroll_t s;
+		const unsigned kind = rng() % 8;
+		s.type = kind < 3 ? sc_carry : kind < 6 ? sc_carry_ceiling : static_cast<int>(rng() % 3);
+		s.dx = Pick({0, FRACUNIT / 2, -FRACUNIT, 3 * FRACUNIT});
+		s.dy = Pick({0, FRACUNIT, -FRACUNIT / 4, 5});
+		s.affectee = static_cast<INT32>(rng() % (s.type == sc_side ? scene.sides : sectorCount));
+		s.control = rng() % 4 == 0 ? static_cast<INT32>(rng() % sectorCount) : -1;
+		s.last_height = Pick({0, 64, 128});
+		s.vdx = static_cast<fixed_t>(rng() % 3);
+		s.vdy = static_cast<fixed_t>(rng() % 3);
+		s.accel = rng() % 4 == 0;
+		s.exclusive = rng() % 3 == 0;
+		scene.scrolls.push_back(s);
+	}
+	return scene;
+}
+
+// ---- Checks ----
+
+static bool Same(const Outcome &a, const Outcome &b)
+{
+	return a == b;
+}
+
+static void Require(bool ok, const char *what)
+{
+	if (!ok)
+	{
+		std::fprintf(stderr, "Failed: %s\n", what);
+		std::abort();
+	}
+}
+
+struct Totals
+{
+	unsigned upstreamPushes = 0, upstreamZ = 0, upstreamZSkippable = 0, productionZ = 0, productionZSkippable = 0;
+	unsigned upstreamFFloorReads = 0, productionFFloorReads = 0;
+};
+
+static unsigned directedScenes;
+
+// Runs upstream's, then production, from the same scene, and requires everything to match.
+static Outcome Compare(const Scene &scene, const char *name, Totals *totals = nullptr)
+{
+	if (!totals)
+		++directedScenes;
+	zCalls = zCallsOnSkippable = ffloorReads = 0;
+	const Outcome expected = Run(scene, UpstreamScroll);
+	const unsigned upstreamPushes = static_cast<unsigned>(pushes.size());
+	const unsigned upstreamZ = zCalls, upstreamZSkippable = zCallsOnSkippable, upstreamReads = ffloorReads;
+	zCalls = zCallsOnSkippable = ffloorReads = 0;
+	const Outcome actual = Run(scene, T_Scroll);
+	if (!Same(actual, expected))
+	{
+		std::fprintf(stderr, "%s: T_Scroll disagrees with frozen upstream.\n", name);
+		std::abort();
+	}
+	Require(zCallsOnSkippable == 0, "production called a Z function for a clipless or floating thing");
+	Require(zCalls <= upstreamZ && ffloorReads <= upstreamReads, "production did more work than upstream");
+	if (totals)
+	{
+		totals->upstreamPushes += upstreamPushes;
+		totals->upstreamZ += upstreamZ;
+		totals->upstreamZSkippable += upstreamZSkippable;
+		totals->productionZ += zCalls;
+		totals->productionZSkippable += zCallsOnSkippable;
+		totals->upstreamFFloorReads += upstreamReads;
+		totals->productionFFloorReads += ffloorReads;
+	}
+	return expected;
+}
+
+static size_t PushCount(const Outcome &o)
+{
+	return static_cast<size_t>(o[0]);
+}
+
+// Hand-made scenes, each with the result upstream gives by hand-count, so none can pass by moving nothing.
+static void Directed()
+{
+	// A FOF at sector 1 whose bottom (control floor 32) a clipped thing stands under: z+height == 32.
+	const std::pair<INT16, INT32> fofLine{100, 1};
+	const std::pair<INT16, INT32> plainLine{0, 0};
+	for (int type : {static_cast<int>(sc_carry), static_cast<int>(sc_carry_ceiling)})
+	{
+		const bool ceiling = type == sc_carry_ceiling;
+		// Fall-through: FOF line is the last line: is3dblock true, so only sector 1's things are carried.
+		{
+			Scene scene = Basic(type, {plainLine, fofLine});
+			scene.sectors[1].ffloors.push_back({1, FOF_EXISTS});
+			// Carry tests z+height == control floor; carry_ceiling tests z == control ceiling.
+			scene.things.push_back(Thing(MF_SOLID, ceiling ? 96 : 0, ceiling ? 16 : 32));
+			scene.things.push_back(Thing(MF_NOCLIP, ceiling ? 96 : 0, ceiling ? 16 : 32));
+			scene.things.push_back(Thing(MF_NOGRAVITY, ceiling ? 96 : 0, ceiling ? 16 : 32));
+			scene.things.push_back(Thing(MF_SOLID, 7, 3)); // wrong height
+			scene.sectors[1].touching = {0, 1, 2, 3};
+			scene.sectors[0].touching = {0}; // control sector's own list, only for the non-FOF case
+			const Outcome o = Compare(scene, "FOF line last");
+			Require(PushCount(o) == 1, "FOF line last: exactly the clipped thing on the plane is carried");
+		}
+		// The quirk: the last line decides. A FOF line followed by a plain line is not a 3D block, so the control
+		// sector's own list is walked and the FOF is not.
+		{
+			Scene scene = Basic(type, {fofLine, plainLine});
+			scene.sectors[1].ffloors.push_back({0, FOF_EXISTS});
+			scene.things.push_back(Thing(MF_SOLID, ceiling ? 96 : 0, ceiling ? 16 : 32)); // on the FOF's plane
+			scene.things.push_back(Thing(MF_SOLID, ceiling ? 96 : 0, ceiling ? 16 : 0)); // in the control sector, on its plane
+			scene.sectors[1].touching = {0};
+			scene.sectors[0].touching = {1};
+			const Outcome o = Compare(scene, "FOF line first");
+			Require(PushCount(o) == 2, "FOF line first: the FOF's thing and the control sector's own thing are carried");
+		}
+		// No lines at all: is3dblock stays false; the control sector's list is walked.
+		{
+			Scene scene = Basic(type, {});
+			scene.things.push_back(Thing(MF_SOLID, ceiling ? 96 : 0, ceiling ? 16 : 0));
+			scene.sectors[0].touching = {0};
+			const Outcome o = Compare(scene, "no lines");
+			Require(PushCount(o) == 1, "no lines: the thing in the control sector is carried");
+		}
+		// The FOF is missing from the sector, or doesn't exist: nobody there is carried.
+		{
+			Scene scene = Basic(type, {fofLine});
+			scene.sectors[1].ffloors.push_back({-1, FOF_EXISTS});
+			scene.things.push_back(Thing(MF_SOLID, ceiling ? 96 : 0, ceiling ? 16 : 32));
+			scene.sectors[1].touching = {0};
+			Require(PushCount(Compare(scene, "missing FOF")) == 0, "missing FOF: nothing carried");
+			scene.sectors[1].ffloors.push_back({0, 0});
+			Require(PushCount(Compare(scene, "FOF does not exist")) == 0, "FOF that doesn't exist: nothing carried");
+			scene.sectors[1].ffloors.push_back({0, FOF_EXISTS});
+			Require(PushCount(Compare(scene, "FOF exists after one that doesn't")) == 0,
+				"the first FOF with the line's master decides, as upstream's search stops at it");
+		}
+		// An empty list: the skip leaves before the FOF search.
+		{
+			Scene scene = Basic(type, {fofLine});
+			scene.sectors[1].ffloors.push_back({0, FOF_EXISTS});
+			Require(PushCount(Compare(scene, "empty list")) == 0, "empty list: nothing carried");
+		}
+		// A thing already pushed this tic stays put, and an exclusive push marks the thing for the next scroller.
+		{
+			Scene scene = Basic(type, {fofLine});
+			scene.sectors[1].ffloors.push_back({0, FOF_EXISTS});
+			scene.things.push_back(Thing(MF_SOLID, ceiling ? 96 : 0, ceiling ? 16 : 32));
+			scene.things.push_back(Thing(MF_SOLID, ceiling ? 96 : 0, ceiling ? 16 : 32));
+			scene.things[0].eflags = MFE_PUSHED;
+			scene.sectors[1].touching = {0, 1};
+			scene.scrolls[0].exclusive = 1;
+			scene.scrolls.push_back(scene.scrolls[0]);
+			Require(PushCount(Compare(scene, "pushed")) == 1, "pushed: only thing 1, once");
+		}
+	}
+}
+
+// Negative controls: each is wrong in one way, and the comparison must catch it on both scroller types.
+struct Control
+{
+	const char *name;
+	Scroller scroller;
+	unsigned detected[2]; // on sc_carry, on sc_carry_ceiling scenes
+};
+
+int main()
+{
+	Directed();
+
+	Control controls[] = {
+		{"a skip that also drops solid things", NoSolidScroll, {}},
+		{"an empty-list skip that also leaves sectors with one thing", SingleThingScroll, {}},
+		{"an empty-list skip that tests the control sector's list", ControlSectorScroll, {}},
+		{"a last-line test that stays true once a FOF line was seen", Sticky3dBlockScroll, {}},
+		{"a skip of clipless things that stops the walk", BreakOnSkipScroll, {}},
+	};
+
+	constexpr unsigned Cases = 60000;
+	Totals totals;
+	for (unsigned i = 0; i < Cases; ++i)
+	{
+		const Scene scene = RandomScene();
+		const Outcome expected = Compare(scene, "random scene", &totals);
+		// A detection counts for a scroller type when every carry scroller in the scene is of that type.
+		bool hasCarry = false, hasCeiling = false;
+		for (const scroll_t &s : scene.scrolls)
+		{
+			hasCarry |= s.type == sc_carry;
+			hasCeiling |= s.type == sc_carry_ceiling;
+		}
+		for (Control &c : controls)
+		{
+			const bool differs = !Same(Run(scene, c.scroller), expected);
+			if (differs && hasCarry && !hasCeiling)
+				++c.detected[0];
+			if (differs && hasCeiling && !hasCarry)
+				++c.detected[1];
+		}
+	}
+	for (const Control &c : controls)
+	{
+		// The ceiling-only skip of FOF lines and so on needs both types caught: a control wrong in one type alone would
+		// escape a comparison that only used the other.
+		Require(c.detected[0] > 0 && c.detected[1] > 0, c.name);
+		std::printf("Control (%s): comparison failed on %u sc_carry and %u sc_carry_ceiling scenes.\n", c.name,
+			c.detected[0], c.detected[1]);
+	}
+	Require(totals.upstreamPushes > 0, "the scenes carry things");
+	Require(totals.upstreamZSkippable > 0 && totals.productionZSkippable == 0, "clipless and floating things reach the Z functions only upstream");
+	Require(totals.productionFFloorReads < totals.upstreamFFloorReads, "production searches fewer FOF lists");
+	std::printf("%u seeded scenes and %u hand-made ones, with %u pushes in all, identical in order, arguments, lists, "
+		"flags, momenta, and scroller state. Z-function calls: %u upstream (%u for clipless or floating things), %u in "
+		"production (%u). FOF-list reads: %u upstream, %u in production.\n", Cases, directedScenes, totals.upstreamPushes,
+		totals.upstreamZ, totals.upstreamZSkippable, totals.productionZ, totals.productionZSkippable,
+		totals.upstreamFFloorReads, totals.productionFFloorReads);
+}

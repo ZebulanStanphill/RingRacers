@@ -8209,6 +8209,11 @@ void T_Scroll(scroll_t *s)
 					sector_t *psec;
 					psec = sectors + sect;
 
+					// [ZE]: Upstream walked psec->ffloors first, and only a sector with things touching it did anything with
+					// what it found. With none touching, the walk and the tests after it change nothing, so leave first.
+					if (!psec->touching_thinglist)
+						continue;
+
 					// Find the FOF corresponding to the control linedef
 					for (rover = psec->ffloors; rover; rover = rover->next)
 					{
@@ -8227,6 +8232,11 @@ void T_Scroll(scroll_t *s)
 						thing = node->m_thing;
 
 						if (thing->eflags & MFE_PUSHED) // Already pushed this tic by an exclusive pusher.
+							continue;
+
+						// [ZE]: A thing that is clipless or floating is never moved below, whatever height is, and
+						// P_GetSpecialBottomZ only reads. Upstream called it for these things first.
+						if (thing->flags & (MF_NOCLIP | MF_NOGRAVITY))
 							continue;
 
 						height = P_GetSpecialBottomZ(thing, sec, psec);
@@ -8249,6 +8259,10 @@ void T_Scroll(scroll_t *s)
 					thing = node->m_thing;
 
 					if (thing->eflags & MFE_PUSHED)
+						continue;
+
+					// [ZE]: As above: a clipless or floating thing is never moved, and P_GetSpecialBottomZ only reads.
+					if (thing->flags & (MF_NOCLIP | MF_NOGRAVITY))
 						continue;
 
 					height = P_GetSpecialBottomZ(thing, sec, sec);
@@ -8284,6 +8298,10 @@ void T_Scroll(scroll_t *s)
 					sector_t *psec;
 					psec = sectors + sect;
 
+					// [ZE]: As in sc_carry: with no thing touching psec, the FOF search below changes nothing, so leave first.
+					if (!psec->touching_thinglist)
+						continue;
+
 					// Find the FOF corresponding to the control linedef
 					for (rover = psec->ffloors; rover; rover = rover->next)
 					{
@@ -8302,6 +8320,10 @@ void T_Scroll(scroll_t *s)
 						thing = node->m_thing;
 
 						if (thing->eflags & MFE_PUSHED)
+							continue;
+
+						// [ZE]: As in sc_carry: never moved when clipless or floating, and P_GetSpecialTopZ only reads.
+						if (thing->flags & (MF_NOCLIP | MF_NOGRAVITY))
 							continue;
 
 						height = P_GetSpecialTopZ(thing, sec, psec);
@@ -8324,6 +8346,10 @@ void T_Scroll(scroll_t *s)
 					thing = node->m_thing;
 
 					if (thing->eflags & MFE_PUSHED)
+						continue;
+
+					// [ZE]: As above: a clipless or floating thing is never moved, and P_GetSpecialTopZ only reads.
+					if (thing->flags & (MF_NOCLIP | MF_NOGRAVITY))
 						continue;
 
 					height = P_GetSpecialTopZ(thing, sec, sec);
