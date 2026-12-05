@@ -726,21 +726,28 @@ Use the CTest filter under Running to select the cases below by name.
   both production dispatchers with their pre-feature implementations fails the
   front-object draw-order assertion in both variants. Dependency stubs record
   draws and blend a shared CPU pixel; they do not render complete game scenes.
-  The five buffers of the draw nodes and the transparent sprite pass stay allocated between passes, as in
+  The six buffers of the draw nodes (with their sort keys) and the transparent sprite pass stay allocated between passes, as in
   the engine: every case after the first runs in buffers that earlier cases left dirty, and four cases
   check that a repeated pass allocates nothing, that a larger pass grows the buffers and draws as it
   does in fresh ones, and that a pass after the level's end (the zone frees the buffers and clears
   their pointers, leaving their capacities) allocates afresh. Leaving out the clearing of the draw nodes,
   or the reset of a capacity when its pointer is null, fails the test.
-  Another 42 cases check coincident red/blue fog planes at both volume boundaries,
+  Another 21 cases check coincident red/blue fog planes at both volume boundaries,
   three eye heights (including equal floor/ceiling distances), seven surrounding
   plane counts. The first-created rover must remap last,
   matching Software's equal-height lightlist winner; non-tied planes retain their
   distance order, and coincident fog walls retain reverse drawcount order and
-  separate the plane runs. Run each scene with libc qsort and with equal-key
-  groups reversed, another legal qsort result, so stable host sorting cannot hide
-  the regression. The pre-fix comparator fails both executables' face-order
-  assertion. These checks record submissions, not fog pixels: Software gives both
+  separate the plane runs. The pre-fix comparator fails both executables' face-order
+  assertion; the draw node sorts' orders are strict (unique drawcounts break every
+  tie), so they leave no order of equal nodes for the test to vary.
+  Another 168 cases run `HWR_SortDrawNodes` and `HWR_SortDrawNodePlanes` by themselves
+  on 14 counts from 0 to 2,049 (around the insertion-sorted run of 16) in seven
+  patterns of shuffled, sorted, reversed, nearly sorted, organ-pipe, and sparse
+  drawcounts (with planes, polyobject planes, and walls mixed in two of them for the
+  first sort, and only planes, at seven heights around the view so that many are
+  the same distance away, in the rest for both), against
+  `std::sort` with the orders' definitions. A control checks that planes ordered by
+  distance alone would differ, so the inputs do exercise the drawcount tie-break. These checks record submissions, not fog pixels: Software gives both
   coincident planes the selected lightlist colormap, whereas hardware retains each
   rover's control colormap. Exposed coincident exit sides also retain their existing
   order (Software's FOF list order, hardware's reverse drawcount order). Complete
@@ -844,6 +851,24 @@ Use the CTest filter under Running to select the cases below by name.
   polygon flags. A sort that ignores light table IDs produces a different
   permutation in the light table case.
 
+- **Inline sorts:** run `ctest -R '^inline_sorts'` to check `HWR_DEFINE_SORT`,
+  the generic merge sort that replaced `qsort` in `hw_main.c` (see the **Sprite sort
+  keys** and **Transparency** entries for its three uses). The test extracts the
+  macro and sorts keyed items in exactly-sized arrays, so the address sanitizer
+  sees any read or write past them, at 27 counts from 0 to 20,000 (around the
+  insertion-sorted run of 16 and the powers of two where a merge pass is added) in
+  11 patterns: random, few distinct keys, sorted, reversed, all equal, organ pipe,
+  sawtooth, nearly sorted, alternating, two values, and rising and falling keys
+  woven together. The result must be the stable order (`std::stable_sort`, with the
+  items' original positions compared), and the number of comparisons must stay
+  within 8n plus n for each merge pass, so no input is quadratic. Five more
+  comparisons of the same items, with random answers, with always true, with always
+  false, and with two cycles (rock-paper-scissors, and cycles across groups),
+  must still give a permutation of the input in that many comparisons. Five negative controls, copies of the
+  macro with one mistake each (a merge that takes the later run on ties, no
+  insertion sort, no copy back after an odd number of passes, merges that start at runs
+  of 32, and a comparison that is not strict) must each give a wrong order on some input.
+
 - **Sprite sort keys:** run `ctest -R '^sprite_sort'` to compare the production
   sprite sort with the one it replaced, frozen in
   `fixtures/sprite-sort-baseline.c` (the comparator that read both sprites'
@@ -856,11 +881,20 @@ Use the CTest filter under Running to select the cases below by name.
   objects, linkdraw sprites sharing tracers or not, and sprites with a tracer
   but no linkdraw flag, with equal, nearly equal (below and above
   `1.0E-36f`), NaN, and infinite depths and `dispoffset` values at both ends
-  of the range. For every ordered pair of sprites in a scene, the key
-  comparator must return exactly the int the old comparator returns, and the
-  final `gl_vsprorder` must equal the old sort's, which is how the picture
-  stays the same: `qsort` makes the same comparisons and swaps when the count,
-  the element width, and every comparison result are the same. The test is
+  of the range, and every fourth scene is one with a weak order by construction
+  (ordinary sprites at whole-number depths and small `dispoffset` values, so many
+  compare equal). For every ordered pair of sprites in a scene, the key
+  comparator must return exactly the int the old comparator returns. The final
+  `gl_vsprorder` must be a permutation of the sprites and the same in a second sort.
+  Where the old comparison is a weak order (the plain scenes, and the others that a
+  brute-force check of up to 48 sprites finds to be one), it must be the stable order, and
+  the old `qsort` result must agree with it except among sprites that compare equal,
+  whose order `qsort` leaves to its implementation. The picture stays the same
+  except for those: sprites that compare equal now keep the order they were
+  collected in. With bbox sprites, depths within `1.0E-36f`, and linkdraw
+  tracers the comparison is not a weak order, so no sort is defined by it; the
+  sort is a stable merge sort, which cannot read outside its arrays whatever the
+  comparison says. The test is
   built with `-fwrapv`, since `dispoffset` differences overflow as they do in
   the engine's builds. Two negative controls (the wrong own transparency in the
   linkdraw-versus-other branch, and a precipitation sprite that takes its render

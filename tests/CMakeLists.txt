@@ -273,6 +273,7 @@ regression(transparency_uwp transparency _UWP HWRENDER HWPRECIP)
 regression(transparency_desktop transparency HWRENDER HWPRECIP)
 regression(transparency_both transparency HWRENDER HWPRECIP HAVE_VIBERANT)
 # The test compares dispoffset differences that overflow, which the engine's builds wrap (the Xbox build with -fwrapv).
+regression(inline_sorts inline_sorts)
 regression(sprite_sort sprite_sort HWRENDER)
 target_compile_options(sprite_sort PRIVATE -fwrapv -fno-sanitize=signed-integer-overflow)
 target_compile_options(transparency_uwp PRIVATE -Wno-missing-field-initializers)

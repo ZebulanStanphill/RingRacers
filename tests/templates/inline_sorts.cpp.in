@@ -1,0 +1,187 @@
+#include <algorithm>
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <memory>
+#include <numeric>
+#include <random>
+#include <vector>
+
+// The production generic sort (HWR_DEFINE_SORT), on elements with a key and a serial number (the element's position
+// before the sort), so that stability can be seen. before counts its calls, to catch quadratic behavior.
+struct Item { int key; int serial; };
+static uint64_t compares;
+#define ITEM_BEFORE(a, b) (++compares, (a).key < (b).key)
+// Not strict: equal keys count as before each other. A stable sort must not be able to take this for a strict order's.
+#define ITEM_NOT_STRICT(a, b) (++compares, (a).key <= (b).key)
+
+@@SORT_MACROS@@
+
+HWR_DEFINE_SORT(SortItems, Item, ITEM_BEFORE)
+HWR_DEFINE_SORT(SortItemsNotStrict, Item, ITEM_NOT_STRICT)
+// A comparison with no order to it, to see that the sort stays inside its arrays whatever it is told
+static std::function<bool(const Item &, const Item &)> chaos;
+#define CHAOS_BEFORE(a, b) chaos((a), (b))
+HWR_DEFINE_SORT(ChaosSort, Item, CHAOS_BEFORE)
+
+// The same sort with one mistake each; the checks below must notice every one.
+@@BAD_MACROS@@
+BAD_UNSTABLE_DEFINE_SORT(SortUnstable, Item, ITEM_BEFORE)
+BAD_NO_INSERTION_DEFINE_SORT(SortNoInsertion, Item, ITEM_BEFORE)
+BAD_NO_COPYBACK_DEFINE_SORT(SortNoCopyBack, Item, ITEM_BEFORE)
+BAD_EARLY_MERGE_DEFINE_SORT(SortEarlyMerge, Item, ITEM_BEFORE)
+
+enum Pattern { Random, FewDistinct, Sorted, Reversed, AllEqual, OrganPipe, Sawtooth, NearlySorted, Alternating, TwoValues, Interleaved, Count };
+static const char *const kPatternNames[Count] = {
+    "random", "few distinct", "sorted", "reversed", "all equal", "organ pipe", "sawtooth", "nearly sorted", "alternating",
+    "two values", "interleaved"};
+
+static std::vector<Item> Make(Pattern pattern, size_t n, std::mt19937 &rng)
+{
+    std::vector<Item> items(n);
+    for (size_t i = 0; i < n; i++) {
+        int key = 0;
+        switch (pattern) {
+        case Random: key = (int)(rng() % 1000003); break;
+        case FewDistinct: key = (int)(rng() % 5); break;
+        case Sorted: key = (int)i; break;
+        case Reversed: key = (int)(n - i); break;
+        case AllEqual: key = 7; break;
+        case OrganPipe: key = (int)(i < n / 2 ? i : n - i); break;
+        case Sawtooth: key = (int)(i % 17); break;
+        case NearlySorted: key = (int)i + (rng() % 20 == 0 ? (int)(rng() % 9) - 4 : 0); break;
+        case Alternating: key = (i & 1) ? (int)i : -(int)i; break;
+        case TwoValues: key = (int)((i * 7 + 3) % 2); break;
+        // Rising and falling keys woven together, a shape that is slow for quicksorts that choose the middle of three
+        case Interleaved: key = (int)(i % 2 ? i / 2 : n - i / 2); break;
+        default: break;
+        }
+        items[i] = {key, (int)i};
+    }
+    return items;
+}
+
+// The stable order of items, which is what the production sort must give
+static std::vector<Item> Reference(std::vector<Item> items)
+{
+    std::stable_sort(items.begin(), items.end(), [](const Item &a, const Item &b) { return a.key < b.key; });
+    return items;
+}
+
+// The sort in exactly-sized arrays, so that the address sanitizer sees any read or write past them
+template<class Sort>
+static std::vector<Item> Run(Sort sort, const std::vector<Item> &input)
+{
+    size_t n = input.size();
+    std::unique_ptr<Item[]> items(new Item[n ? n : 1]), scratch(new Item[n ? n : 1]);
+    std::copy(input.begin(), input.end(), items.get());
+    sort(items.get(), scratch.get(), n);
+    return std::vector<Item>(items.get(), items.get() + n);
+}
+static bool Same(const std::vector<Item> &a, const std::vector<Item> &b)
+{
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); i++)
+        if (a[i].key != b[i].key || a[i].serial != b[i].serial) return false;
+    return true;
+}
+static bool IsPermutation(const std::vector<Item> &out, const std::vector<Item> &in)
+{
+    std::vector<int> seen(in.size(), 0);
+    if (out.size() != in.size()) return false;
+    for (const Item &item : out) {
+        if (item.serial < 0 || (size_t)item.serial >= in.size() || seen[item.serial]++ || in[item.serial].key != item.key) return false;
+    }
+    return true;
+}
+
+// Comparisons the production sort may make: insertion-sorted runs of 16 (at most 120 each), then one pass over the
+// elements for each doubling of the runs
+static uint64_t Bound(size_t n)
+{
+    uint64_t passes = 0;
+    for (size_t width = HWR_SORT_RUN; width < n; width *= 2) passes++;
+    return (uint64_t)n * 8 + (uint64_t)n * passes;
+}
+
+int main()
+{
+    static const size_t kSizes[] = {0, 1, 2, 3, 15, 16, 17, 18, 31, 32, 33, 47, 48, 49, 63, 64, 65, 100, 255, 256, 257, 1000, 1023, 1024, 1025, 4097, 20000};
+    std::mt19937 rng(0x1A57);
+    int sorted = 0, strictChecked = 0;
+    int unstableCaught = 0, noInsertionCaught = 0, noCopyBackCaught = 0, earlyMergeCaught = 0, nonStrictCaught = 0;
+    uint64_t worst = 0;
+
+    for (size_t n : kSizes) {
+        for (int p = 0; p < Count; p++) {
+            for (int repeat = 0; repeat < (n < 100 ? 4 : 1); repeat++) {
+                std::vector<Item> input = Make((Pattern)p, n, rng);
+                std::vector<Item> expected = Reference(input);
+
+                compares = 0;
+                std::vector<Item> got = Run(SortItems, input);
+                if (!Same(got, expected)) {
+                    fprintf(stderr, "%s, %zu elements: not the stable order\n", kPatternNames[p], n);
+                    return 1;
+                }
+                if (compares > Bound(n)) {
+                    fprintf(stderr, "%s, %zu elements: %llu comparisons, over the bound %llu\n", kPatternNames[p], n,
+                        (unsigned long long)compares, (unsigned long long)Bound(n));
+                    return 1;
+                }
+                worst = std::max(worst, compares * 1000 / (n ? n : 1));
+                sorted++;
+
+                // Mistakes the checks must see: each one needs some input to show it
+                if (!Same(Run(SortUnstable, input), expected)) unstableCaught++;
+                if (!Same(Run(SortNoInsertion, input), expected)) noInsertionCaught++;
+                if (!Same(Run(SortNoCopyBack, input), expected)) noCopyBackCaught++;
+                if (!Same(Run(SortEarlyMerge, input), expected)) earlyMergeCaught++;
+                // A comparison that is not strict is a different order for equal keys, which the stable check sees
+                if (!Same(Run(SortItemsNotStrict, input), expected)) nonStrictCaught++;
+                strictChecked++;
+            }
+        }
+    }
+
+    // A comparison that is not a strict weak order, even a random one, must still give a permutation of the input,
+    // in bounds, and in a bounded number of comparisons (the address sanitizer watches the bounds)
+    for (size_t n : kSizes) {
+        for (int mode = 0; mode < 5; mode++) {
+            std::vector<Item> input = Make(Random, n, rng);
+            std::unique_ptr<Item[]> items(new Item[n ? n : 1]), scratch(new Item[n ? n : 1]);
+            std::copy(input.begin(), input.end(), items.get());
+            compares = 0;
+            std::mt19937 coin((uint32_t)(n * 5 + mode));
+            chaos = [&](const Item &a, const Item &b) -> bool {
+                ++compares;
+                switch (mode) {
+                case 0: return coin() & 1;                                  // random answers
+                case 1: return true;                                        // everything is before everything
+                case 2: return false;                                       // nothing is before anything
+                case 3: return ((a.key - b.key) % 3 + 3) % 3 == 1;          // rock, paper, scissors
+                default: return a.key / 7 == b.key / 7 ? a.serial < b.serial : ((a.key + b.key) & 1) != 0; // cyclic across groups
+                }
+            };
+            ChaosSort(items.get(), scratch.get(), n);
+            std::vector<Item> out(items.get(), items.get() + n);
+            if (!IsPermutation(out, input)) { fprintf(stderr, "mode %d, %zu elements: not a permutation\n", mode, n); return 1; }
+            if (compares > Bound(n)) { fprintf(stderr, "mode %d, %zu elements: too many comparisons\n", mode, n); return 1; }
+            sorted++;
+        }
+    }
+
+    if (!unstableCaught || !noInsertionCaught || !noCopyBackCaught || !earlyMergeCaught || !nonStrictCaught) {
+        fprintf(stderr, "negative control not noticed (unstable %d, no insertion %d, no copy back %d, early merge %d, not strict %d)\n",
+            unstableCaught, noInsertionCaught, noCopyBackCaught, earlyMergeCaught, nonStrictCaught);
+        return 1;
+    }
+    printf("%d sorts, worst %llu.%03llu comparisons per element; mistakes caught in %d, %d, %d, %d, and %d of %d inputs\n", sorted,
+        (unsigned long long)worst / 1000, (unsigned long long)worst % 1000, unstableCaught, noInsertionCaught, noCopyBackCaught,
+        earlyMergeCaught, nonStrictCaught, strictChecked);
+    return 0;
+}

@@ -5781,6 +5781,70 @@ static inline void HWR_DrawPrecipitationSprite(gl_vissprite_t *spr)
 }
 #endif
 
+// [ZE]: Upstream sorted with the C library's qsort, which calls its comparison through a pointer for every pair it compares
+// (from ucrtbase.dll on Windows, which the Xbox profile counted at about 4% of the 3D view). HWR_DEFINE_SORT defines a sort for
+// one element type with the comparison written into it, so the compiler inlines the comparison. before(a, b) is true only
+// when a must come before b (strictly). The sort is a stable merge sort: insertion-sorted runs of HWR_SORT_RUN elements, then
+// merges of runs twice as long each pass. It makes O(n log n) comparisons for any input, uses no recursion, and takes an
+// element from the later run only when it comes strictly before the earlier run's, so elements that neither comes before
+// the other keep their order. Every index it reads or writes is bounded by count, even if before is not transitive. It sorts
+// items, with scratch holding room for count elements.
+#define HWR_SORT_RUN 16
+
+#define HWR_DEFINE_SORT(name, type, before) \
+static void name(type *items, type *scratch, size_t count) \
+{ \
+	size_t start, width; \
+	type *from; \
+	type *to; \
+	for (start = 0; start < count; start += HWR_SORT_RUN) \
+	{ \
+		size_t end = (count - start < HWR_SORT_RUN) ? count : start + HWR_SORT_RUN; \
+		size_t i; \
+		for (i = start + 1; i < end; i++) \
+		{ \
+			type item = items[i]; \
+			size_t j = i; \
+			while (j > start && before(item, items[j - 1])) \
+			{ \
+				items[j] = items[j - 1]; \
+				j--; \
+			} \
+			items[j] = item; \
+		} \
+	} \
+	from = items; \
+	to = scratch; \
+	for (width = HWR_SORT_RUN; width < count; width *= 2) \
+	{ \
+		size_t lo; \
+		for (lo = 0; lo < count; lo += 2 * width) \
+		{ \
+			size_t mid = (count - lo < width) ? count : lo + width; \
+			size_t hi = (count - lo < 2 * width) ? count : lo + 2 * width; \
+			size_t i = lo, j = mid, k = lo; \
+			while (i < mid && j < hi) \
+			{ \
+				if (before(from[j], from[i])) \
+					to[k++] = from[j++]; \
+				else \
+					to[k++] = from[i++]; \
+			} \
+			while (i < mid) \
+				to[k++] = from[i++]; \
+			while (j < hi) \
+				to[k++] = from[j++]; \
+		} \
+		{ \
+			type *swap = from; \
+			from = to; \
+			to = swap; \
+		} \
+	} \
+	if (from != items) \
+		memcpy(items, from, count * sizeof(*items)); \
+}
+
 // --------------------------------------------------------------------------
 // Sort vissprites by distance
 // --------------------------------------------------------------------------
@@ -5844,10 +5908,11 @@ static void HWR_FillSpriteSortKey(hwr_spritesortkey_t *key, gl_vissprite_t *spr)
 	key->transparency = HWR_SpriteSortTransparency((spr->precip ? 0 : spr->mobj->renderflags), spr->mobj->frame);
 }
 
-static int CompareVisSpriteKeys(const void *p1, const void *p2)
+// [ZE]: Takes the keys themselves (upstream's CompareVisSprites took qsort's pointers to the array's elements), so the sort
+// can inline it.
+static int CompareVisSpriteKeys(const hwr_spritesortkey_t *key1, const hwr_spritesortkey_t *key2)
 {
-	const hwr_spritesortkey_t *key1 = *(hwr_spritesortkey_t*const*)p1;
-	const hwr_spritesortkey_t *key2 = *(hwr_spritesortkey_t*const*)p2;
+	// [ZE]: key1 and key2 are parameters now, instead of being cast from qsort's void* pointers.
 	int idiff;
 	float fdiff;
 	float tz1, tz2;
@@ -5929,6 +5994,14 @@ static int CompareVisSpriteKeys(const void *p1, const void *p2)
 		return -1;
 }
 
+// [ZE]: The sort of the pointers to the keys, with the comparison inlined (upstream called qsort with CompareVisSprites). The
+// comparison is not a strict weak order: bbox sprites compare equal to everything, and tz differences under 1.0E-36f count as
+// equal, so a sprite can be equal to two that differ. The sort is stable, which makes the order of such sprites the same
+// every frame; qsort left it to its implementation.
+static hwr_spritesortkey_t *hwr_spritesortscratch[MAXVISSPRITES];
+#define HWR_SPRITE_KEY_BEFORE(a, b) (CompareVisSpriteKeys((a), (b)) < 0)
+HWR_DEFINE_SORT(HWR_SortSpriteKeys, hwr_spritesortkey_t *, HWR_SPRITE_KEY_BEFORE)
+
 // [ZE]: Fills the keys, sorts pointers to them, and puts the sprites in gl_vsprorder in that order (upstream sorted gl_vsprorder
 // itself with CompareVisSprites).
 static void HWR_SortVisSprites(void)
@@ -5940,7 +6013,8 @@ static void HWR_SortVisSprites(void)
 		HWR_FillSpriteSortKey(&hwr_spritesortkeys[i], HWR_GetVisSprite(i));
 		hwr_spritesortorder[i] = &hwr_spritesortkeys[i];
 	}
-	qsort(hwr_spritesortorder, gl_visspritecount, sizeof(hwr_spritesortkey_t*), CompareVisSpriteKeys);
+	// [ZE]: Upstream called qsort here.
+	HWR_SortSpriteKeys(hwr_spritesortorder, hwr_spritesortscratch, gl_visspritecount);
 	// [ZE]: The sorted sprites go to gl_vsprorder.
 	for (i = 0; i < gl_visspritecount; i++)
 		gl_vsprorder[i] = hwr_spritesortorder[i]->spr;
@@ -6088,7 +6162,7 @@ size_t *sortindex;
 static size_t hwr_sortnodecapacity, hwr_sortindexcapacity;
 static size_t hwr_transboundscapacity, hwr_transobjectscapacity, hwr_transmergedcapacity;
 
-// Leaves *buffer pointing at room for count elements of the given size, with contents that are not defined.
+// [ZE]: Leaves *buffer pointing at room for count elements of the given size, with contents that are not defined.
 static void HWR_PassBuffer(void **buffer, size_t *capacity, size_t count, size_t size)
 {
 	if (!*buffer)
@@ -6104,50 +6178,87 @@ static void HWR_PassBuffer(void **buffer, size_t *capacity, size_t count, size_t
 	}
 }
 
-static int CompareDrawNodes(const void *p1, const void *p2)
+// [ZE]: Upstream sorted sortindex with qsort and CompareDrawNodes, which found both nodes' drawcounts through sortnode in every
+// comparison, and sorted each run of planes with CompareDrawNodePlanes, which did the same for their heights and drawcounts.
+// The sorts below read each node once into a key, sort the keys with HWR_DEFINE_SORT, and write the indices back. Both
+// orders are strict: the drawcounts are unique (a repeat is an error, as it was in CompareDrawNodes), so any correct sort
+// gives qsort's result.
+typedef struct
 {
-	size_t n1 = *(const size_t*)p1;
-	size_t n2 = *(const size_t*)p2;
-	INT32 v1 = 0;
-	INT32 v2 = 0;
-	INT32 diff;
-	if (sortnode[n1].plane)
-		v1 = sortnode[n1].plane->drawcount;
-	else if (sortnode[n1].polyplane)
-		v1 = sortnode[n1].polyplane->drawcount;
-	else if (sortnode[n1].wall)
-		v1 = sortnode[n1].wall->drawcount;
-	else I_Error("CompareDrawNodes: n1 unknown");
+	INT32 primary;
+	INT32 secondary;
+	size_t node;
+} hwr_drawnodekey_t;
 
-	if (sortnode[n2].plane)
-		v2 = sortnode[n2].plane->drawcount;
-	else if (sortnode[n2].polyplane)
-		v2 = sortnode[n2].polyplane->drawcount;
-	else if (sortnode[n2].wall)
-		v2 = sortnode[n2].wall->drawcount;
-	else I_Error("CompareDrawNodes: n2 unknown");
+// Keys and the scratch room the sort needs, kept between passes (see HWR_PassBuffer).
+static hwr_drawnodekey_t *hwr_drawnodekeys;
+static size_t hwr_drawnodekeyscapacity;
 
-	diff = v2 - v1;
-	if (diff == 0) I_Error("CompareDrawNodes: diff is zero");
-	return diff;
+// Later drawcounts first.
+#define HWR_DRAWNODE_BEFORE(a, b) ((a).primary > (b).primary)
+// Farther from the view first, and later drawcounts first among planes at the same distance. The ties are what upstream's
+// CompareDrawNodePlanes broke by reverse BSP draw order, so that coincident fog planes remap in the intended order.
+#define HWR_DRAWNODE_PLANE_BEFORE(a, b) ((a).primary > (b).primary || ((a).primary == (b).primary && (a).secondary > (b).secondary))
+HWR_DEFINE_SORT(HWR_SortDrawNodeKeys, hwr_drawnodekey_t, HWR_DRAWNODE_BEFORE)
+HWR_DEFINE_SORT(HWR_SortDrawNodePlaneKeys, hwr_drawnodekey_t, HWR_DRAWNODE_PLANE_BEFORE)
+
+static void HWR_WriteDrawNodeKeys(size_t *index, const hwr_drawnodekey_t *keys, size_t count)
+{
+	size_t i;
+	for (i = 0; i < count; i++)
+		index[i] = keys[i].node;
 }
 
-static int CompareDrawNodePlanes(const void *p1, const void *p2)
+// Sorts the count nodes in index by drawcount, latest first (CompareDrawNodes).
+static void HWR_SortDrawNodes(size_t *index, size_t count)
 {
-	size_t n1 = *(const size_t*)p1;
-	size_t n2 = *(const size_t*)p2;
-	// [ZE]: Keep the distance comparison result so ties can use a separate ordering rule.
-	INT32 diff;
-	if (!sortnode[n1].plane) I_Error("CompareDrawNodePlanes: Uh.. This isn't a plane! (n1)");
-	if (!sortnode[n2].plane) I_Error("CompareDrawNodePlanes: Uh.. This isn't a plane! (n2)");
-	// [ZE]: Break equal-distance ties by reverse BSP draw order so coincident fog planes remap in the intended order.
-	diff = ABS(sortnode[n2].plane->fixedheight - viewz) - ABS(sortnode[n1].plane->fixedheight - viewz);
-	if (diff != 0)
-		return diff;
-	// Preserve the BSP order on ties: qsort is not stable. Coincident fog
-	// planes are queued in FOF list order, so the first rover remaps last,
-	// matching the winner of Software's equal-height lightlist selection.
-	return sortnode[n2].plane->drawcount - sortnode[n1].plane->drawcount;
+	size_t i;
+	hwr_drawnodekey_t *keys;
+	// A single node was never compared
+	if (count < 2)
+		return;
+	HWR_PassBuffer((void **)&hwr_drawnodekeys, &hwr_drawnodekeyscapacity, count * 2, sizeof(*hwr_drawnodekeys));
+	keys = hwr_drawnodekeys;
+	for (i = 0; i < count; i++)
+	{
+		size_t n = index[i];
+		if (sortnode[n].plane)
+			keys[i].primary = sortnode[n].plane->drawcount;
+		else if (sortnode[n].polyplane)
+			keys[i].primary = sortnode[n].polyplane->drawcount;
+		else if (sortnode[n].wall)
+			keys[i].primary = sortnode[n].wall->drawcount;
+		else I_Error("CompareDrawNodes: n1 unknown");
+		keys[i].secondary = 0;
+		keys[i].node = n;
+	}
+	HWR_SortDrawNodeKeys(keys, keys + count, count);
+	// Equal drawcounts end up next to each other
+	for (i = 1; i < count; i++)
+		if (keys[i].primary == keys[i - 1].primary) I_Error("CompareDrawNodes: diff is zero");
+	HWR_WriteDrawNodeKeys(index, keys, count);
+}
+
+// Sorts the count planes in index by distance from the view, farthest first, and then by drawcount, latest first
+// (CompareDrawNodePlanes).
+static void HWR_SortDrawNodePlanes(size_t *index, size_t count)
+{
+	size_t i;
+	hwr_drawnodekey_t *keys;
+	if (count < 2)
+		return;
+	HWR_PassBuffer((void **)&hwr_drawnodekeys, &hwr_drawnodekeyscapacity, count * 2, sizeof(*hwr_drawnodekeys));
+	keys = hwr_drawnodekeys;
+	for (i = 0; i < count; i++)
+	{
+		size_t n = index[i];
+		if (!sortnode[n].plane) I_Error("CompareDrawNodePlanes: Uh.. This isn't a plane! (n1)");
+		keys[i].primary = ABS(sortnode[n].plane->fixedheight - viewz);
+		keys[i].secondary = sortnode[n].plane->drawcount;
+		keys[i].node = n;
+	}
+	HWR_SortDrawNodePlaneKeys(keys, keys + count, count);
+	HWR_WriteDrawNodeKeys(index, keys, count);
 }
 
 #ifdef HAVE_VIBERANT
@@ -6506,7 +6617,8 @@ static void HWR_CreateDrawNodes(void)
 	// p is the number of stuff to sort
 
 	// sort the list based on the value of the 'drawcount' member of the drawnodes.
-	qsort(sortindex, p, sizeof(size_t), CompareDrawNodes);
+	// [ZE]: Upstream called qsort with CompareDrawNodes here.
+	HWR_SortDrawNodes(sortindex, p);
 
 	// an additional pass is needed to correct the order of consecutive planes in the list.
 	// for each consecutive run of planes in the list, sort that run based on plane height and view height.
@@ -6526,7 +6638,8 @@ static void HWR_CreateDrawNodes(void)
 			if (run_end > run_start)// if there are multiple consecutive planes, not just one
 			{
 				// consecutive run of planes found, now sort it
-				qsort(sortindex + run_start, run_end - run_start + 1, sizeof(size_t), CompareDrawNodePlanes);
+				// [ZE]: Upstream called qsort with CompareDrawNodePlanes here.
+				HWR_SortDrawNodePlanes(sortindex + run_start, run_end - run_start + 1);
 			}
 			run_start = run_end + 1;// continue looking for runs coming right after this one
 		}

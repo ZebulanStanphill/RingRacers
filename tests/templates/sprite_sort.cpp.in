@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cassert>
 #include <cstddef>
 #include <cmath>
@@ -26,6 +27,7 @@ static gl_vissprite_t *HWR_GetVisSprite(UINT32 n) { assert(n < MAXVISSPRITES); r
 void I_Error(const char *, ...) { std::abort(); }
 
 @@BASELINE@@
+@@SORT_MACROS@@
 @@KEY@@
 @@TRANSPARENCY@@
 @@FILL@@
@@ -142,6 +144,47 @@ static void MakeScene(Scene &scene, Rng &rng, UINT32 count)
     }
 }
 
+// A scene whose comparison is a weak order by construction: ordinary sprites, no bbox, precipitation, or tracers, depths
+// that are whole numbers, and small dispoffsets, so that many sprites compare equal (the same transparency, depth, and
+// dispoffset).
+static void MakePlainScene(Scene &scene, Rng &rng, UINT32 count)
+{
+    gl_visspritecount = count;
+    for (UINT32 i = 0; i < count; i++) {
+        gl_vissprite_t *spr = &testSprites[i];
+        memset((void *)spr, 0, sizeof(*spr));
+        spr->tz = (float)(int)rng.below(count / 4 + 3);
+        spr->dispoffset = (INT32)rng.below(3);
+        mobj_t *mo = NewMobj(scene, rng);
+        mo->flags2 &= ~(UINT32)MF2_LINKDRAW;
+        mo->renderflags &= ~(UINT32)RF_TRANSMASK;
+        mo->frame &= ~(UINT32)FF_TRANSMASK;
+        mo->frame |= rng.below(4) << FF_TRANSSHIFT;
+        spr->mobj = mo;
+    }
+}
+
+// Whether the old comparison is a weak order on the sprites: transitive, and equivalence (neither first) is transitive too
+static bool IsWeakOrder(UINT32 count)
+{
+    auto less = [](UINT32 a, UINT32 b) {
+        gl_vissprite_t *x = &testSprites[a], *y = &testSprites[b];
+        return OldCompareVisSprites(&x, &y) < 0;
+    };
+    for (UINT32 a = 0; a < count; a++) {
+        if (less(a, a)) return false;
+        for (UINT32 b = 0; b < count; b++) {
+            if (less(a, b) && less(b, a)) return false;
+            for (UINT32 c = 0; c < count; c++) {
+                if (less(a, b) && less(b, c) && !less(a, c)) return false;
+                bool ab = !less(a, b) && !less(b, a), bc = !less(b, c) && !less(c, b);
+                if (ab && bc && (less(a, c) || less(c, a))) return false;
+            }
+        }
+    }
+    return true;
+}
+
 static const char *Name(const char *what, int scene) { static char text[96]; snprintf(text, sizeof(text), "%s (scene %d)", what, scene); return text; }
 
 // The comparator the new sort uses, on the keys of two sprites made with fill.
@@ -155,7 +198,7 @@ static int Mismatches(Fill fill, Compare compare, UINT32 count)
         for (UINT32 b = 0; b < count; b++) {
             gl_vissprite_t *oldA = &testSprites[a], *oldB = &testSprites[b];
             hwr_spritesortkey_t *keyA = &keys[a], *keyB = &keys[b];
-            if (OldCompareVisSprites(&oldA, &oldB) != compare(&keyA, &keyB)) ++bad;
+            if (OldCompareVisSprites(&oldA, &oldB) != compare(keyA, keyB)) ++bad;
         }
     }
     return bad;
@@ -164,13 +207,16 @@ static int Mismatches(Fill fill, Compare compare, UINT32 count)
 int main()
 {
     int pairsChecked = 0, scenes = 0;
-    int badCompareFound = 0, badFillFound = 0, mixedPairs = 0;
+    int badCompareFound = 0, badFillFound = 0, mixedPairs = 0, weakScenes = 0, largeWeakScenes = 0, stabilityMatters = 0;
     for (int scene = 0; scene < 600; scene++) {
         Rng rng(0x5EED0000u + (uint64_t)scene);
         Scene data;
         // Mostly small scenes, whose every ordered pair is checked; a few with a few hundred sprites, and one that fills the store
         UINT32 count = scene == 599 ? MAXVISSPRITES : scene % 50 == 49 ? 200 + rng.below(100) : rng.below(40);
-        MakeScene(data, rng, count);
+        // Every fourth scene is one whose comparison is a weak order by construction
+        bool plain = scene % 4 == 3;
+        if (plain) { count = scene == 599 ? MAXVISSPRITES : 1 + rng.below(scene % 8 == 3 ? 300 : 70); MakePlainScene(data, rng, count); }
+        else MakeScene(data, rng, count);
 
         // (i) The same int for every ordered pair, the sprite with itself included
         int bad = Mismatches(HWR_FillSpriteSortKey, CompareVisSpriteKeys, count);
@@ -188,21 +234,55 @@ int main()
         badCompareFound += Mismatches(HWR_FillSpriteSortKey, BadCompareVisSpriteKeys, count) != 0;
         badFillFound += Mismatches(BadFillSpriteSortKey, CompareVisSpriteKeys, count) != 0;
 
-        // (ii) The same final order, from the same starting order and the same sort call
-        std::vector<gl_vissprite_t *> expected(count + 1); // never empty: qsort takes no null array
-        OldSortVisSprites(expected.data());
+        // (ii) The final order, from the same starting order. Where the comparison is a weak order, the sort must give
+        // the stable order, which is what qsort gives apart from the order of sprites that compare equal (qsort leaves
+        // that to its implementation). Where it is not (bbox sprites compare equal to everything, depths within 1.0E-36f
+        // are equal, linkdraw sprites compare by their tracers), the order is not defined by the comparison, and the
+        // sort must give the same permutation of the sprites every time.
+        std::vector<gl_vissprite_t *> old(count + 1); // never empty: qsort takes no null array
+        OldSortVisSprites(old.data());
         for (UINT32 i = 0; i < MAXVISSPRITES; i++) gl_vsprorder[i] = nullptr;
         HWR_SortVisSprites();
-        for (UINT32 i = 0; i < count; i++)
-            if (gl_vsprorder[i] != expected[i]) { fprintf(stderr, "%s: position %u differs\n", Name("order", scene), i); return 1; }
+        std::vector<gl_vissprite_t *> got(gl_vsprorder, gl_vsprorder + count);
         for (UINT32 i = count; i < MAXVISSPRITES; i++)
             if (gl_vsprorder[i]) { fprintf(stderr, "%s: wrote past the count\n", Name("order", scene)); return 1; }
+        std::vector<gl_vissprite_t *> sortedSprites = got, input(count);
+        for (UINT32 i = 0; i < count; i++) input[i] = &testSprites[i];
+        std::sort(sortedSprites.begin(), sortedSprites.end());
+        std::vector<gl_vissprite_t *> sortedInput = input;
+        std::sort(sortedInput.begin(), sortedInput.end());
+        if (sortedSprites != sortedInput) { fprintf(stderr, "%s: not a permutation of the sprites\n", Name("order", scene)); return 1; }
+        for (UINT32 i = 0; i < MAXVISSPRITES; i++) gl_vsprorder[i] = nullptr;
+        HWR_SortVisSprites();
+        if (!std::equal(got.begin(), got.end(), gl_vsprorder)) { fprintf(stderr, "%s: a second sort differs\n", Name("order", scene)); return 1; }
+
+        bool weak = plain || (count <= 48 && IsWeakOrder(count));
+        if (weak) {
+            auto before = [](gl_vissprite_t *a, gl_vissprite_t *b) { return OldCompareVisSprites(&a, &b) < 0; };
+            std::vector<gl_vissprite_t *> expected = input;
+            std::stable_sort(expected.begin(), expected.end(), before);
+            if (got != expected) { fprintf(stderr, "%s: not the stable order\n", Name("order", scene)); return 1; }
+            for (UINT32 i = 0; i < count; i++)
+                if (before(old[i], expected[i]) || before(expected[i], old[i])) {
+                    fprintf(stderr, "%s: qsort's order differs at position %u beyond equal sprites\n", Name("order", scene), i);
+                    return 1;
+                }
+            weakScenes++;
+            if (count > 16) largeWeakScenes++;
+            // Negative control: a sort that is not stable would put equal sprites in another order, and the stable
+            // order of the reversed input differs when some sprites are equal
+            std::vector<gl_vissprite_t *> reversed(input.rbegin(), input.rend());
+            std::stable_sort(reversed.begin(), reversed.end(), before);
+            if (reversed != expected) stabilityMatters++;
+        }
         scenes++;
     }
     // Negative controls: a wrong own transparency in the mixed branch, and a precipitation transparency that reads its flags
     if (!badCompareFound) { fprintf(stderr, "negative control: the wrong mixed-branch transparency was not noticed\n"); return 1; }
     if (!badFillFound) { fprintf(stderr, "negative control: the wrong precipitation transparency was not noticed\n"); return 1; }
+    if (weakScenes < 100 || largeWeakScenes < 30) { fprintf(stderr, "too few scenes with a weak order: %d, %d larger than a run\n", weakScenes, largeWeakScenes); return 1; }
+    if (!stabilityMatters) { fprintf(stderr, "no scene has sprites that compare equal and sit in another order\n"); return 1; }
     if (!mixedPairs) { fprintf(stderr, "no scene compared a linkdraw sprite with another kind\n"); return 1; }
-    printf("%d scenes, %d ordered pairs, %d mixed; controls caught in %d and %d scenes\n", scenes, pairsChecked, mixedPairs, badCompareFound, badFillFound);
+    printf("%d scenes (%d weak orders), %d ordered pairs, %d mixed; controls caught in %d and %d scenes\n", scenes, weakScenes, pairsChecked, mixedPairs, badCompareFound, badFillFound);
     return 0;
 }

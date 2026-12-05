@@ -13,6 +13,10 @@ from title_fixture import generate_fixture
 from title_replay import generate_title
 
 
+# The generic sort that replaced qsort in hw_main.c ends where the sprite sort's banner begins
+SORT_MACROS_END = "// --------------------------------------------------------------------------\n// Sort vissprites by distance"
+
+
 def render(template, parts, output):
     original = template.read_text(encoding="utf-8")
     text = original
@@ -1707,6 +1711,7 @@ def generate(engine, output):
         "BILLBOARD": hardware.function("HWR_RotateSpritePolyToAim"),
         "SHADOW_SHEAR": hardware.function("HWR_ShadowDrawShear"),
         "SPRITE_VERTICES": hardware.function("HWR_SpriteVertices"),
+        "SORT_MACROS": hardware.section("// [ZE]: Upstream sorted with the C library's qsort", SORT_MACROS_END),
         "DRAW_NODES": hardware.section("// A drawnode is something", "//\n// HWR_CreateDrawNodes\n"),
         "ADD_WALL": hardware.function("HWR_AddTransparentWall"),
         "CREATE_NODES": hardware.function("HWR_CreateDrawNodes"),
@@ -1716,6 +1721,25 @@ def generate(engine, output):
         "DRAW_SPRITE": hardware.function("HWR_DrawVisSprite"),
         "DRAW_SPRITES": hardware.function("HWR_DrawSprites"),
     }, output / "transparency.cpp")
+
+    # The generic sort, and copies of it with one mistake each that the test must notice
+    sort_macros = hardware.section("// [ZE]: Upstream sorted with the C library's qsort", SORT_MACROS_END)
+    define = sort_macros[sort_macros.index("#define HWR_DEFINE_SORT"):]
+    mistakes = {
+        "UNSTABLE": ("if (before(from[j], from[i]))", "if (!before(from[i], from[j]))"),
+        "NO_INSERTION": ("while (j > start && before(item, items[j - 1]))", "while (0 && before(item, items[j - 1]))"),
+        "NO_COPYBACK": ("\tif (from != items) \\\n\t\tmemcpy(items, from, count * sizeof(*items)); \\\n", ""),
+        "EARLY_MERGE": ("for (width = HWR_SORT_RUN;", "for (width = 2 * HWR_SORT_RUN;"),
+    }
+    bad_sorts = []
+    for name, (good, bad) in mistakes.items():
+        if define.count(good) != 1:
+            raise ValueError(f"Could not inject the generic sort negative control {name}")
+        bad_sorts.append(define.replace("HWR_DEFINE_SORT", f"BAD_{name}_DEFINE_SORT").replace(good, bad))
+    render(templates / "inline_sorts.cpp.in", {
+        "SORT_MACROS": sort_macros,
+        "BAD_MACROS": "\n".join(bad_sorts),
+    }, output / "inline_sorts.cpp")
 
     # The sort's comparator and key fill, each with one mistake the test must notice
     sprite_compare = hardware.function("CompareVisSpriteKeys")
@@ -1727,11 +1751,13 @@ def generate(engine, output):
     render(templates / "sprite_sort.cpp.in", {
         "BASELINE": Source(templates.parent / "fixtures/sprite-sort-baseline.c").section(
             "// Frozen sprite sort", "\n// END"),
+        "SORT_MACROS": hardware.section("// [ZE]: Upstream sorted with the C library's qsort", SORT_MACROS_END),
         "KEY": hardware.section("// [ZE]: Upstream sorted gl_vsprorder directly", "// [ZE]: The comparator's transparency expression"),
         "TRANSPARENCY": hardware.function("HWR_SpriteSortTransparency"),
         "FILL": sprite_fill,
         "COMPARE": sprite_compare,
-        "SORT": hardware.function("HWR_SortVisSprites"),
+        "SORT": hardware.section("// [ZE]: The sort of the pointers to the keys", "// [ZE]: Fills the keys, sorts pointers")
+            + hardware.function("HWR_SortVisSprites"),
         "BAD_COMPARE": sprite_compare.replace("CompareVisSpriteKeys(", "BadCompareVisSpriteKeys(")
             .replace(wrong_mixed, "\t\t\ttransparency1 = key1->transparency;"),
         "BAD_FILL": sprite_fill.replace("HWR_FillSpriteSortKey(", "BadFillSpriteSortKey(")
