@@ -288,6 +288,12 @@ struct mobj_t
 	// --- Please make sure you keep the fields up to this
 	// --- point in sync with degenmobj_t.
 
+	// For movement checking.
+	// [ZE]: radius and height moved here from after ceilingdrop, so the blockmap walks' distance tests read radius from
+	// the same cache line as x and y. precipmobj_t moves them the same way; p_mobj.c checks the shared layout.
+	fixed_t radius;
+	fixed_t height;
+
 	fixed_t old_x, old_y, old_z; // position interpolation
 	fixed_t old_x2, old_y2, old_z2;
 
@@ -329,9 +335,7 @@ struct mobj_t
 	fixed_t floordrop;
 	fixed_t ceilingdrop;
 
-	// For movement checking.
-	fixed_t radius;
-	fixed_t height;
+	// [ZE]: radius and height were here; they follow z now.
 
 	// Momentums, used to update position.
 	fixed_t momx, momy, momz;
@@ -343,6 +347,36 @@ struct mobj_t
 	UINT32 flags2; // MF2_ flags
 	UINT32 eflags; // extra flags
 
+	// [ZE]: These fields sat on five different 64-byte cache lines of an x64 mobj_t (lines 5 to 8 and 11).
+	// Collision, interpolation, and sprite code read them together with the fields above (P_CheckPosition,
+	// P_MobjIsFrozen, R_ResetMobjInterpolationState, HWR_Subsector), so they now follow eflags and, with it, fill the
+	// rest of cache lines 4 and 5. precipmobj_t ends at flags, so nothing it shares moved. p_mobj.c and
+	// tests/mobj-layout.cpp check the placement.
+	boolean frozen; // [ZE]: moved here from after script_stringargs, so P_MobjIsFrozen reads it beside eflags
+
+	// If punt_ref, set punt_ref->reappear, treat as if this->reappear
+	mobj_t *punt_ref;
+
+	// Additional info record for player avatars only.
+	// Only valid if type == MT_PLAYER
+	player_t *player;
+
+	// Object was punted and is temporarily invisible and
+	// intangible. This is the leveltime that it will
+	// reappear.
+	tic_t reappear;
+
+	INT32 health; // for player this is rings + 1 -- no it isn't, not any more!!
+
+	// More list: links in sector (if needed)
+	mobj_t *snext;
+	mobj_t **sprev; // killough 8/11/98: change to ptr-to-ptr
+
+	fixed_t scale;
+	fixed_t old_scale; // interpolation
+	fixed_t old_scale2;
+	boolean resetinterp; // if true, some fields should not be interpolated (see R_InterpolateMobjState implementation)
+
 	mtag_t tid;
 	mobj_t *tid_next;
 	mobj_t **tid_prev; // killough 8/11/98: change to ptr-to-ptr
@@ -352,9 +386,7 @@ struct mobj_t
 	//  using an internal color lookup table for re-indexing.
 	UINT16 color; // This replaces MF_TRANSLATION. Use 0 for default (no translation).
 
-	// More list: links in sector (if needed)
-	mobj_t *snext;
-	mobj_t **sprev; // killough 8/11/98: change to ptr-to-ptr
+	// [ZE]: snext and sprev were here; they follow eflags now.
 
 	// Additional pointers for NiGHTS hoops
 	mobj_t *hnext;
@@ -363,7 +395,7 @@ struct mobj_t
 	// One last pointer for trackers lists
 	mobj_t *itnext;
 
-	INT32 health; // for player this is rings + 1 -- no it isn't, not any more!!
+	// [ZE]: health was here; it follows eflags now.
 
 	// Movement direction, movement generation (zig-zagging).
 	angle_t movedir; // dirtype_t 0-7; also used by Deton for up/down angle
@@ -375,9 +407,7 @@ struct mobj_t
 
 	INT32 threshold; // If >0, the target will be chased no matter what.
 
-	// Additional info record for player avatars only.
-	// Only valid if type == MT_PLAYER
-	player_t *player;
+	// [ZE]: player was here; it follows eflags now.
 
 	INT32 lastlook; // Player number last looked for.
 
@@ -395,9 +425,7 @@ struct mobj_t
 
 	UINT32 mobjnum; // A unique number for this mobj. Used for restoring pointers on save games.
 
-	fixed_t scale;
-	fixed_t old_scale; // interpolation
-	fixed_t old_scale2;
+	// [ZE]: scale, old_scale, and old_scale2 were here; they follow eflags now.
 	fixed_t destscale;
 	fixed_t scalespeed;
 
@@ -413,7 +441,7 @@ struct mobj_t
 
 	pslope_t *standingslope; // The slope that the object is standing on (shouldn't need synced in savegames, right?)
 
-	boolean resetinterp; // if true, some fields should not be interpolated (see R_InterpolateMobjState implementation)
+	// [ZE]: resetinterp was here; it follows eflags now.
 	boolean colorized; // Whether the mobj uses the rainbow colormap
 	boolean mirrored; // The object's rotations will be mirrored left to right, e.g., see frame AL from the right and AR from the left
 
@@ -440,15 +468,7 @@ struct mobj_t
 	INT32 script_args[NUM_SCRIPT_ARGS];
 	char *script_stringargs[NUM_SCRIPT_STRINGARGS];
 
-	boolean frozen;
-
-	// Object was punted and is temporarily invisible and
-	// intangible. This is the leveltime that it will
-	// reappear.
-	tic_t reappear;
-
-	// If punt_ref, set punt_ref->reappear, treat as if this->reappear
-	mobj_t *punt_ref;
+	// [ZE]: frozen, reappear, and punt_ref were here; they follow eflags now.
 
 	mobj_t *owner;
 
@@ -474,6 +494,12 @@ struct precipmobj_t
 
 	// Info for drawing: position.
 	fixed_t x, y, z;
+
+	// For movement checking.
+	// [ZE]: Moved here from after ceilingdrop, as in mobj_t, so the shared fields keep the same offsets.
+	fixed_t radius; // Fixed at 2*FRACUNIT
+	fixed_t height; // Fixed at 4*FRACUNIT
+
 	fixed_t old_x, old_y, old_z; // position interpolation
 	fixed_t old_x2, old_y2, old_z2;
 
@@ -515,9 +541,7 @@ struct precipmobj_t
 	fixed_t floordrop;
 	fixed_t ceilingdrop;
 
-	// For movement checking.
-	fixed_t radius; // Fixed at 2*FRACUNIT
-	fixed_t height; // Fixed at 4*FRACUNIT
+	// [ZE]: radius and height were here; they follow z now, as in mobj_t.
 
 	// Momentums, used to update position.
 	fixed_t momx, momy, momz;

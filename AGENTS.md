@@ -148,6 +148,15 @@ even adding a field to a structure, can keep that the same. Known cases:
   visits. Where the result in practice is a crash at a known point, as there,
   keep that point. Where the result is whatever happens to be in memory, it
   can't be kept.
+- Reads past the end of a smaller alias of `mobj_t`. `S_StartSoundAtVolume`
+  (`src/s_sound.c`) casts its `void *origin` to `mobj_t *` and reads
+  `origin->player || origin->skin` when playing a skin sound; when the origin
+  is a sector's `soundorg` (a `degenmobj_t`, ending at `z`), those reads land
+  in later fields of the enclosing `sector_t`. Likewise,
+  `P_SetupStateAnimation` and `P_CycleStateAnimation` (`src/p_mobj.c`) read
+  `mobj->skin` on a `precipmobj_t` (ending at `flags`) if a mod gives
+  precipitation an `SPR_PLAY` state, reading into the next pool block. Which
+  unrelated bytes those reads hit changes whenever `mobj_t`'s fields move.
 
 Don't lean on this. Before calling a case undefined, show the read or write
 that leaves upstream's own objects, and say so in the commit message as an

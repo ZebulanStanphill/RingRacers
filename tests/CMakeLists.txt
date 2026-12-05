@@ -479,6 +479,23 @@ add_test(NAME fork_version COMMAND fork_version)
 set_tests_properties(fork_version PROPERTIES TIMEOUT 60
     ENVIRONMENT "UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1")
 
+# The layout of mobj_t, precipmobj_t, and degenmobj_t (src/p_mobj.h), from the engine's own headers. No engine code is linked.
+add_executable(mobj_layout mobj-layout.cpp)
+target_compile_features(mobj_layout PRIVATE cxx_std_17)
+target_compile_definitions(mobj_layout PRIVATE NONX86 NORUSEASM)
+target_include_directories(mobj_layout SYSTEM PRIVATE "${RR_SOURCE_DIR}/src" ${bundled_includes})
+target_compile_options(mobj_layout PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+if(RR_SANITIZERS)
+    target_compile_options(mobj_layout PRIVATE -fsanitize=address,undefined
+        -fno-sanitize-recover=all -fno-omit-frame-pointer)
+    target_link_options(mobj_layout PRIVATE -fsanitize=address,undefined)
+endif()
+add_test(NAME mobj_layout COMMAND mobj_layout)
+set_tests_properties(mobj_layout PROPERTIES TIMEOUT 60
+    ENVIRONMENT "UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${RR_SOURCE_DIR}/src/p_mobj.h" "${RR_SOURCE_DIR}/src/r_defs.h")
+
 # Whether a build is a release of the fork, decided by cmake/Modules/ForkVersion.cmake in temporary git repositories.
 find_package(Git)
 if(GIT_FOUND)
