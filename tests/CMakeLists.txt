@@ -21,7 +21,7 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     ${smoke_sources} addons/shader-smoke/build.py addons/shader-smoke/D_ShaderSmoke_v1.pk3
     ${templates} fixtures/sprite-rotation-baseline.c source.py generate.py title_replay.py title_fixture.py title-shifts.ignorelist fixtures/title-map.json fixtures/title-znodes.bin fixtures/rhi_glsl_fragment_postimg.glsl fixtures/water-palace-horizons.json fixtures/water-palace-water.json
     fixtures/block-lines-baseline.c fixtures/batch-sort-baseline.c fixtures/batch-pass-baseline.c fixtures/sprite-sort-baseline.c fixtures/pathfind-baseline.c
-    fixtures/mapped-patch-baseline.c fixtures/thing-check-order-baseline.inc fixtures/thing-walk-baseline.c fixtures/node-walk-baseline.inc fixtures/sight-lines-baseline.c fixtures/waypoint-best-baseline.inc fixtures/fixed-hypot-baseline.c fixtures/angle-fixed-baseline.c
+    fixtures/mapped-patch-baseline.c fixtures/thing-check-order-baseline.inc fixtures/thing-walk-baseline.c fixtures/node-walk-baseline.inc fixtures/sight-lines-baseline.c fixtures/waypoint-best-baseline.inc fixtures/fixed-hypot-baseline.c fixtures/angle-fixed-baseline.c fixtures/scroll-baseline.c
     "${RR_SOURCE_DIR}/src/p_setup.cpp"
     "${RR_SOURCE_DIR}/src/r_defs.h"
     "${RR_SOURCE_DIR}/src/k_pathfind.c"
@@ -213,6 +213,7 @@ regression(block_lines block_lines)
 regression(block_lines_paranoia block_lines PARANOIA TEST_LINE_PARANOIA)
 regression(thing_check_order thing_check_order)
 regression(thing_walk thing_walk)
+regression(scroll_carry scroll_carry)
 regression(point_subsector_cache point_subsector _UWP)
 regression(sight_lines sight_lines)
 regression(node_walk node_walk)
