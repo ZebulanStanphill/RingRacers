@@ -238,6 +238,23 @@ Use the CTest filter under Running to select the cases below by name.
   the first call stops, so skipping before it is not observable.) `generate.py` also fails unless the
   extracted opening has exactly one stop and three continues.
 
+- **Bot nudge search.** `nudge_search` compares the production search (`K_NudgeBlockThingsIterator`,
+  `K_NudgeIgnoresThing`, and the callback and helpers around them, extracted from `k_botsearch.cpp`) with a frozen copy of
+  upstream's `P_BlockThingsIterator` calling `K_FindObjectsForNudging` (`fixtures/nudge-search-baseline.inc` and
+  `fixtures/thing-walk-baseline.c`). `P_CanPickupItem`, `R_PointToAngle2`, `AngleFixed`, `FixedMul`, and the tables come from
+  the engine; the callback's other calls are deterministic stand-ins that log themselves, and `K_GetMobjWeight` runs a
+  script hook (as `K_PlayerUsesBotMovement` can) that removes, revives, moves, retypes, or changes the flags, health, and
+  `extravalue1` of any thing, takes the bot's player away, changes its rings, item, and ring lock, moves the bot, or
+  unlinks the next thing in the chain. The two searches must end with the same things, players, sums, results, call log, and
+  references. The scenes are random (extreme coordinates, distances exactly at the limit, removed things, a missing or
+  removed bot, cells outside the map), chains of rings and players in front of the bot where a hook fires between two
+  rings, and a sweep of every object type with and without each of the default case's flags. Each piece of the argument
+  has a generated negative control that must fail the comparison: a case dropped from the filter's list (one control
+  each), a default-case flag dropped (each), a ring, box, or paper item test ignored, inverted, wrong, or computed once for
+  the whole walk, the distance test off by one, a dead thing at one health, a gone bot ignored, and each way of getting
+  the walk's references or removed-next handling wrong. A control stops running after it has failed 12 scenes. The
+  generator also checks that the callback is upstream's except for the three pieces it shares with the filter, that the
+  filter lists exactly the callback's cases, and that the search reaches the callback only through the filtering walk.
 - **Metal presenter, a window out of sight:** `metal_present_seen` runs the production
   decision of VibeRant Metal's presenter (`metal/mtl_present_seen.h`, plain C++; the
   presenter itself only builds on macOS) against a model of a `CAMetalLayer` with three

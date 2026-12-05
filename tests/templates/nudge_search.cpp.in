@@ -1,0 +1,763 @@
+// Checks the bots' nudge search (src/k_botsearch.cpp) against a frozen copy of what it was before it ignored things the
+// callback would have done nothing for (fixtures/nudge-search-baseline.inc, with the blockmap walk of
+// fixtures/thing-walk-baseline.c): P_BlockThingsIterator(bx, by, K_FindObjectsForNudging) over every cell the search visits.
+// The production search (K_NudgeBlockThingsIterator, K_NudgeIgnoresThing, and the callback and helpers around them) runs here
+// as extracted from the engine, with P_CanPickupItem, R_PointToAngle2, AngleFixed, and the tables they use extracted too. What
+// the callback calls around those is a deterministic stand-in that records every call: K_GetMobjWeight can run a script hook
+// (K_PlayerUsesBotMovement), so the stand-in does what such a hook can do to the bot, its player, and other things: remove
+// them, move them, change their type, flags, health, and ring state, and unlink the next thing in the chain. The two versions
+// must then end with the same things, players, sums, results, and references, and make the same calls in the same order.
+// Every case of the argument has a negative control, a copy of the production text with one piece wrong.
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <string>
+#include <vector>
+#include <unistd.h>
+#include "doomdef.h"
+#undef PARANOIA
+#include "info.h"
+#include "m_fixed.h"
+#include "tables.h"
+#include "p_mobj.h"
+#include "d_player.h"
+#include "p_local.h"
+#include "p_maputl.h"
+#include "k_kart.h"
+#include "k_bot.h"
+#include "k_objects.h"
+#include "g_game.h"
+#undef min
+#undef max
+
+// A failing check ends the process with a status and no core dump, like the other tests that run deliberate failures.
+extern "C" void __assert_fail(const char *expr, const char *file, unsigned line, const char *) noexcept
+{
+	std::fflush(stdout);
+	std::fprintf(stderr, "%s:%u: assertion failed: %s\n", file, line, expr);
+	_exit(1);
+}
+extern "C" void I_Error(const char *, ...) { std::fprintf(stderr, "I_Error\n"); _exit(1); }
+
+#include "t_fsin.c"
+#include "t_tan2a.c"
+fixed_t *finecosine = &finesine[FINEANGLES/4];
+@@FIXED_MUL@@
+
+// What the production code reads of the level and the game.
+static constexpr INT32 Width = 4, Height = 3;
+static mobj_t *links[Width * Height];
+INT32 bmapwidth = Width, bmapheight = Height;
+mobj_t **blocklinks = links;
+fixed_t mapobjectscale = FRACUNIT;
+tic_t mapreset = 0;
+
+static unsigned entered; // calls of the callback; the filter ignores some things, so the production walk makes fewer
+#define ZoneScoped ++entered
+
+// A mobj with no thinker function reads as removed, as upstream's check reads one that is no longer thinking.
+boolean P_MobjWasRemoved(const mobj_t *mobj) { return !(mobj && mobj->thinker.function.acp1 != nullptr); }
+static void Alive(void *) {}
+
+// The reference update, in any of its forms: the count moves and nothing else reacts.
+mobj_t *P_SetTarget2(mobj_t **mop, mobj_t *targ)
+{
+	if (*mop)
+		(*mop)->thinker.references--;
+	if (targ)
+		targ->thinker.references++;
+	*mop = targ;
+	return targ;
+}
+
+@@SLOPE_DIV@@
+@@ANGLE_FIXED@@
+@@POINT_TO_ANGLE@@
+@@SHIELD@@
+@@CAN_PICKUP@@
+
+// The scene: things in the blockmap, their players, and what a script hook does when it runs.
+struct Event
+{
+	int kind, a, b, c;
+	bool operator==(const Event &o) const { return kind == o.kind && a == o.a && b == o.b && c == o.c; }
+};
+static std::vector<Event> callLog;
+
+struct ThingState
+{
+	fixed_t x, y, radius, scale;
+	INT32 health, extravalue1;
+	UINT32 flags;
+	int type, next, references, target;
+	bool removed;
+	bool operator==(const ThingState &o) const
+	{
+		return x == o.x && y == o.y && radius == o.radius && scale == o.scale && health == o.health
+			&& extravalue1 == o.extravalue1 && flags == o.flags && type == o.type && next == o.next
+			&& references == o.references && target == o.target && removed == o.removed;
+	}
+};
+struct PlayerState
+{
+	int rings, pickuprings, itemtype;
+	UINT32 pflags;
+	int stunned;
+	bool operator==(const PlayerState &o) const
+	{
+		return rings == o.rings && pickuprings == o.pickuprings && itemtype == o.itemtype && pflags == o.pflags
+			&& stunned == o.stunned;
+	}
+};
+
+struct ThingSpec
+{
+	int type = MT_NULL;
+	UINT32 flags = 0;
+	INT32 health = 1, extravalue1 = 0, extravalue2 = 0;
+	fixed_t x = 0, y = 0, radius = 0, scale = FRACUNIT;
+	bool removed = false;
+	int player = -1, target = -1, next = -1;
+	int hook = 0, hookArg = 0;
+};
+
+struct Scene
+{
+	std::vector<ThingSpec> things; // 0 is the bot
+	std::vector<player_t> players; // 0 is the bot's
+	int botmo = 0; // index, or -1 for NULL
+	std::array<int, Width * Height> heads;
+	angle_t angle = 0;
+	fixed_t distancetocheck = 0, objectscale = FRACUNIT;
+	tic_t mapreset = 0;
+	int difficulty = 1;
+	std::vector<std::array<INT32, 2>> cells;
+};
+
+static std::vector<mobj_t> things;
+static std::vector<player_t> rigPlayers;
+static std::vector<ThingSpec> specs;
+static std::vector<bool> fired;
+static int difficultySalt;
+
+static int IdOf(const mobj_t *thing)
+{
+	if (!thing)
+		return -1;
+	for (size_t i = 0; i < things.size(); ++i)
+		if (&things[i] == thing)
+			return static_cast<int>(i);
+	return -2;
+}
+
+enum
+{
+	EvWeight = 1, EvBigger, EvSameTeam, EvEggbox, EvHook,
+};
+
+// What a script hook can do, once, in the middle of a call the callback makes. A hook that reaches K_PlayerUsesBotMovement
+// can do anything the game's scripts can.
+static void RunHook(int key)
+{
+	if (key < 0 || fired[static_cast<size_t>(key)] || !specs[static_cast<size_t>(key)].hook)
+		return;
+	fired[static_cast<size_t>(key)] = true;
+	const ThingSpec &spec = specs[static_cast<size_t>(key)];
+	const size_t n = things.size();
+	mobj_t *other = &things[static_cast<size_t>(spec.hookArg) % n];
+	callLog.push_back({EvHook, key, spec.hook, IdOf(other)});
+	static const SINT8 itemtypes[] = {KITEM_NONE, KITEM_LIGHTNINGSHIELD, KITEM_BUBBLESHIELD, KITEM_FLAMESHIELD, KITEM_SNEAKER};
+	static const int pool[] = {MT_PLAYER, MT_RING, MT_FLINGRING, MT_RANDOMITEM, MT_EGGMANITEM, MT_FLOATINGITEM, MT_BANANA, MT_GHOST,
+		MT_BOTHINT, MT_RINGSHOOTER, MT_SHRINK_GUN, MT_FASTLINE};
+	switch (spec.hook)
+	{
+		case 1: // remove a thing: the bot, a thing in the chain, or the one being called
+			other->thinker.function.acp1 = nullptr;
+			break;
+		case 2: // the bot's mobj loses its player
+			things[0].player = nullptr;
+			break;
+		case 3:
+			other->health = other->health > 0 ? 0 : 3;
+			break;
+		case 4:
+			rigPlayers[0].rings = static_cast<INT16>(rigPlayers[0].rings + spec.hookArg % 25 - 12);
+			break;
+		case 5:
+			rigPlayers[0].itemtype = itemtypes[static_cast<size_t>(spec.hookArg) % (sizeof itemtypes / sizeof *itemtypes)];
+			break;
+		case 6:
+			rigPlayers[0].pflags ^= PF_RINGLOCK;
+			rigPlayers[0].stunned = static_cast<UINT16>(spec.hookArg % 2);
+			break;
+		case 7:
+			other->x += (spec.hookArg % 9 - 4) * 40 * FRACUNIT;
+			other->y -= (spec.hookArg % 7 - 3) * 40 * FRACUNIT;
+			break;
+		case 8:
+			other->type = static_cast<mobjtype_t>(pool[static_cast<size_t>(spec.hookArg) % (sizeof pool / sizeof *pool)]);
+			break;
+		case 9:
+			other->extravalue1 = spec.hookArg % 3;
+			break;
+		case 10: // a hook that breaks the chain after the thing being called
+		{
+			mobj_t *self = &things[static_cast<size_t>(key)];
+			if (self->bnext)
+				self->bnext = self->bnext->bnext;
+			break;
+		}
+		case 11:
+			other->flags ^= MF_SOLID | MF_MISSILE;
+			break;
+		case 12: // the bot moves
+			things[0].x += (spec.hookArg % 9 - 4) * 60 * FRACUNIT;
+			things[0].y += (spec.hookArg % 5 - 2) * 60 * FRACUNIT;
+			break;
+		case 13: // a removed thing comes back
+			other->thinker.function.acp1 = Alive;
+			break;
+		case 14:
+			mapreset = mapreset ? 0 : 1;
+			break;
+		case 15: // the thing being called is replaced by an item the bot can pick up
+			things[static_cast<size_t>(key)].type = MT_RING;
+			break;
+		default:
+			break;
+	}
+}
+
+fixed_t K_GetMobjWeight(mobj_t *mobj, mobj_t *against)
+{
+	callLog.push_back({EvWeight, IdOf(mobj), IdOf(against), 0});
+	// The thing that isn't the bot is the one a hook belongs to.
+	RunHook(IdOf(mobj) == 0 ? IdOf(against) : IdOf(mobj));
+	return (mobj->scale >> 3) + mobj->radius / 2 - (against ? against->scale >> 4 : 0);
+}
+
+boolean K_IsBigger(mobj_t *compare, mobj_t *other)
+{
+	callLog.push_back({EvBigger, IdOf(compare), IdOf(other), 0});
+	if (!compare || P_MobjWasRemoved(compare) || !other || P_MobjWasRemoved(other))
+		return false;
+	return compare->scale > other->scale + mapobjectscale / 4;
+}
+
+boolean G_SameTeam(const player_t *a, const player_t *b)
+{
+	callLog.push_back({EvSameTeam, static_cast<int>(a ? a - rigPlayers.data() : -1), static_cast<int>(b ? b - rigPlayers.data() : -1), 0});
+	return a && b && a->team != 0 && a->team == b->team;
+}
+
+UINT8 K_EggboxStealth(fixed_t x, fixed_t y)
+{
+	callLog.push_back({EvEggbox, x, y, 0});
+	return static_cast<UINT8>(((x >> FRACBITS) * 7 + (y >> FRACBITS) * 13 + difficultySalt) & 63);
+}
+
+// A control caches a ring test from the first ring it sees.
+static int staleRing = -1;
+
+// Upstream's, frozen, and the production search with the filter.
+namespace upstream
+{
+@@WALK@@
+@@REFERENCE@@
+}
+namespace production
+{
+@@PRODUCTION@@
+}
+@@MUTANTS@@
+
+struct Outcome
+{
+	std::vector<int> returns;
+	std::vector<Event> events;
+	std::vector<ThingState> things;
+	std::vector<PlayerState> players;
+	INT64 gotoX[2], gotoY[2], avoidX[2], avoidY[2];
+	UINT32 gotoObjs[2], avoidObjs[2];
+	int botmo;
+	tic_t mapreset;
+	unsigned entered;
+	bool operator==(const Outcome &o) const
+	{
+		return returns == o.returns && events == o.events && things == o.things && players == o.players
+			&& !std::memcmp(gotoX, o.gotoX, sizeof gotoX) && !std::memcmp(gotoY, o.gotoY, sizeof gotoY)
+			&& !std::memcmp(avoidX, o.avoidX, sizeof avoidX) && !std::memcmp(avoidY, o.avoidY, sizeof avoidY)
+			&& !std::memcmp(gotoObjs, o.gotoObjs, sizeof gotoObjs) && !std::memcmp(avoidObjs, o.avoidObjs, sizeof avoidObjs)
+			&& botmo == o.botmo && mapreset == o.mapreset;
+	}
+};
+
+using Walk = boolean (*)(INT32, INT32);
+
+template <class Search>
+static void Prepare(Search &s, const Scene &scene)
+{
+	s = {};
+	s.botmo = scene.botmo < 0 ? nullptr : &things[static_cast<size_t>(scene.botmo)];
+	s.angle = scene.angle;
+	s.distancetocheck = scene.distancetocheck;
+}
+
+template <class Search>
+static void Capture(const Search &s, Outcome &out)
+{
+	for (int i = 0; i < 2; ++i)
+	{
+		out.gotoX[i] = s.gotoAvgX[i];
+		out.gotoY[i] = s.gotoAvgY[i];
+		out.avoidX[i] = s.avoidAvgX[i];
+		out.avoidY[i] = s.avoidAvgY[i];
+		out.gotoObjs[i] = s.gotoObjs[i];
+		out.avoidObjs[i] = s.avoidObjs[i];
+	}
+	out.botmo = IdOf(s.botmo);
+}
+
+static boolean UpstreamWalk(INT32 x, INT32 y)
+{
+	return upstream::P_BlockThingsIterator(x, y, upstream::K_FindObjectsForNudging);
+}
+
+struct Variant
+{
+	const char *name;
+	Walk walk;
+	bool upstreamSearch; // which g_nudgeSearch the walk reads
+};
+
+static Outcome Run(const Scene &scene, const Variant &variant)
+{
+	specs = scene.things;
+	things.assign(specs.size(), mobj_t{});
+	rigPlayers = scene.players;
+	fired.assign(specs.size(), false);
+	mapobjectscale = scene.objectscale;
+	mapreset = scene.mapreset;
+	difficultySalt = scene.difficulty;
+	staleRing = -1;
+	callLog.clear();
+	entered = 0;
+	for (size_t i = 0; i < specs.size(); ++i)
+	{
+		const ThingSpec &s = specs[i];
+		mobj_t &m = things[i];
+		m.type = static_cast<mobjtype_t>(s.type);
+		m.flags = s.flags;
+		m.health = s.health;
+		m.extravalue1 = s.extravalue1;
+		m.extravalue2 = s.extravalue2;
+		m.x = s.x;
+		m.y = s.y;
+		m.radius = s.radius;
+		m.scale = s.scale;
+		m.thinker.function.acp1 = s.removed ? nullptr : Alive;
+		m.player = s.player < 0 ? nullptr : &rigPlayers[static_cast<size_t>(s.player)];
+		m.target = s.target < 0 ? nullptr : &things[static_cast<size_t>(s.target)];
+		m.bnext = s.next < 0 ? nullptr : &things[static_cast<size_t>(s.next)];
+	}
+	for (size_t c = 0; c < static_cast<size_t>(Width * Height); ++c)
+		links[c] = scene.heads[c] < 0 ? nullptr : &things[static_cast<size_t>(scene.heads[c])];
+	if (variant.upstreamSearch)
+		Prepare(upstream::g_nudgeSearch, scene);
+	else
+		Prepare(production::g_nudgeSearch, scene);
+
+	Outcome out{};
+	for (const auto &cell : scene.cells)
+		out.returns.push_back(variant.walk(cell[0], cell[1]));
+	if (variant.upstreamSearch)
+		Capture(upstream::g_nudgeSearch, out);
+	else
+		Capture(production::g_nudgeSearch, out);
+	out.events = callLog;
+	for (size_t i = 0; i < things.size(); ++i)
+	{
+		const mobj_t &m = things[i];
+		out.things.push_back({m.x, m.y, m.radius, m.scale, m.health, m.extravalue1, m.flags, static_cast<int>(m.type),
+			IdOf(m.bnext), m.thinker.references, IdOf(m.target), static_cast<bool>(P_MobjWasRemoved(&m))});
+	}
+	for (const player_t &p : rigPlayers)
+		out.players.push_back({p.rings, p.pickuprings, p.itemtype, p.pflags, p.stunned});
+	out.mapreset = mapreset;
+	out.entered = entered;
+	return out;
+}
+
+static std::mt19937 rng(20261205);
+
+static const int Named[] = {
+	MT_BANANA, MT_BANANA_SHIELD, MT_EGGMANITEM_SHIELD, MT_ORBINAUT, MT_ORBINAUT_SHIELD, MT_JAWZ, MT_JAWZ_SHIELD, MT_SSMINE,
+	MT_SSMINE_SHIELD, MT_LANDMINE, MT_DROPTARGET, MT_DROPTARGET_SHIELD, MT_BALLHOG, MT_SPB, MT_BUBBLESHIELDTRAP, MT_DUELBOMB,
+	MT_GACHABOM, MT_SPECIALSTAGEBOMB, MT_SHRINK_GUN, MT_RANDOMITEM, MT_EGGMANITEM, MT_FLOATINGITEM, MT_RING, MT_FLINGRING,
+	MT_PLAYER, MT_BOTHINT, MT_RINGSHOOTER,
+};
+static constexpr UINT32 DodgeFlags = MF_SOLID | MF_ENEMY | MF_BOSS | MF_PAIN | MF_MISSILE;
+
+static fixed_t Abs(fixed_t v) { return v < 0 ? static_cast<fixed_t>(0u - static_cast<UINT32>(v)) : v; }
+static int Pick(int bound) { return static_cast<int>(rng() % static_cast<unsigned>(bound)); }
+
+static fixed_t Coordinate(bool extreme)
+{
+	if (extreme && Pick(2))
+	{
+		static const fixed_t edges[] = {INT32_MIN, INT32_MIN + 1, INT32_MAX, INT32_MAX - 1, 0, -1, 1};
+		return edges[Pick(7)];
+	}
+	return (Pick(2400) - 1200) * (FRACUNIT / 4);
+}
+
+static player_t RandomPlayer()
+{
+	player_t p{};
+	p.rings = static_cast<INT16>(Pick(5) == 0 ? Pick(40) - 5 : Pick(4));
+	p.pickuprings = static_cast<UINT8>(Pick(4) == 0 ? Pick(30) : 0);
+	static const SINT8 itemtypes[] = {KITEM_NONE, KITEM_LIGHTNINGSHIELD, KITEM_BUBBLESHIELD, KITEM_FLAMESHIELD, KITEM_SNEAKER, KITEM_GARDENTOP};
+	p.itemtype = itemtypes[Pick(6)];
+	p.itemamount = static_cast<UINT8>(Pick(3) == 0);
+	p.pflags = (Pick(8) == 0 ? PF_RINGLOCK : 0) | (Pick(10) == 0 ? PF_ELIMINATED : 0);
+	p.stunned = static_cast<UINT16>(Pick(8) == 0);
+	p.exiting = Pick(15) == 0;
+	p.cangrabitems = Pick(8) != 0;
+	p.instaWhipCharge = static_cast<UINT8>(Pick(12) == 0);
+	p.itemRoulette.reserved = Pick(15) == 0;
+	p.itemRoulette.active = Pick(10) == 0;
+	p.ringboxdelay = static_cast<UINT8>(Pick(12) == 0);
+	p.stealingtimer = static_cast<SINT8>(Pick(15) == 0);
+	p.rocketsneakertimer = static_cast<UINT16>(Pick(15) == 0);
+	p.eggmanexplode = static_cast<UINT8>(Pick(15) == 0);
+	p.itemflags = static_cast<UINT8>((Pick(6) == 0 ? IF_ITEMOUT : 0) | (Pick(10) == 0 ? IF_EGGMANOUT : 0));
+	p.invincibilitytimer = static_cast<UINT16>(Pick(6) == 0);
+	p.hyudorotimer = static_cast<UINT16>(Pick(10) == 0);
+	p.spectator = Pick(12) == 0;
+	p.team = static_cast<UINT8>(Pick(3));
+	p.kartweight = static_cast<UINT8>(1 + Pick(9));
+	p.botvars.difficulty = static_cast<UINT8>(Pick(10));
+	return p;
+}
+
+static ThingSpec RandomThing(const Scene &scene, bool extreme)
+{
+	ThingSpec t;
+	switch (Pick(6))
+	{
+		case 0:
+			t.type = MT_PLAYER;
+			break;
+		case 1:
+			t.type = Named[Pick(sizeof Named / sizeof *Named)];
+			break;
+		case 2:
+			t.type = Pick(NUMMOBJTYPES);
+			break;
+		case 3:
+			t.type = Pick(2) ? MT_RING : MT_FLINGRING;
+			break;
+		case 4:
+			t.type = static_cast<int>(Pick(3) == 0 ? MT_WAYPOINT : MT_GHOST);
+			break;
+		default:
+			t.type = Named[Pick(sizeof Named / sizeof *Named)];
+			break;
+	}
+	t.flags = Pick(3) == 0 ? 0 : Pick(2) ? DodgeFlags & (1u << Pick(32)) : static_cast<UINT32>(rng());
+	if (Pick(4) == 0)
+		t.flags |= DodgeFlags & static_cast<UINT32>(rng());
+	t.health = Pick(8) == 0 ? Pick(3) - 2 : 1 + Pick(4);
+	t.extravalue1 = Pick(3) == 0 ? Pick(4) : 0;
+	t.extravalue2 = Pick(4) == 0 ? Pick(5) : 0;
+	t.removed = Pick(10) == 0;
+	t.scale = Pick(3) == 0 ? static_cast<fixed_t>(rng() % (4 * FRACUNIT)) : FRACUNIT;
+	t.radius = Pick(8) == 0 ? static_cast<fixed_t>(rng()) : (Pick(48) * (FRACUNIT / 2));
+	// Near the bot most of the time, so the distance test passes about as often as it fails.
+	const fixed_t bx = scene.things[0].x, by = scene.things[0].y;
+	if (Pick(10) == 0 && !extreme)
+	{
+		t.x = Coordinate(false);
+		t.y = Coordinate(false);
+	}
+	else if (extreme && Pick(3) == 0)
+	{
+		t.x = Coordinate(true);
+		t.y = Coordinate(true);
+	}
+	else
+	{
+		t.x = bx + (Pick(641) - 320) * FRACUNIT;
+		t.y = by + (Pick(641) - 320) * FRACUNIT;
+	}
+	t.hook = Pick(6) == 0 ? 1 + Pick(15) : 0;
+	t.hookArg = Pick(64);
+	return t;
+}
+
+static Scene RandomScene(bool extreme)
+{
+	Scene s;
+	const size_t count = 2 + static_cast<size_t>(Pick(Pick(5) == 0 ? 40 : 14));
+	ThingSpec bot;
+	bot.type = MT_PLAYER;
+	bot.player = 0;
+	bot.x = Coordinate(false);
+	bot.y = Coordinate(false);
+	bot.radius = 16 * FRACUNIT;
+	bot.scale = Pick(3) == 0 ? static_cast<fixed_t>(rng() % (3 * FRACUNIT)) : FRACUNIT;
+	s.things.push_back(bot);
+	s.players.push_back(RandomPlayer());
+	for (size_t i = 1; i < count; ++i)
+	{
+		ThingSpec t = RandomThing(s, extreme);
+		if (t.type == MT_PLAYER || Pick(8) == 0)
+		{
+			t.player = static_cast<int>(s.players.size());
+			s.players.push_back(RandomPlayer());
+			if (Pick(3) == 0)
+				t.player = -1;
+		}
+		if (t.type == MT_SHRINK_GUN || Pick(10) == 0)
+			t.target = Pick(2) ? 0 : Pick(static_cast<int>(count));
+		s.things.push_back(t);
+	}
+	switch (Pick(25))
+	{
+		case 0:
+			s.botmo = -1;
+			break;
+		case 1:
+			s.things[0].removed = true;
+			break;
+		case 2:
+			s.things[0].player = -1;
+			break;
+		default:
+			break;
+	}
+	s.heads.fill(-1);
+	std::array<int, Width * Height> tails;
+	tails.fill(-1);
+	for (size_t i = 0; i < count; ++i)
+	{
+		if (Pick(30) == 0)
+			continue; // in no cell
+		const size_t cell = static_cast<size_t>(Pick(Pick(3) == 0 ? 2 : Width * Height));
+		if (s.heads[cell] < 0)
+			s.heads[cell] = static_cast<int>(i);
+		else
+			s.things[static_cast<size_t>(tails[cell])].next = static_cast<int>(i);
+		tails[cell] = static_cast<int>(i);
+	}
+	s.angle = static_cast<angle_t>(rng());
+	static const fixed_t distances[] = {0, FRACUNIT, 1000 * FRACUNIT, 30000 * FRACUNIT, INT32_MAX, -1, INT32_MIN};
+	s.distancetocheck = Pick(3) == 0 ? distances[Pick(7)] : FixedMul((Pick(500) + 1) * FRACUNIT, (Pick(500) + 1) * FRACUNIT);
+	static const fixed_t scales[] = {FRACUNIT, FRACUNIT, FRACUNIT, FRACUNIT / 2, 2 * FRACUNIT, 1, FRACUNIT * 3 / 4};
+	s.objectscale = scales[Pick(7)];
+	s.mapreset = Pick(20) == 0 ? 1 : 0;
+	s.difficulty = Pick(64);
+	if (Pick(3) == 0)
+	{
+		// A distance the test is exactly at, or one either side of: the callback's own formula, on wrapped coordinates.
+		const ThingSpec &t = s.things[static_cast<size_t>(1 + Pick(static_cast<int>(count) - 1))];
+		const fixed_t xDelta = Abs(static_cast<fixed_t>(static_cast<UINT32>(s.things[0].x) - static_cast<UINT32>(t.x)));
+		const fixed_t yDelta = Abs(static_cast<fixed_t>(static_cast<UINT32>(s.things[0].y) - static_cast<UINT32>(t.y)));
+		s.distancetocheck = static_cast<fixed_t>(static_cast<UINT32>(FixedMul(xDelta, xDelta)) + static_cast<UINT32>(FixedMul(yDelta, yDelta))
+			- static_cast<UINT32>(FixedMul(t.radius, t.radius)) + static_cast<UINT32>(Pick(3) - 1));
+	}
+	const size_t visits = 1 + static_cast<size_t>(Pick(Pick(4) == 0 ? 20 : 7));
+	for (size_t i = 0; i < visits; ++i)
+		s.cells.push_back({static_cast<INT32>(Pick(Width + 2)) - 1, static_cast<INT32>(Pick(Height + 2)) - 1});
+	if (Pick(10) == 0)
+		s.cells.push_back({INT32_MIN, 0}), s.cells.push_back({0, INT32_MAX});
+	return s;
+}
+
+// A chain of rings and players in one cell, in front of the bot, where a player's call can run a hook that changes what the
+// rings after it (and before it) test: the case a test computed once, ahead of the walk, would get wrong.
+static Scene ChainScene()
+{
+	Scene s = RandomScene(false);
+	player_t &bp = s.players[0];
+	if (Pick(4))
+	{
+		bp.pflags = 0;
+		bp.stunned = 0;
+		bp.exiting = 0;
+		bp.itemRoulette.reserved = bp.itemRoulette.active = 0;
+		bp.cangrabitems = 1;
+		bp.itemamount = 0;
+		bp.instaWhipCharge = 0;
+		bp.ringboxdelay = 0;
+		bp.itemflags = 0;
+		bp.spectator = false;
+		bp.hyudorotimer = 0;
+	}
+	const player_t botPlayer = bp; // not a reference: the vector grows below
+	s.botmo = 0;
+	s.things[0].removed = false;
+	s.things[0].player = 0;
+	s.things.resize(1);
+	s.players.resize(1);
+	s.mapreset = 0;
+	const angle_t facing = static_cast<angle_t>(rng());
+	s.angle = facing;
+	s.distancetocheck = FixedMul(400 * FRACUNIT, 400 * FRACUNIT);
+	const size_t count = 3 + static_cast<size_t>(Pick(6));
+	for (size_t i = 1; i <= count; ++i)
+	{
+		ThingSpec t;
+		if (Pick(3) == 0)
+		{
+			t = RandomThing(s, false);
+			t.hook = 0;
+		}
+		else
+		{
+			// A ring or a player the bot has no reason to steer by: its player is the bot's, so each of the callback's tests of the
+			// two (invincibility, shields, held items, rings) agrees, and the call reaches the weight.
+			t.type = Pick(3) ? (Pick(2) ? MT_RING : MT_FLINGRING) : MT_PLAYER;
+			t.health = 1;
+			t.radius = 8 * FRACUNIT;
+			t.scale = s.things[0].scale;
+			t.extravalue1 = Pick(5) == 0;
+			t.hook = t.type == MT_PLAYER && Pick(3) ? 1 + Pick(15) : 0;
+			t.hookArg = Pick(64);
+			const fixed_t distance = (20 + Pick(250)) * FRACUNIT;
+			const unsigned fine = static_cast<unsigned>(facing + static_cast<angle_t>((Pick(41) - 20) * static_cast<int>(ANGLE_45 / 45))) >> ANGLETOFINESHIFT;
+			t.x = s.things[0].x + FixedMul(distance, FINECOSINE(fine));
+			t.y = s.things[0].y + FixedMul(distance, FINESINE(fine));
+			if (t.type == MT_PLAYER)
+			{
+				t.player = static_cast<int>(s.players.size());
+				s.players.push_back(botPlayer);
+				s.players.back().team = static_cast<UINT8>(Pick(3));
+			}
+		}
+		s.things.push_back(t);
+	}
+	s.heads.fill(-1);
+	s.heads[0] = 1;
+	for (size_t i = 1; i <= count; ++i)
+		s.things[i].next = i < count ? static_cast<int>(i + 1) : -1;
+	s.things[0].next = -1;
+	s.cells.assign(1, {0, 0});
+	if (Pick(4) == 0)
+		s.cells.push_back({0, 0});
+	return s;
+}
+
+// One thing of one type with one set of flags, near the bot, with every pickup open to it and the bot facing it: the sweep
+// over every type the game has, so no type depends on the random scenes happening to draw it.
+static Scene SweepScene(int type, UINT32 flags, int variant)
+{
+	Scene s;
+	ThingSpec bot;
+	bot.type = MT_PLAYER;
+	bot.player = 0;
+	bot.radius = 16 * FRACUNIT;
+	s.things.push_back(bot);
+	player_t p{};
+	p.cangrabitems = 1;
+	p.kartweight = 5;
+	p.botvars.difficulty = static_cast<UINT8>(variant % 10);
+	if (variant & 1)
+		p.rings = 25;
+	if (variant & 2)
+		p.pflags = PF_RINGLOCK;
+	s.players.push_back(p);
+	ThingSpec t;
+	t.type = type;
+	t.flags = flags;
+	t.x = 100 * FRACUNIT;
+	t.y = (variant & 4) ? 20 * FRACUNIT : 0;
+	t.radius = 8 * FRACUNIT;
+	t.extravalue1 = (variant & 8) ? 1 : 0;
+	t.extravalue2 = variant % 3;
+	if (type == MT_PLAYER)
+	{
+		t.player = 1;
+		s.players.push_back(p);
+	}
+	s.things.push_back(t);
+	s.heads.fill(-1);
+	s.heads[0] = 0;
+	s.things[0].next = 1;
+	s.angle = (variant & 16) ? ANGLE_180 : 0;
+	s.distancetocheck = FixedMul(200 * FRACUNIT, 200 * FRACUNIT);
+	s.cells.push_back({0, 0});
+	return s;
+}
+
+@@VARIANTS@@
+
+int main()
+{
+	const Variant reference{"upstream", UpstreamWalk, true};
+	const Variant production{"production", production::K_NudgeBlockThingsIterator, false};
+	const size_t controlCount = sizeof controls / sizeof *controls;
+	std::vector<unsigned> detected(controlCount, 0);
+	constexpr unsigned Enough = 12;
+
+	unsigned scenes = 0, ignoredThings = 0, calledUpstream = 0, calledProduction = 0, attacks = 0, dodges = 0, hooksFired = 0;
+	auto check = [&](const Scene &scene, const char *kind, unsigned index, bool withControls)
+	{
+		const Outcome expected = Run(scene, reference);
+		const Outcome actual = Run(scene, production);
+		if (!(actual == expected))
+		{
+			std::fprintf(stderr, "%s %u: the production search disagrees with frozen upstream (returns equal=%d, events equal=%d "
+				"(%zu vs %zu), things equal=%d, players equal=%d, sums equal=%d).\n", kind, index, actual.returns == expected.returns,
+				actual.events == expected.events, actual.events.size(), expected.events.size(), actual.things == expected.things,
+				actual.players == expected.players, !std::memcmp(actual.gotoObjs, expected.gotoObjs, sizeof actual.gotoObjs));
+			std::abort();
+		}
+		for (const ThingState &t : actual.things)
+			assert(t.references >= 0);
+		++scenes;
+		calledUpstream += expected.entered;
+		calledProduction += actual.entered;
+		attacks += expected.gotoObjs[0] + expected.gotoObjs[1];
+		dodges += expected.avoidObjs[0] + expected.avoidObjs[1];
+		for (const Event &e : expected.events)
+			hooksFired += e.kind == EvHook;
+		ignoredThings += expected.entered - actual.entered;
+		for (size_t c = 0; withControls && c < controlCount; ++c)
+			if (detected[c] < Enough) // a control that has already failed enough scenes is not run again, to keep the test short
+				detected[c] += !(Run(scene, {controls[c].name, controls[c].walk, false}) == expected);
+	};
+
+	// Every type the game has, with and without each flag the default case tests, in every variant of the bot's state.
+	static const UINT32 flagSets[] = {0, MF_SOLID, MF_ENEMY, MF_BOSS, MF_PAIN, MF_MISSILE, DodgeFlags, ~DodgeFlags, ~0u};
+	unsigned index = 0;
+	for (int type = 0; type < NUMMOBJTYPES; ++type)
+		for (UINT32 flags : flagSets)
+			for (int variant = 0; variant < 32; variant += (type == MT_RING || type == MT_FLINGRING || type == MT_PLAYER) ? 1 : 7)
+				check(SweepScene(type, flags, variant), "Sweep", index++, false);
+
+	constexpr unsigned Cases = 30000;
+	for (unsigned i = 0; i < Cases; ++i)
+		check(RandomScene(i % 5 == 0), "Scene", i, true);
+	for (unsigned i = 0; i < Cases / 2; ++i)
+		check(ChainScene(), "Chain", i, true);
+
+	for (size_t c = 0; c < controlCount; ++c)
+	{
+		if (!detected[c])
+		{
+			std::fprintf(stderr, "Negative control not detected: %s.\n", controls[c].name);
+			std::abort();
+		}
+		std::printf("Control (%s): comparison failed on %u scenes (it is not run after %u).\n", controls[c].name, detected[c], Enough);
+	}
+	assert(ignoredThings > 0 && calledProduction > 0 && attacks > 0 && dodges > 0 && hooksFired > 0);
+	std::printf("%u scenes. Upstream's callback ran %u times; the production search ran it %u times and ignored the other %u things; "
+		"%u attacks and %u dodges added, and %u script hooks fired, all identical in calls, order, results, and references.\n",
+		scenes, calledUpstream, calledProduction, ignoredThings, attacks, dodges, hooksFired);
+}

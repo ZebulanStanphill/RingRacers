@@ -235,6 +235,147 @@ def generate_waypoint_best(engine, templates, output):
     }, output / "waypoint_best.cpp")
 
 
+def generate_nudge_search(engine, templates, output):
+    """The bots' nudge search against frozen upstream, with one negative control per piece of the argument."""
+    search = Source(engine / "src/k_botsearch.cpp")
+    fixtures = templates.parent / "fixtures"
+    baseline_text = (fixtures / "nudge-search-baseline.inc").read_text(encoding="utf-8")
+    baseline = Source(fixtures / "nudge-search-baseline.inc")
+    start = "// [ZE]: P_BlockThingsIterator(x, y, K_FindObjectsForNudging), without"
+    stop = "/*--------------------------------------------------\n\tvoid K_NudgePredictionTowardsObjects("
+    base = search.section("static struct nudgeSearch_s", start)
+    walk = search.section(start, stop)
+    ignore = search.function("K_NudgeIgnoresThing")
+    block = search.function("K_NudgeBlockThingsIterator")
+
+    # The search's own call: the filtering walk, and no other way into the callback.
+    nudge = search.function("K_NudgePredictionTowardsObjects")
+    if (nudge.count("K_NudgeBlockThingsIterator(bx, by)") != 1 or "P_BlockThingsIterator" in blank_syntax(nudge)
+            or "K_FindObjectsForNudging" in blank_syntax(nudge)):
+        raise ValueError("K_NudgePredictionTowardsObjects must walk the blockmap only with K_NudgeBlockThingsIterator")
+
+    # What the callback and its helpers are, relative to upstream's: only the three pieces the filter shares, so every
+    # other line of upstream runs unchanged. Comments that start [ZE] are the fork's.
+    def normalized(text):
+        text = re.sub(r"^#line .*\n", "", text, flags=re.MULTILINE)
+        text = re.sub(r"^[ \t]*// \[ZE\].*\n", "", text, flags=re.MULTILINE)
+        text = re.sub(r"[ \t]*// \[ZE\].*$", "", text, flags=re.MULTILINE)
+        return "\n".join(line.rstrip() for line in text.strip().split("\n"))
+
+    shared = {
+        "\tconst fixed_t xDelta = abs(g_nudgeSearch.botmo->x - thing->x);\n"
+        "\tconst fixed_t yDelta = abs(g_nudgeSearch.botmo->y - thing->y);\n"
+        "\tconst fixed_t fullDist = (FixedMul(xDelta, xDelta) + FixedMul(yDelta, yDelta)) - FixedMul(thing->radius, thing->radius);\n":
+            "\tconst fixed_t fullDist = K_NudgeFullDist(thing);\n",
+        "\t\t\tif ((RINGTOTAL(g_nudgeSearch.botmo->player) < 20\n"
+        "\t\t\t\t&& P_CanPickupItem(g_nudgeSearch.botmo->player, PICKUP_RINGORSPHERE))\n"
+        "\t\t\t\t&& !thing->extravalue1\n"
+        "\t\t\t\t&& (g_nudgeSearch.botmo->player->itemtype != KITEM_LIGHTNINGSHIELD))\n":
+            "\t\t\tif (K_NudgeWantsRing(g_nudgeSearch.botmo->player, thing))\n",
+        "\t\t\tif (thing->flags & (MF_SOLID|MF_ENEMY|MF_BOSS|MF_PAIN|MF_MISSILE))\n":
+            "\t\t\tif (thing->flags & K_NUDGE_DODGE_FLAGS)\n",
+    }
+    frozen_callback = baseline.function("K_FindObjectsForNudging")
+    for old, new in shared.items():
+        if frozen_callback.count(old) != 1:
+            raise ValueError("Could not find upstream's callback code the filter shares: " + old)
+        frozen_callback = frozen_callback.replace(old, new)
+    if normalized(frozen_callback) != normalized(search.function("K_FindObjectsForNudging")):
+        raise ValueError("K_FindObjectsForNudging differs from upstream's by more than the three shared pieces")
+    for name in ("K_AddAttackObject", "K_AddDodgeObject", "K_PlayerAttackSteer"):
+        if normalized(baseline.function(name)) != normalized(search.function(name)):
+            raise ValueError(f"{name} differs from upstream's")
+    helper = search.function("K_NudgeFullDist")
+    for line in ("const fixed_t xDelta = abs(g_nudgeSearch.botmo->x - thing->x);",
+                 "const fixed_t yDelta = abs(g_nudgeSearch.botmo->y - thing->y);",
+                 "return (FixedMul(xDelta, xDelta) + FixedMul(yDelta, yDelta)) - FixedMul(thing->radius, thing->radius);"):
+        if helper.count(line) != 1:
+            raise ValueError("K_NudgeFullDist is not upstream's distance: " + line)
+
+    # The filter lists every case the callback has, and only those.
+    labels = lambda text: re.findall(r"\bcase (MT_\w+):", blank_syntax(text))
+    callback_labels = labels(search.function("K_FindObjectsForNudging"))
+    filter_labels = labels(ignore)
+    if sorted(callback_labels) != sorted(filter_labels) or len(set(filter_labels)) != len(filter_labels):
+        raise ValueError("K_NudgeIgnoresThing's cases are not the callback's: "
+                         + str(sorted(set(callback_labels) ^ set(filter_labels))))
+    if blank_syntax(ignore).count("default:") != 1:
+        raise ValueError("K_NudgeIgnoresThing must have the callback's one default case")
+
+    ring = "\t\t\tif (!K_NudgeWantsRing(botmo->player, thing))\n"
+    box = "\t\t\tif (!P_CanPickupItem(botmo->player, PICKUP_ITEMBOX))\n"
+    paper = "\t\t\tif (!P_CanPickupItem(botmo->player, PICKUP_PAPERITEM))\n"
+    flags = "\t\t\tif (!(thing->flags & K_NUDGE_DODGE_FLAGS))\n"
+    distance = "\treturn K_NudgeFullDist(thing) > g_nudgeSearch.distancetocheck;\n"
+    bot_test = "\tif (!botmo || P_MobjWasRemoved(botmo) || !botmo->player)\n\t{\n\t\treturn false;\n\t}\n"
+    dead_test = "\tif (thing->health <= 0 || botmo == thing)\n"
+    stale = ("\t\t\tif (!((staleRing < 0 ? (staleRing = (RINGTOTAL(botmo->player) < 20\n"
+             "\t\t\t\t&& P_CanPickupItem(botmo->player, PICKUP_RINGORSPHERE)\n"
+             "\t\t\t\t&& botmo->player->itemtype != KITEM_LIGHTNINGSHIELD)) : staleRing) && !thing->extravalue1))\n")
+    ignore_controls = {}
+    for label in filter_labels:
+        ignore_controls["NO_CASE_" + label] = (f"\t\tcase {label}:\n", "")
+    for flag in ("MF_SOLID", "MF_ENEMY", "MF_BOSS", "MF_PAIN", "MF_MISSILE"):
+        ignore_controls["FLAG_MISSING_" + flag] = (
+            flags, flags.replace("K_NUDGE_DODGE_FLAGS", f"(K_NUDGE_DODGE_FLAGS & ~{flag})"))
+    ignore_controls.update({
+        "RING_IGNORED_ALWAYS": (ring, "\t\t\tif (true)\n"),
+        "RING_TEST_INVERTED": (ring, ring.replace("!K_NudgeWantsRing", "K_NudgeWantsRing")),
+        "RING_TEST_COMPUTED_ONCE": (ring, stale),
+        "BOX_IGNORED_ALWAYS": (box, "\t\t\tif (true)\n"),
+        "BOX_TEST_INVERTED": (box, box.replace("!P_CanPickupItem", "P_CanPickupItem")),
+        "BOX_USES_PAPER_TEST": (box, box.replace("PICKUP_ITEMBOX", "PICKUP_PAPERITEM")),
+        "PAPER_IGNORED_ALWAYS": (paper, "\t\t\tif (true)\n"),
+        "PAPER_USES_BOX_TEST": (paper, paper.replace("PICKUP_PAPERITEM", "PICKUP_ITEMBOX")),
+        "DISTANCE_AT_LIMIT": (distance, distance.replace("> g_nudgeSearch", ">= g_nudgeSearch")),
+        "DISTANCE_ONE_SHORT": (distance, distance.replace("> g_nudgeSearch.distancetocheck", "> g_nudgeSearch.distancetocheck - 1")),
+        "DEAD_AT_ONE_HEALTH": (dead_test, dead_test.replace("health <= 0", "health <= 1")),
+        "GONE_BOT_IGNORES": (bot_test, bot_test.replace("return false;", "return true;")),
+    })
+    block_controls = {
+        "REMOVED_NEXT_UNTESTED": (
+            "\t\t\tif (next && P_MobjWasRemoved(next))\n\t\t\t{\n\t\t\t\tP_SetTarget(&bnext, NULL);\n\t\t\t\treturn true;\n\t\t\t}\n\n", ""),
+        "REFERENCE_KEPT_AT_END": (
+            "\tP_SetTarget(&bnext, NULL); // Release what an earlier called thing left held when only ignored things follow it.\n", ""),
+        "REFERENCE_KEPT_ON_REMOVED_NEXT": (
+            "\t\t\t\tP_SetTarget(&bnext, NULL);\n\t\t\t\treturn true;\n\t\t\t}\n\n\t\t\tmobj = next;",
+            "\t\t\t\treturn true;\n\t\t\t}\n\n\t\t\tmobj = next;"),
+        "NO_REFERENCE_BEFORE_CALL": (
+            "\t\tP_SetTarget(&bnext, mobj->bnext); // We want", "\t\tbnext = mobj->bnext; // We want"),
+        "NEXT_READ_AFTER_CALL": ("\t\tmobj = bnext;\n\t}\n", "\t\tmobj = mobj->bnext;\n\t}\n"),
+        "ABORT_SUCCEEDS": ("return false; // failure", "return true; // failure"),
+    }
+    for table, text in ((ignore_controls, ignore), (block_controls, block)):
+        for name, (old, new) in table.items():
+            if text.count(old) != 1 or old == new:
+                raise ValueError(f"Could not inject the nudge search {name} negative control")
+
+    def mutant(name, text_ignore, text_block):
+        # The production names, in a namespace of their own that sees everything else the production text defines.
+        return (f"namespace mut_{name.lower()}\n{{\nusing namespace production;\n{text_ignore}\n{text_block}\n}}\n",
+                f'\t{{"{name}", mut_{name.lower()}::K_NudgeBlockThingsIterator}},')
+
+    mutants = []
+    for name, (old, new) in ignore_controls.items():
+        mutants.append(mutant(name, ignore.replace(old, new), block))
+    for name, (old, new) in block_controls.items():
+        mutants.append(mutant(name, ignore, block.replace(old, new)))
+    render(templates / "nudge_search.cpp.in", {
+        "FIXED_MUL": Source(engine / "src/m_fixed.c").function("FixedMul"),
+        "SLOPE_DIV": Source(engine / "src/tables.c").function("SlopeDiv"),
+        "ANGLE_FIXED": Source(engine / "src/tables.c").function("AngleFixed"),
+        "POINT_TO_ANGLE": Source(engine / "src/r_main.cpp").function("R_PointToAngle2"),
+        "SHIELD": Source(engine / "src/k_kart.c").function("K_GetShieldFromItem"),
+        "CAN_PICKUP": Source(engine / "src/p_inter.c").function("P_CanPickupItem"),
+        "WALK": (fixtures / "thing-walk-baseline.c").read_text(encoding="utf-8"),
+        "REFERENCE": baseline_text,
+        "PRODUCTION": base + walk,
+        "MUTANTS": "\n".join(text for text, _ in mutants),
+        "VARIANTS": ("struct Control\n{\n\tconst char *name;\n\tWalk walk;\n};\nstatic const Control controls[] = {\n"
+                     + "\n".join(entry for _, entry in mutants) + "\n};\n"),
+    }, output / "nudge_search.cpp")
+
+
 HYPOT_GUARD = re.compile(r"if \(x == INT32_MIN \|\| y == INT32_MIN\)\s*return FixedHypotUpstream\(x, y\);")
 
 
@@ -345,6 +486,7 @@ def generate(engine, output):
     generate_waypoint_memo(engine, templates, output)
     generate_waypoint_best(engine, templates, output)
     generate_hypot_multiplier(engine, templates, output)
+    generate_nudge_search(engine, templates, output)
     render(templates / "split_projection.cpp.in", {
         "TRANSFORM": Source(engine / "src/hardware/r_viberant/r_viberant.cpp").function("VibeRant_SetTransform"),
         "FRUSTUM": Source(engine / "src/hardware/hw_clip.c").section("#define RMUL", "// SRB2CB I don't think"),

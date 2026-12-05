@@ -392,6 +392,28 @@ static boolean K_PlayerAttackSteer(mobj_t *thing, boolean friendly_fire, UINT8 s
 	return false;
 }
 
+// [ZE]: Upstream wrote the next three pieces inline in K_FindObjectsForNudging. K_NudgeIgnoresThing (below) asks the
+// same questions, so both use them, and the callback and the filter can't disagree about them.
+// The flags that make the callback's default case dodge a thing.
+#define K_NUDGE_DODGE_FLAGS (MF_SOLID|MF_ENEMY|MF_BOSS|MF_PAIN|MF_MISSILE)
+
+// How far (squared, less the thing's radius) a thing is from the bot, which the callback tests against distancetocheck.
+static inline fixed_t K_NudgeFullDist(const mobj_t *thing)
+{
+	const fixed_t xDelta = abs(g_nudgeSearch.botmo->x - thing->x);
+	const fixed_t yDelta = abs(g_nudgeSearch.botmo->y - thing->y);
+	return (FixedMul(xDelta, xDelta) + FixedMul(yDelta, yDelta)) - FixedMul(thing->radius, thing->radius);
+}
+
+// Whether the bot wants to pick up this ring, not counting the angle.
+static inline boolean K_NudgeWantsRing(player_t *player, const mobj_t *thing)
+{
+	return (RINGTOTAL(player) < 20
+		&& P_CanPickupItem(player, PICKUP_RINGORSPHERE))
+		&& !thing->extravalue1
+		&& (player->itemtype != KITEM_LIGHTNINGSHIELD);
+}
+
 /*--------------------------------------------------
 	static BlockItReturn_t K_FindObjectsForNudging(mobj_t *thing)
 
@@ -427,9 +449,8 @@ static BlockItReturn_t K_FindObjectsForNudging(mobj_t *thing)
 		return BMIT_CONTINUE;
 	}
 
-	const fixed_t xDelta = abs(g_nudgeSearch.botmo->x - thing->x);
-	const fixed_t yDelta = abs(g_nudgeSearch.botmo->y - thing->y);
-	const fixed_t fullDist = (FixedMul(xDelta, xDelta) + FixedMul(yDelta, yDelta)) - FixedMul(thing->radius, thing->radius);
+	// [ZE]: Were these three lines, now K_NudgeFullDist.
+	const fixed_t fullDist = K_NudgeFullDist(thing);
 
 	if (fullDist > g_nudgeSearch.distancetocheck)
 	{
@@ -541,10 +562,8 @@ static BlockItReturn_t K_FindObjectsForNudging(mobj_t *thing)
 				break;
 			}
 
-			if ((RINGTOTAL(g_nudgeSearch.botmo->player) < 20
-				&& P_CanPickupItem(g_nudgeSearch.botmo->player, PICKUP_RINGORSPHERE))
-				&& !thing->extravalue1
-				&& (g_nudgeSearch.botmo->player->itemtype != KITEM_LIGHTNINGSHIELD))
+			// [ZE]: Was the condition now in K_NudgeWantsRing.
+			if (K_NudgeWantsRing(g_nudgeSearch.botmo->player, thing))
 			{
 				K_AddAttackObject(thing, side, (RINGTOTAL(g_nudgeSearch.botmo->player) < 3) ? 5 : 1);
 			}
@@ -676,7 +695,7 @@ static BlockItReturn_t K_FindObjectsForNudging(mobj_t *thing)
 			}
 			break;
 		default:
-			if (thing->flags & (MF_SOLID|MF_ENEMY|MF_BOSS|MF_PAIN|MF_MISSILE))
+			if (thing->flags & K_NUDGE_DODGE_FLAGS) // [ZE]: Was the list of flags, now K_NUDGE_DODGE_FLAGS.
 			{
 				K_AddDodgeObject(thing, side, 20);
 			}
@@ -684,6 +703,154 @@ static BlockItReturn_t K_FindObjectsForNudging(mobj_t *thing)
 	}
 
 	return BMIT_CONTINUE;
+}
+
+// [ZE]: P_BlockThingsIterator(x, y, K_FindObjectsForNudging), without the call, or the two reference updates around
+// it, for a thing the callback would return BMIT_CONTINUE for at once while writing nothing. Why the result is
+// upstream's:
+// 1. K_NudgeIgnoresThing is a prefix of the callback, read live for every thing at the moment upstream would call
+//    it. Its first test is the callback's own (the bot is gone or has no player: the callback aborts, so the filter
+//    says no and the callback runs). Then the callback's next two tests (the thing is dead, or is the bot). Then
+//    what the thing's type settles without the angle: a type with no case in the callback's switch and none of the
+//    default case's flags, a ring or item the bot can't pick up (the callback's case tests the angle first, then the
+//    same call), and a thing past the distance test add nothing at any angle. All it reads is read-only (fields,
+//    P_CanPickupItem, K_GetShieldFromItem, P_MobjWasRemoved), and all it skips ahead of that is arithmetic with no
+//    side effect (abs, FixedMul, R_PointToAngle2, AngleFixed). So a thing it ignores would have returned
+//    BMIT_CONTINUE and changed nothing.
+// 2. Every other thing gets upstream's sequence: P_SetTarget on bnext (which also releases what the walk still holds
+//    from an earlier called thing), the callback, and upstream's ABORT, STOP, and removed-bnext handling. The
+//    callback can run a script hook (K_GetMobjWeight reaches K_PlayerUsesBotMovement), which can change the bot, its
+//    player, and other things, or remove them, so nothing is computed ahead of the walk: the filter reads the current
+//    state for every thing, as the callback would have. So at every call and every return, each mobj's reference
+//    count is upstream's. They differ only while ignored things are passed over, when no other code runs; nothing
+//    reacts to a count changing in P_SetTarget (PARANOIA builds write debug_time and may print, read only by
+//    P_RemoveThinkerDelayed's PARANOIA log), and a mobj is freed only by the thinker loop, a savegame load, or a
+//    level change, never inside a blockmap walk.
+// 3. Upstream tests bnext (the thing's bnext, held by the P_SetTarget) for removal after every BMIT_CONTINUE. An
+//    ignored thing's bnext can't change (nothing ran), so the same pointer gets the same test.
+// Assumes the callback's switch has the cases the filter's lists name (tests/generate.py compares them), and no
+// other thread writes mobjs.
+static boolean K_NudgeIgnoresThing(mobj_t *thing)
+{
+	mobj_t *const botmo = g_nudgeSearch.botmo;
+
+	if (!botmo || P_MobjWasRemoved(botmo) || !botmo->player)
+	{
+		return false;
+	}
+
+	if (thing->health <= 0 || botmo == thing)
+	{
+		return true;
+	}
+
+	switch (thing->type)
+	{
+		// The types the callback has a case for that the angle decides, or a thing's own state does.
+		case MT_BANANA:
+		case MT_BANANA_SHIELD:
+		case MT_EGGMANITEM_SHIELD:
+		case MT_ORBINAUT:
+		case MT_ORBINAUT_SHIELD:
+		case MT_JAWZ:
+		case MT_JAWZ_SHIELD:
+		case MT_SSMINE:
+		case MT_SSMINE_SHIELD:
+		case MT_LANDMINE:
+		case MT_DROPTARGET:
+		case MT_DROPTARGET_SHIELD:
+		case MT_BALLHOG:
+		case MT_SPB:
+		case MT_BUBBLESHIELDTRAP:
+		case MT_DUELBOMB:
+		case MT_GACHABOM:
+		case MT_SPECIALSTAGEBOMB:
+		case MT_SHRINK_GUN:
+		case MT_PLAYER:
+		case MT_BOTHINT:
+		case MT_RINGSHOOTER:
+			break;
+		// The types whose case does nothing when the bot can't pick them up.
+		case MT_RANDOMITEM:
+		case MT_EGGMANITEM:
+			if (!P_CanPickupItem(botmo->player, PICKUP_ITEMBOX))
+			{
+				return true;
+			}
+			break;
+		case MT_FLOATINGITEM:
+			if (!P_CanPickupItem(botmo->player, PICKUP_PAPERITEM))
+			{
+				return true;
+			}
+			break;
+		case MT_RING:
+		case MT_FLINGRING:
+			if (!K_NudgeWantsRing(botmo->player, thing))
+			{
+				return true;
+			}
+			break;
+		default:
+			if (!(thing->flags & K_NUDGE_DODGE_FLAGS))
+			{
+				return true;
+			}
+			break;
+	}
+
+	return K_NudgeFullDist(thing) > g_nudgeSearch.distancetocheck;
+}
+
+static boolean K_NudgeBlockThingsIterator(INT32 x, INT32 y)
+{
+	mobj_t *mobj, *bnext = NULL;
+
+	if (x < 0 || y < 0 || x >= bmapwidth || y >= bmapheight)
+		return true;
+
+	mobj = blocklinks[y*bmapwidth + x];
+
+	while (mobj)
+	{
+		BlockItReturn_t ret;
+
+		if (K_NudgeIgnoresThing(mobj))
+		{
+			// Ignored: no call and no reference update, so bnext keeps what an earlier called thing set.
+			mobj_t *next = mobj->bnext;
+
+			if (next && P_MobjWasRemoved(next))
+			{
+				P_SetTarget(&bnext, NULL);
+				return true;
+			}
+
+			mobj = next;
+			continue;
+		}
+
+		P_SetTarget(&bnext, mobj->bnext); // We want to note our reference to bnext here incase it is MF_NOTHINK and gets removed!
+		ret = K_FindObjectsForNudging(mobj);
+
+		if (ret == BMIT_ABORT)
+		{
+			P_SetTarget(&bnext, NULL);
+			return false; // failure
+		}
+
+		if ((ret == BMIT_STOP)
+			|| (bnext && P_MobjWasRemoved(bnext))) // func just broke blockmap chain, cannot continue.
+		{
+			P_SetTarget(&bnext, NULL);
+			return true; // success
+		}
+
+		mobj = bnext;
+	}
+
+	P_SetTarget(&bnext, NULL); // Release what an earlier called thing left held when only ignored things follow it.
+	return true;
 }
 
 /*--------------------------------------------------
@@ -756,7 +923,7 @@ void K_NudgePredictionTowardsObjects(botprediction_t *predict, const player_t *p
 	{
 		for (by = yl; by <= yh; by++)
 		{
-			P_BlockThingsIterator(bx, by, K_FindObjectsForNudging);
+			K_NudgeBlockThingsIterator(bx, by); // [ZE]: Was P_BlockThingsIterator(bx, by, K_FindObjectsForNudging).
 		}
 	}
 
