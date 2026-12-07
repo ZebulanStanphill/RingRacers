@@ -3974,18 +3974,51 @@ boolean R_ThingVisible (mobj_t *thing)
 
 boolean R_ThingWithinDist (mobj_t *thing, fixed_t limit_dist)
 {
-	const fixed_t dist = R_PointToDist(thing->x, thing->y);
-
-	if (limit_dist)
+	// [ZE]: Upstream calls R_PointToDist first, then returns false only when limit_dist is not 0, the thing is not
+	// MF_DRAWFROMFARAWAY, and the distance is above limit_dist. The distance is only needed for the last test, so
+	// the early returns skip it when the answer is known from bounds on FixedHypot. R_PointToDist has no side effects, and
+	// its result is a function of thing->x, thing->y, viewx, and viewy alone. The deltas below are the arguments
+	// R_PointToDist2 gives FixedHypot (wrapped to 32 bits, as the signed subtraction in the engine's builds does).
+	//
+	// MF_DRAWFROMFARAWAY: visible from any distance
+	// [ZE]: These two return true whatever the distance, so the distance isn't computed.
+	if (!limit_dist || (thing->flags & MF_DRAWFROMFARAWAY))
 	{
-		// MF_DRAWFROMFARAWAY: visible from any distance
-		if (!(thing->flags & MF_DRAWFROMFARAWAY) && dist > limit_dist)
+		return true;
+	}
+
+	const fixed_t dx = (fixed_t)((UINT32)thing->x - (UINT32)viewx);
+	const fixed_t dy = (fixed_t)((UINT32)thing->y - (UINT32)viewy);
+
+	// FixedHypot takes an abs and swaps, so the larger is hi and the smaller is lo, 0 <= lo <= hi. An argument of
+	// exactly INT32_MIN has no abs here and goes through upstream's call below.
+	if (dx != INT32_MIN && dy != INT32_MIN)
+	{
+		const fixed_t ax = dx < 0 ? -dx : dx;
+		const fixed_t ay = dy < 0 ? -dy : dy;
+		const fixed_t hi = ax > ay ? ax : ay;
+		const fixed_t lo = ax > ay ? ay : ax;
+
+		// [ZE]: Lower bound: FixedHypot(dx, dy) >= hi. With lo == 0 it returns hi. Otherwise it is FixedDiv(hi, d) for a sine d
+		// from finesine[] that is at most 65,536, which is hi / d * 65,536 >= hi, or saturates at INT32_MAX >= hi. So hi
+		// above limit_dist is above it for the hypotenuse too (a negative limit_dist as well, since hi >= 0).
+		if (hi > limit_dist)
 		{
 			return false;
 		}
+		// [ZE]: Upper bound: for hi below 46,340 * 16,384, hi / 16,384 is below every d (all at least 46,340), so FixedDiv does
+		// not saturate and the result is (hi << 16) / d. The 2,049 sines d and slope indexes idx obey
+		// 65,536^2 <= d * (65,536 + idx * 32) (checked in tests/thing_dist_bounds), and idx * 32 <= lo * 65,536 / hi, so
+		// 65,536 * hi <= d * (hi + lo), and the hypotenuse is at most hi + lo (lo == 0: exactly hi). It cannot be above
+		// limit_dist when hi + lo (below 2^31 here) is not.
+		if (hi < (46340 << 14) && (UINT32)hi + (UINT32)lo <= (UINT32)limit_dist)
+		{
+			return true;
+		}
 	}
 
-	return true;
+	// [ZE]: In between, with an INT32_MIN delta, or with a huge hi: upstream's call and comparison.
+	return R_PointToDist(thing->x, thing->y) <= limit_dist;
 }
 
 /* Check if precipitation may be drawn from our current view. */

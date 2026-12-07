@@ -172,6 +172,30 @@ Use the CTest filter under Running to select the cases below by name.
   the high weight 46, the index shifted one bit either way, its mask cut to four bits, and the low byte's top bit
   added) must each be caught.
 
+- **Draw distance bounds:** `thing_dist_bounds` compiles the production `R_ThingWithinDist` (extracted from
+  `r_things.cpp`) next to a frozen copy of upstream's, which computes the distance with `R_PointToDist` first
+  (`fixtures/thing-dist-baseline.c`). `R_PointToDist` and `R_PointToDist2` are the real ones from `r_main.cpp`, and
+  `FixedHypot` is the real production function (with `FixedDiv` and the engine's sine and arctangent tables), counted at every
+  call. An argument of exactly `INT32_MIN` has no defined result in upstream's `FixedHypot` (it indexes `tantoangle[]`
+  outside the table), so the harness gives those calls a pseudo-random result that depends on the arguments alone: both
+  versions make the same call there, so what it returns doesn't matter. The test first checks what the bounds rest on:
+  that the 2,049 divisors lie between 46,340 and 65,536, that `65,536^2 <= d * (65,536 + index * 32)` for every one, that
+  `FixedHypot` at 46,340 << 14 really can return more than `hi + lo` (so the guard is needed), and, for about 4.6 million
+  pairs, that `hi <= FixedHypot(dx, dy)` always and `FixedHypot(dx, dy) <= hi + lo` below that point. Then it compares both
+  functions on about 18 million cases: thing and view coordinates wrapping around `INT32_MAX` and `INT32_MIN`, every pair
+  of boundary offsets (zero, one, `INT32_MIN`, powers of two, the saturation point and its neighbors) with every limit that
+  matters (0, negative, `INT32_MIN`, `INT32_MAX`, and around `hi`, `hi + lo`, and the distance itself) and every set of flags,
+  every slope index with `hi` near the saturation point and near `d * 16,384`, and random offsets at map scale, over the full
+  32 bits, with a chosen slope, around the saturation point, and with an `INT32_MIN` offset. The results must be identical,
+  and where the bounds decide (the limit is 0, the thing has `MF_DRAWFROMFARAWAY`, `hi` is above the limit, or `hi` is below
+  the saturation point and `hi + lo` within the limit, computed apart from the production text in 64 bits) no distance
+  may be computed. Twenty-two generated negative controls (the flag or the zero limit not tested, the wrong flag, the
+  early return always taken, an `INT32_MIN` offset not excluded or only one of the two, the lower bound with `>=` or a limit one
+  higher or answering true or taken on the smaller offset, the upper bound taken on the larger one as `lo`, the saturation
+  guard removed or inclusive or too loose, the sum compared with `<`, without `lo`, or with a quarter of it, the upper
+  bound answering false, the final comparison with `<` or always true, and the distance computed first) must each be caught.
+  The test builds with `-fwrapv`, like the engine, because `R_PointToDist2` subtracts signed coordinates.
+
 - **Texture animation step:** `texture_anim` compiles the production `P_AnimateTextures` (the texture animation part of
   `P_UpdateSpecials`, which divides once per animation) and `anim_t` from `p_spec.c`, and compares the function with a
   frozen copy of the earlier loop (`fixtures/texture-anim-baseline.c`, two divisions per frame). Leveltime, the animation
