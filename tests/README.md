@@ -936,6 +936,17 @@ Use the CTest filter under Running to select the cases below by name.
   another is outstanding or that calls the main thread's table, and a second test
   stage rejects a swapped pair of texture binds, a flipped `TF_BRIGHTMAP` flag, a wrong
   statistic, and a missing call. A failure exits with a message and a nonzero status.
+  The check that no mipmap is both a texture and a brightmap walks the pairs that the
+  names pass recorded, not the polygon array, so `batch_pass` leaves the
+  `TF_BRIGHTMAP` flags of three of every four passes scrambled before the render and
+  requires the same flags and hand-off decisions as the baseline's loop over every polygon.
+  Hand-made passes cover an empty pass, only `PF_NoTexture` polygons, a pair
+  interrupted by them, runs and returning pairs, textures or brightmaps only, one
+  mipmap in both roles of a polygon or in the roles of different polygons, and each of
+  those with a name missing (an upload, which must leave the flags as they were). Six
+  controls (`batch_pass_*_control`) break one piece each (the pairs never reset, the
+  last pair dropped, and the texture or brightmap role left unchecked, uncleared, or
+  unset) and must fail.
   WARP's `batch-pass` scene (`viberant-driver.cpp`) draws a small indexed batch with a
   texture and brightmap through `VibeRant_RunBatches` and the `VibeRant_Batch` calls,
   and requires the pixels of the same calls made one by one, with and without the driver
