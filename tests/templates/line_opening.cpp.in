@@ -1,0 +1,585 @@
+// Checks P_LineOpening's lazy closest point against a frozen copy of upstream's (fixtures/line-opening-baseline.c), which
+// finds it for every two-sided line. The production P_LineOpening, the helpers it reads heights through, P_FoFOpening, and
+// P_MidtextureIsSolid are extracted from p_maputl.c, and the slope getters from p_slopes.c. The floor and ceiling getters
+// that need the level (P_MobjFloorZ and P_MobjCeilingZ), P_ClosestPointOnLine, the midtexture bounds, and the player checks
+// are stand-ins, the same for every version. A stand-in's every call is logged, so both versions must make the same calls
+// with the same arguments in the same order, and P_ClosestPointOnLine's calls are counted.
+#include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <vector>
+#include <unistd.h>
+#include "doomdef.h"
+#include "doomdata.h"
+#include "m_fixed.h"
+#include "r_defs.h"
+#include "r_state.h"
+#include "p_mobj.h"
+#include "p_local.h"
+#include "p_maputl.h"
+#include "p_polyobj.h"
+#include "p_slopes.h"
+
+// A failing check ends the process with a status and no core dump.
+extern "C" void __assert_fail(const char *expr, const char *file, unsigned line, const char *) noexcept
+{
+	std::fflush(stdout);
+	std::fprintf(stderr, "%s:%u: assertion failed: %s\n", file, line, expr);
+	_exit(1);
+}
+void I_Error(const char *, ...) { std::fprintf(stderr, "I_Error\n"); _exit(1); }
+
+tm_t g_tm;
+sector_t *sectors = nullptr;
+
+static void Check(bool ok, const char *what)
+{
+	if (!ok)
+	{
+		std::printf("FAILED: %s\n", what);
+		std::fflush(stdout);
+		_exit(1);
+	}
+}
+
+// What the stand-ins saw, in order. P_ClosestPointOnLine's calls are in closest, everything else in log.
+static std::vector<long long> logEntries;
+static std::vector<long long> closestArgs;
+static unsigned closestCalls;
+static bool playerPasses; // K_TripwirePass's answer, set by the scene
+
+static void LogSector(int kind, const sector_t *sector, fixed_t x, fixed_t y, const line_t *line, fixed_t radius, bool lowest, fixed_t result)
+{
+	logEntries.push_back(kind);
+	logEntries.push_back((long long)(sector - sectors));
+	logEntries.push_back(x);
+	logEntries.push_back(y);
+	logEntries.push_back(line ? 1 : 0);
+	logEntries.push_back(radius);
+	logEntries.push_back(lowest);
+	logEntries.push_back(result);
+}
+
+// Like the production closest-point function, the stand-in reads only the point and the line; it is also a different
+// point from (g_tm.x, g_tm.y), so a height read at the wrong point shows. Plain divisions by constants cannot overflow.
+void P_ClosestPointOnLine(fixed_t x, fixed_t y, const line_t *line, vertex_t *result)
+{
+	++closestCalls;
+	closestArgs.push_back(x);
+	closestArgs.push_back(y);
+	closestArgs.push_back((long long)(intptr_t)line);
+	result->x = x / 2 + line->v1->x / 4 + line->dx / 8;
+	result->y = y / 2 + line->v1->y / 4 + line->dy / 8;
+}
+
+#ifndef _UWP // _UWP builds have FixedMul inline in m_fixed.h
+@@FIXED_MUL@@
+#endif
+
+// The production getters from p_slopes.c.
+@@SLOPES@@
+
+// The same corner choice as the game's, so the object's radius changes the answer (P_LineOpening sets it to 1 to break ties).
+static fixed_t SlopedZ(const mobj_t *mobj, const pslope_t *slope, fixed_t x, fixed_t y, bool lowest)
+{
+	fixed_t testx = slope->d.x < 0 ? mobj->radius : -mobj->radius;
+	fixed_t testy = slope->d.y < 0 ? mobj->radius : -mobj->radius;
+	if ((slope->zdelta > 0) ^ lowest)
+	{
+		testx = -testx;
+		testy = -testy;
+	}
+	return P_GetSlopeZAt(slope, x + testx, y + testy);
+}
+
+fixed_t P_MobjFloorZ(const mobj_t *mobj, const sector_t *sector, const sector_t *, fixed_t x, fixed_t y, const line_t *line, boolean lowest, boolean)
+{
+	assert(mobj != nullptr && sector != nullptr);
+	const fixed_t z = sector->f_slope ? SlopedZ(mobj, sector->f_slope, x, y, lowest) : sector->floorheight;
+	LogSector(1, sector, x, y, line, mobj->radius, lowest, z);
+	return z;
+}
+
+fixed_t P_MobjCeilingZ(const mobj_t *mobj, const sector_t *sector, const sector_t *, fixed_t x, fixed_t y, const line_t *line, boolean lowest, boolean)
+{
+	assert(mobj != nullptr && sector != nullptr);
+	const fixed_t z = sector->c_slope ? SlopedZ(mobj, sector->c_slope, x, y, lowest) : sector->ceilingheight;
+	LogSector(2, sector, x, y, line, mobj->radius, lowest, z);
+	return z;
+}
+
+boolean P_CheckSolidFFloorSurface(mobj_t *mobj, ffloor_t *rover)
+{
+	const bool solid = mobj->player && (rover->fofflags & FOF_SWIMMABLE);
+	logEntries.push_back(3);
+	logEntries.push_back((long long)(rover->secnum));
+	logEntries.push_back(solid);
+	return solid;
+}
+
+fixed_t P_VeryTopOfFOF(ffloor_t *rover)
+{
+	return *rover->t_slope ? (*rover->t_slope)->highz : *rover->topheight;
+}
+
+fixed_t P_VeryBottomOfFOF(ffloor_t *rover)
+{
+	return *rover->b_slope ? (*rover->b_slope)->lowz : *rover->bottomheight;
+}
+
+boolean K_TripwirePass(const player_t *) { return playerPasses; }
+boolean P_IsLineTripWire(const line_t *ld) { return ld->tripwire; }
+
+// A midtexture of the line's first argument's number (0 is none): the bounds go through the same slope getters, at the point
+// asked for, as the game's, so a wrong point changes them.
+boolean P_GetMidtextureTopBottom(line_t *linedef, fixed_t x, fixed_t y, fixed_t *return_top, fixed_t *return_bottom)
+{
+	logEntries.push_back(4);
+	logEntries.push_back(x);
+	logEntries.push_back(y);
+	if (linedef->args[0] == 0)
+		return false;
+	fixed_t top = P_GetSectorCeilingZAt(linedef->frontsector, x, y);
+	fixed_t bottom = P_GetSectorFloorZAt(linedef->frontsector, x, y);
+	if (linedef->backsector)
+	{
+		top = std::min(top, P_GetSectorCeilingZAt(linedef->backsector, x, y));
+		bottom = std::max(bottom, P_GetSectorFloorZAt(linedef->backsector, x, y));
+	}
+	*return_top = top + linedef->args[0] * 1024;
+	*return_bottom = bottom - linedef->args[0] * 512;
+	return true;
+}
+
+// Production P_FoFOpening and P_MidtextureIsSolid.
+@@FOFOPENING@@
+@@MIDTEXTURE@@
+
+// Upstream's P_LineOpening, frozen.
+@@REFERENCE@@
+
+// The production P_LineOpening, and the same text with one piece broken each.
+@@VERSIONS@@
+
+typedef void (*OpeningFn)(line_t *, mobj_t *, opening_t *);
+
+struct Variant
+{
+	const char *name;
+	OpeningFn fn;
+};
+
+static const Variant variants[] = {
+@@VARIANT_LIST@@
+};
+
+// ------------------------------------------------------------------------------------------------------------------------
+
+static std::mt19937_64 rng(20261206);
+static uint32_t roll(uint32_t n) { return (uint32_t)(rng() % n); }
+static bool chance(uint32_t percent) { return roll(100) < percent; }
+
+struct Scene
+{
+	vertex_t v1, v2;
+	polyobj_t poly;
+	sector_t sec[6]; // front, back, and a sector for each of up to four FOFs
+	pslope_t slope[4];
+	ffloor_t rover[4];
+	mobj_t mobj;
+	player_t player;
+	line_t line;
+	bool hasMobj;
+	bool hasPoly;
+};
+
+struct Knobs
+{
+	uint32_t slopes;   // chance (percent) that each sector edge or FOF edge slopes
+	uint32_t fofs;     // chance a sector has FOFs
+	uint32_t mid;      // chance of a solid midtexture
+	uint32_t poly;     // chance the line is a polyobject's
+	uint32_t oneSided;
+	uint32_t noMobj;   // chance of a null mobj, used only on polyobject lines
+	bool sharedSlope;  // front and back like to share one slope
+};
+
+static fixed_t PickHeight()
+{
+	static const fixed_t heights[] = {-128, -64, 0, 32, 64, 96, 128, 192, 256, 320};
+	return heights[roll(sizeof heights / sizeof heights[0])] * FRACUNIT;
+}
+
+static void MakeSlope(pslope_t &s)
+{
+	std::memset(&s, 0, sizeof s);
+	static const fixed_t dirs[][2] = {{65536, 0}, {0, 65536}, {-65536, 0}, {0, -65536}, {46341, 46341}, {-46341, 46341}, {46341, -46341}, {-46341, -46341}};
+	const fixed_t *d = dirs[roll(8)];
+	static const fixed_t deltas[] = {0, 0, 1000, -1000, 16384, -16384, 40000, -40000, 65536};
+	s.d.x = d[0];
+	s.d.y = d[1];
+	s.zdelta = deltas[roll(sizeof deltas / sizeof deltas[0])];
+	s.o.x = (fixed_t)((int)roll(1 << 25) - (1 << 24));
+	s.o.y = (fixed_t)((int)roll(1 << 25) - (1 << 24));
+	s.o.z = PickHeight();
+	s.lowz = s.o.z - 64 * FRACUNIT;
+	s.highz = s.o.z + 64 * FRACUNIT;
+}
+
+static pslope_t *PickSlope(Scene &sc, uint32_t percent)
+{
+	return chance(percent) ? &sc.slope[roll(4)] : nullptr;
+}
+
+static void MakeSector(Scene &sc, sector_t &s, uint32_t slopes)
+{
+	std::memset(&s, 0, sizeof s);
+	s.floorheight = PickHeight();
+	s.ceilingheight = s.floorheight + (fixed_t)(roll(4) * 64 + (chance(25) ? 0 : 64)) * FRACUNIT;
+	s.floorpic = (INT32)roll(50);
+	s.ceilingpic = (INT32)roll(50);
+	s.f_slope = PickSlope(sc, slopes);
+	s.c_slope = PickSlope(sc, slopes);
+}
+
+static void MakeScene(Scene &sc, const Knobs &k)
+{
+	std::memset(&sc.poly, 0, sizeof sc.poly);
+	std::memset(&sc.mobj, 0, sizeof sc.mobj);
+	std::memset(&sc.player, 0, sizeof sc.player);
+	std::memset(&sc.line, 0, sizeof sc.line);
+	std::memset(sc.rover, 0, sizeof sc.rover);
+	for (pslope_t &s : sc.slope)
+		MakeSlope(s);
+	for (int i = 0; i < 2; ++i)
+		MakeSector(sc, sc.sec[i], k.slopes);
+	if (k.sharedSlope && chance(60))
+	{
+		// The front and back edges share one slope, with equal or different flat heights: ties in the openings' heights.
+		sc.sec[1].c_slope = sc.sec[0].c_slope;
+		sc.sec[1].f_slope = sc.sec[0].f_slope;
+		if (chance(50))
+		{
+			sc.sec[1].floorheight = sc.sec[0].floorheight;
+			sc.sec[1].ceilingheight = sc.sec[0].ceilingheight;
+		}
+	}
+	if (chance(10))
+	{
+		// A flat edge at the other's sloped height, or two slopes that cross.
+		sc.sec[1].ceilingheight = sc.sec[0].ceilingheight;
+		sc.sec[1].floorheight = sc.sec[0].floorheight;
+	}
+
+	// FOFs: each sector's list, whose heights and slopes live in the FOF's own sector like in the game.
+	int next = 0;
+	for (int i = 0; i < 2; ++i)
+	{
+		ffloor_t *prev = nullptr;
+		if (chance(k.fofs))
+		{
+			const int n = 1 + (int)roll(2);
+			for (int j = 0; j < n && next < 4; ++j, ++next)
+			{
+				sector_t &fs = sc.sec[2 + next];
+				std::memset(&fs, 0, sizeof fs);
+				fs.floorheight = PickHeight();
+				fs.ceilingheight = fs.floorheight + (fixed_t)(roll(3) * 32 + 32) * FRACUNIT;
+				if (chance(20))
+				{
+					// Equal to the other side's, to make ties between the two sides' FOFs.
+					fs.floorheight = sc.sec[2].floorheight;
+					fs.ceilingheight = sc.sec[2].ceilingheight;
+				}
+				fs.f_slope = PickSlope(sc, k.slopes);
+				fs.c_slope = PickSlope(sc, k.slopes);
+				ffloor_t &r = sc.rover[next];
+				r.topheight = &fs.ceilingheight;
+				r.bottomheight = &fs.floorheight;
+				r.toppic = &fs.ceilingpic;
+				r.bottompic = &fs.floorpic;
+				r.t_slope = &fs.c_slope;
+				r.b_slope = &fs.f_slope;
+				r.secnum = 2 + next;
+				static const unsigned kinds[] = {FOF_BLOCKPLAYER, FOF_BLOCKOTHERS, FOF_BLOCKPLAYER | FOF_BLOCKOTHERS, FOF_SWIMMABLE,
+					FOF_PLATFORM, FOF_REVERSEPLATFORM, FOF_INTANGIBLEFLATS, FOF_BLOCKPLAYER | FOF_PLATFORM};
+				r.fofflags = (ffloortype_e)(kinds[roll(8)] | (chance(92) ? FOF_EXISTS : 0));
+				r.next = nullptr;
+				if (prev)
+					prev->next = &r;
+				else
+					sc.sec[i].ffloors = &r;
+				prev = &r;
+			}
+		}
+	}
+
+	sc.v1.x = (fixed_t)((int)roll(1 << 25) - (1 << 24));
+	sc.v1.y = (fixed_t)((int)roll(1 << 25) - (1 << 24));
+	sc.v2.x = (fixed_t)((int)roll(1 << 25) - (1 << 24));
+	sc.v2.y = (fixed_t)((int)roll(1 << 25) - (1 << 24));
+	sc.line.v1 = &sc.v1;
+	sc.line.v2 = &sc.v2;
+	sc.line.dx = sc.v2.x - sc.v1.x;
+	sc.line.dy = sc.v2.y - sc.v1.y;
+	sc.line.frontsector = &sc.sec[0];
+	sc.line.backsector = &sc.sec[1];
+	sc.line.sidenum[0] = 0;
+	sc.line.sidenum[1] = chance(k.oneSided) ? 0xffff : 1;
+	sc.line.flags = chance(k.mid) ? ML_MIDSOLID : 0;
+	sc.line.tripwire = chance(k.mid / 3);
+	sc.line.args[0] = chance(70) ? (INT32)(1 + roll(8)) : 0;
+	sc.hasPoly = chance(k.poly);
+	if (sc.hasPoly)
+	{
+		static const INT32 flags[] = {POF_TESTHEIGHT, POF_TESTHEIGHT | POF_CLIPPLANES, POF_CLIPPLANES, POF_SOLID, 0, POF_TESTHEIGHT | POF_SOLID};
+		sc.poly.flags = flags[roll(6)];
+		sc.line.polyobj = &sc.poly;
+	}
+	sc.hasMobj = !(sc.hasPoly && chance(k.noMobj));
+
+	sc.mobj.z = PickHeight() + (fixed_t)roll(3) * 8 * FRACUNIT;
+	sc.mobj.height = (fixed_t)(16 + roll(5) * 16) * FRACUNIT;
+	sc.mobj.radius = (fixed_t)(8 + roll(5) * 16) * FRACUNIT;
+	sc.mobj.player = chance(60) ? &sc.player : nullptr;
+	playerPasses = chance(50);
+	g_tm.x = (fixed_t)((int)roll(1 << 25) - (1 << 24));
+	g_tm.y = (fixed_t)((int)roll(1 << 25) - (1 << 24));
+	sectors = sc.sec;
+}
+
+// ------------------------------------------------------------------------------------------------------------------------
+
+struct Outcome
+{
+	opening_t open;
+	std::vector<long long> log;
+	std::vector<long long> closest;
+	unsigned calls;
+	fixed_t radius;
+};
+
+static void Run(OpeningFn fn, Scene &sc, UINT8 fofType, Outcome &out)
+{
+	logEntries.clear();
+	closestArgs.clear();
+	closestCalls = 0;
+	std::memset(&out.open, 0xA5, sizeof out.open);
+	out.open.fofType = fofType;
+	const mobj_t saved = sc.mobj;
+	fn(&sc.line, sc.hasMobj ? &sc.mobj : nullptr, &out.open);
+	out.log = logEntries;
+	out.closest = closestArgs;
+	out.calls = closestCalls;
+	out.radius = sc.mobj.radius;
+	Check(std::memcmp(&saved, &sc.mobj, sizeof saved) == 0, "P_LineOpening leaves the mover as it found it");
+}
+
+static bool SameOpening(const opening_t &a, const opening_t &b)
+{
+	return a.ceiling == b.ceiling && a.floor == b.floor && a.range == b.range && a.lowfloor == b.lowfloor
+		&& a.highceiling == b.highceiling && a.floorslope == b.floorslope && a.ceilingslope == b.ceilingslope
+		&& a.floorrover == b.floorrover && a.ceilingrover == b.ceilingrover && a.ceilingstep == b.ceilingstep
+		&& a.ceilingdrop == b.ceilingdrop && a.floorstep == b.floorstep && a.floordrop == b.floordrop
+		&& a.ceilingpic == b.ceilingpic && a.floorpic == b.floorpic && a.fofType == b.fofType;
+}
+
+static unsigned long long scenes;
+static unsigned long long mismatches;
+static bool stopAtFirst;
+static unsigned long long coverage[16];
+enum { Covered_Flat, Covered_FlatFof, Covered_Sector, Covered_Mid, Covered_Both, Covered_FofRead, Covered_FofUnread, Covered_Poly, Covered_OneSided, Covered_NoMobj, Covered_Int32Min };
+
+static bool HasInt32MinDelta(const line_t &line)
+{
+	return (UINT32)line.v1->x - (UINT32)line.v2->x == 0x80000000u
+		|| (UINT32)line.v1->y - (UINT32)line.v2->y == 0x80000000u;
+}
+
+// Whether a scene needs the closest point, by the rule alone (without running either version).
+// Returns -1 when it depends on which FOF wins, 0 or 1 otherwise.
+static int Expected(Scene &sc)
+{
+	if (sc.line.sidenum[1] == 0xffff)
+		return 0;
+	if (HasInt32MinDelta(sc.line))
+		return 1;
+	if (!sc.hasMobj)
+		return 0;
+	if (sc.line.polyobj)
+		return 0;
+	const sector_t *f = &sc.sec[0], *b = &sc.sec[1];
+	if (f->c_slope || b->c_slope || f->f_slope || b->f_slope)
+		return 1;
+	if (P_MidtextureIsSolid(&sc.line, &sc.mobj) == true)
+		return 1;
+	bool slopedFof = false;
+	for (int i = 0; i < 2; ++i)
+		for (const ffloor_t *r = sc.sec[i].ffloors; r; r = r->next)
+			slopedFof = slopedFof || *r->t_slope || *r->b_slope;
+	return slopedFof ? -1 : 0;
+}
+
+// Compare one scene under one version; a version is wrong if anything differs from the frozen copy.
+static bool CompareScene(const Variant &v, Scene &sc, UINT8 fofType)
+{
+	Outcome expected, got;
+	Run(OriginalLineOpening, sc, fofType, expected);
+	Run(v.fn, sc, fofType, got);
+	++scenes;
+
+	bool ok = SameOpening(expected.open, got.open) && expected.log == got.log && expected.radius == got.radius;
+	// The point goes to the stand-in with the same arguments, at most once.
+	ok = ok && got.calls <= 1 && got.calls <= expected.calls && (got.calls == 0 || got.closest == expected.closest);
+	const int need = Expected(sc);
+	ok = ok && (need < 0 || (int)got.calls == need);
+	// Upstream found the point for every two-sided line.
+	Check(expected.calls == (sc.line.sidenum[1] == 0xffff ? 0u : 1u), "the frozen copy finds the point once for every two-sided line");
+	if (!ok)
+		++mismatches;
+	if (!ok)
+		return false;
+
+	if (&v == &variants[0])
+	{
+		if (sc.line.sidenum[1] == 0xffff)
+			++coverage[Covered_OneSided];
+		else if (HasInt32MinDelta(sc.line))
+			++coverage[Covered_Int32Min];
+		else if (!sc.hasMobj)
+			++coverage[Covered_NoMobj];
+		else if (sc.line.polyobj)
+			++coverage[Covered_Poly];
+		else if (need == 1)
+		{
+			const sector_t *f = &sc.sec[0], *b = &sc.sec[1];
+			const bool sectorSlope = f->c_slope || b->c_slope || f->f_slope || b->f_slope;
+			const bool mid = P_MidtextureIsSolid(&sc.line, &sc.mobj) == true;
+			if (sectorSlope && mid)
+				++coverage[Covered_Both];
+			else if (sectorSlope)
+				++coverage[Covered_Sector];
+			else
+				++coverage[Covered_Mid];
+		}
+		else if (need == 0)
+			++coverage[sc.sec[0].ffloors || sc.sec[1].ffloors ? Covered_FlatFof : Covered_Flat];
+		else
+			++coverage[got.calls ? Covered_FofRead : Covered_FofUnread];
+	}
+	return true;
+}
+
+static bool Done() { return stopAtFirst && mismatches; }
+
+static void RunScenes(const Variant &v)
+{
+	static Scene sc;
+	// Directed: flat lines with and without flat FOFs, every poly and mid combination, and sloped ones, across the three
+	// FOF modes and the object's tie-break radius.
+	const Knobs directed[] = {
+		{0, 0, 0, 0, 0, 0, false},    // flat two-sided lines
+		{0, 100, 0, 0, 0, 0, false},  // flat FOFs
+		{100, 0, 0, 0, 0, 0, true},   // every edge slopes
+		{100, 0, 0, 0, 0, 0, false},
+		{0, 0, 100, 0, 0, 0, false},  // solid midtextures on flat sectors
+		{100, 0, 100, 0, 0, 0, true}, // slopes and midtextures
+		{0, 100, 0, 0, 0, 0, false},
+		{100, 100, 0, 0, 0, 0, true}, // sloped FOFs and sectors
+		{0, 100, 50, 0, 0, 0, false},
+		{40, 100, 20, 0, 0, 0, true},
+		{0, 0, 0, 100, 0, 50, false}, // polyobject lines
+		{100, 100, 100, 100, 0, 50, true},
+		{50, 50, 50, 0, 100, 0, true}, // one-sided lines
+	};
+	for (const Knobs &k : directed)
+		for (int n = 0; n < 4000 && !Done(); ++n)
+			CompareScene(v, (MakeScene(sc, k), sc), (UINT8)(roll(8) == 0 ? 1 + roll(2) : 0));
+
+	// Directed: two-sided lines whose vertex delta wraps to INT32_MIN (32,768 map units on an axis), where upstream's
+	// P_ClosestPointOnLine -> FixedHypot reads tantoangle out of bounds; production must still call P_ClosestPointOnLine.
+	for (int kind = 0; kind < 4 && !Done(); ++kind)
+	{
+		const Knobs k = kind < 2 ? Knobs{0, 0, 0, 0, 0, 0, false}
+		              : kind == 2 ? Knobs{0, 0, 0, 100, 0, 0, false}
+		                          : Knobs{0, 0, 0, 100, 0, 100, false};
+		for (int axis = 0; axis < 2 && !Done(); ++axis)
+		{
+			for (int variant = 0; variant < 2 && !Done(); ++variant)
+			{
+				MakeScene(sc, k);
+				if (kind == 3)
+					sc.hasMobj = false;
+				fixed_t a = variant == 0 ? (fixed_t)(-16384 * FRACUNIT) : (fixed_t)INT32_MIN;
+				fixed_t b = variant == 0 ? (fixed_t)(16384 * FRACUNIT) : 0;
+				if (axis == 0)
+				{
+					sc.line.v1->x = a; sc.line.v2->x = b;
+					sc.line.v1->y = 0; sc.line.v2->y = 0;
+				}
+				else
+				{
+					sc.line.v1->x = 0; sc.line.v2->x = 0;
+					sc.line.v1->y = a; sc.line.v2->y = b;
+				}
+				sc.line.dx = (fixed_t)((UINT32)sc.line.v2->x - (UINT32)sc.line.v1->x);
+				sc.line.dy = (fixed_t)((UINT32)sc.line.v2->y - (UINT32)sc.line.v1->y);
+				CompareScene(v, sc, 0);
+			}
+		}
+	}
+
+	// Slopes that only some edges have, and FOFs with slopes on one side only: the sector and FOF edges one at a time.
+	for (int n = 0; n < 60000 && !Done(); ++n)
+	{
+		Knobs k{(uint32_t)(5 + roll(40)), (uint32_t)roll(101), (uint32_t)roll(40), (uint32_t)roll(25), 5, 40, chance(50)};
+		MakeScene(sc, k);
+		CompareScene(v, sc, (UINT8)(roll(5) == 0 ? 1 + roll(2) : 0));
+	}
+	// Mixed, wide.
+	for (int n = 0; n < 450000 && !Done(); ++n)
+	{
+		Knobs k{(uint32_t)roll(101), (uint32_t)roll(101), (uint32_t)roll(101), (uint32_t)roll(40), (uint32_t)roll(15), (uint32_t)roll(101), chance(50)};
+		MakeScene(sc, k);
+		CompareScene(v, sc, (UINT8)(roll(4) == 0 ? 1 + roll(2) : 0));
+	}
+}
+
+int main()
+{
+	std::printf("P_LineOpening lazy closest point\n");
+	Check(sizeof(fixed_t) == 4, "fixed_t is 32 bits");
+
+	scenes = mismatches = 0;
+	stopAtFirst = false;
+	RunScenes(variants[0]);
+	std::printf("  production: %llu scenes, %llu differences\n", scenes, mismatches);
+	Check(mismatches == 0, "the production P_LineOpening matches the frozen copy field for field and call for call");
+	Check(scenes > 500000, "enough scenes were compared");
+	std::printf("  covered: flat %llu, flat with FOFs %llu, sector slopes %llu, midtexture %llu, both %llu, FOF slopes read %llu,"
+	            " unread %llu, polyobject %llu, one-sided %llu, no object %llu, int32_min delta %llu\n",
+	            coverage[Covered_Flat], coverage[Covered_FlatFof], coverage[Covered_Sector], coverage[Covered_Mid],
+	            coverage[Covered_Both], coverage[Covered_FofRead], coverage[Covered_FofUnread], coverage[Covered_Poly],
+	            coverage[Covered_OneSided], coverage[Covered_NoMobj], coverage[Covered_Int32Min]);
+	Check(coverage[Covered_Sector] > 20000 && coverage[Covered_Mid] > 5000 && coverage[Covered_Both] > 2000, "sector slopes and midtextures are covered");
+	Check(coverage[Covered_Flat] > 5000 && coverage[Covered_FlatFof] > 5000, "flat lines are covered, with and without FOFs");
+	Check(coverage[Covered_FofRead] > 1000 && coverage[Covered_FofUnread] > 1000, "sloped FOFs are covered, read and not");
+	Check(coverage[Covered_Poly] > 10000 && coverage[Covered_OneSided] > 5000 && coverage[Covered_NoMobj] > 100, "polyobject and one-sided lines are covered");
+	Check(coverage[Covered_Int32Min] >= 16, "INT32_MIN vertex-delta lines are covered");
+
+	// Negative controls: each wrong version must differ from the frozen copy in some scene.
+	for (size_t m = 1; m < sizeof variants / sizeof variants[0]; ++m)
+	{
+		scenes = mismatches = 0;
+		stopAtFirst = true;
+		RunScenes(variants[m]);
+		std::printf("  negative control %s: %s\n", variants[m].name, mismatches ? "caught" : "NOT CAUGHT");
+		Check(mismatches != 0, "a deliberately wrong P_LineOpening is caught");
+	}
+	std::printf("ok\n");
+	return 0;
+}

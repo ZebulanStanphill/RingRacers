@@ -656,13 +656,67 @@ boolean P_FoFOpening(sector_t *sector, line_t *linedef, mobj_t *mobj, opening_t 
 	return ret;
 }
 
+// [ZE]: P_LineOpening's closest point on the line to g_tm is only read for a sloped sector or FOF edge or a solid midtexture, so
+// it is computed the first time one of them asks (P_LineOpeningCross) and not for every two-sided line. A flat edge reads its
+// height field, which is all P_GetSectorCeilingZAt and the others return without a slope. Nothing between upstream's
+// computation and these reads writes what the point depends on (g_tm.x and g_tm.y, the line's vertices, dx, and dy).
+static void P_LineOpeningCross(line_t *linedef, vertex_t *cross, boolean *has_cross)
+{
+	if (!*has_cross)
+	{
+		P_ClosestPointOnLine(g_tm.x, g_tm.y, linedef, cross);
+		*has_cross = true;
+	}
+}
+
+// [ZE]: P_GetSectorCeilingZAt(sector, cross.x, cross.y), with the point found only when the ceiling slopes
+static fixed_t P_LineOpeningSectorCeilingZ(const sector_t *sector, line_t *linedef, vertex_t *cross, boolean *has_cross)
+{
+	if (!sector->c_slope)
+		return sector->ceilingheight;
+
+	P_LineOpeningCross(linedef, cross, has_cross);
+	return P_GetSlopeZAt(sector->c_slope, cross->x, cross->y);
+}
+
+// [ZE]: P_GetSectorFloorZAt(sector, cross.x, cross.y), with the point found only when the floor slopes
+static fixed_t P_LineOpeningSectorFloorZ(const sector_t *sector, line_t *linedef, vertex_t *cross, boolean *has_cross)
+{
+	if (!sector->f_slope)
+		return sector->floorheight;
+
+	P_LineOpeningCross(linedef, cross, has_cross);
+	return P_GetSlopeZAt(sector->f_slope, cross->x, cross->y);
+}
+
+// [ZE]: P_GetFFloorBottomZAt(rover, cross.x, cross.y), with the point found only when the bottom slopes
+static fixed_t P_LineOpeningFFloorBottomZ(const ffloor_t *rover, line_t *linedef, vertex_t *cross, boolean *has_cross)
+{
+	if (!*rover->b_slope)
+		return *rover->bottomheight;
+
+	P_LineOpeningCross(linedef, cross, has_cross);
+	return P_GetSlopeZAt(*rover->b_slope, cross->x, cross->y);
+}
+
+// [ZE]: P_GetFFloorTopZAt(rover, cross.x, cross.y), with the point found only when the top slopes
+static fixed_t P_LineOpeningFFloorTopZ(const ffloor_t *rover, line_t *linedef, vertex_t *cross, boolean *has_cross)
+{
+	if (!*rover->t_slope)
+		return *rover->topheight;
+
+	P_LineOpeningCross(linedef, cross, has_cross);
+	return P_GetSlopeZAt(*rover->t_slope, cross->x, cross->y);
+}
+
 void P_LineOpening(line_t *linedef, mobj_t *mobj, opening_t *open)
 {
 	enum { FRONT, BACK };
 
 	sector_t *front, *back;
 	fixed_t thingtop = 0;
-	vertex_t cross;
+	vertex_t cross = {0}; // [ZE]: Set by P_LineOpeningCross, when something reads it (upstream set it here, unconditionally)
+	boolean has_cross = false; // [ZE]
 
 	/* these init to shut compiler up */
 	fixed_t topedge[2] = {0};
@@ -687,7 +741,13 @@ void P_LineOpening(line_t *linedef, mobj_t *mobj, opening_t *open)
 		return;
 	}
 
-	P_ClosestPointOnLine(g_tm.x, g_tm.y, linedef, &cross);
+	// [ZE]: upstream called P_ClosestPointOnLine(g_tm.x, g_tm.y, linedef, &cross) here; see P_LineOpeningCross.
+	// Keep upstream's call when a vertex delta wraps to INT32_MIN, where R_PointToDist2's FixedHypot reads tantoangle out of bounds.
+	if ((UINT32)linedef->v1->x - (UINT32)linedef->v2->x == 0x80000000u
+		|| (UINT32)linedef->v1->y - (UINT32)linedef->v2->y == 0x80000000u)
+	{
+		P_LineOpeningCross(linedef, &cross, &has_cross);
+	}
 
 	// Treat polyobjects kind of like 3D Floors
 	if (linedef->polyobj && (linedef->polyobj->flags & POF_TESTHEIGHT))
@@ -738,8 +798,8 @@ void P_LineOpening(line_t *linedef, mobj_t *mobj, opening_t *open)
 
 		if (mobj)
 		{
-			topedge[FRONT] = P_GetSectorCeilingZAt(front, cross.x, cross.y);
-			topedge[BACK]  = P_GetSectorCeilingZAt(back,  cross.x, cross.y);
+			topedge[FRONT] = P_LineOpeningSectorCeilingZ(front, linedef, &cross, &has_cross); // [ZE]
+			topedge[BACK]  = P_LineOpeningSectorCeilingZ(back,  linedef, &cross, &has_cross); // [ZE]
 
 			open->ceilingstep = ( thingtop    - topedge[lo] );
 			open->ceilingdrop = ( topedge[hi] - topedge[lo] );
@@ -768,8 +828,8 @@ void P_LineOpening(line_t *linedef, mobj_t *mobj, opening_t *open)
 
 		if (mobj)
 		{
-			botedge[FRONT] = P_GetSectorFloorZAt(front, cross.x, cross.y);
-			botedge[BACK]  = P_GetSectorFloorZAt(back,  cross.x, cross.y);
+			botedge[FRONT] = P_LineOpeningSectorFloorZ(front, linedef, &cross, &has_cross); // [ZE]
+			botedge[BACK]  = P_LineOpeningSectorFloorZ(back,  linedef, &cross, &has_cross); // [ZE]
 
 			open->floorstep = ( botedge[hi] - mobj->z );
 			open->floordrop = ( botedge[hi] - botedge[lo] );
@@ -788,6 +848,7 @@ void P_LineOpening(line_t *linedef, mobj_t *mobj, opening_t *open)
 			// const boolean inifiniteheight = linedef->flags & ML_INFINITEMIDTEXTUREHEIGHT;
 
 			
+			P_LineOpeningCross(linedef, &cross, &has_cross); // [ZE]
 			if (P_GetMidtextureTopBottom(linedef, cross.x, cross.y, &textop, &texbottom))
 			{
 				texmid = texbottom+(textop-texbottom)/2;
@@ -944,11 +1005,11 @@ void P_LineOpening(line_t *linedef, mobj_t *mobj, opening_t *open)
 
 					if (fofopen[lo].ceiling <= open->ceiling)
 					{
-						topedge[lo] = P_GetFFloorBottomZAt(fofopen[lo].ceilingrover, cross.x, cross.y);
+						topedge[lo] = P_LineOpeningFFloorBottomZ(fofopen[lo].ceilingrover, linedef, &cross, &has_cross); // [ZE]
 
 						if (fofopen[hi].ceiling < open->ceiling)
 						{
-							topedge[hi] = P_GetFFloorBottomZAt(fofopen[hi].ceilingrover, cross.x, cross.y);
+							topedge[hi] = P_LineOpeningFFloorBottomZ(fofopen[hi].ceilingrover, linedef, &cross, &has_cross); // [ZE]
 						}
 
 						open->ceiling			= fofopen[lo].ceiling;
@@ -988,11 +1049,11 @@ void P_LineOpening(line_t *linedef, mobj_t *mobj, opening_t *open)
 
 					if (fofopen[hi].floor >= open->floor)
 					{
-						botedge[hi] = P_GetFFloorTopZAt(fofopen[hi].floorrover, cross.x, cross.y);
+						botedge[hi] = P_LineOpeningFFloorTopZ(fofopen[hi].floorrover, linedef, &cross, &has_cross); // [ZE]
 
 						if (fofopen[lo].floor > open->floor)
 						{
-							botedge[lo] = P_GetFFloorTopZAt(fofopen[lo].floorrover, cross.x, cross.y);
+							botedge[lo] = P_LineOpeningFFloorTopZ(fofopen[lo].floorrover, linedef, &cross, &has_cross); // [ZE]
 						}
 
 						open->floor				= fofopen[hi].floor;

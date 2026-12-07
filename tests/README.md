@@ -190,6 +190,27 @@ Use the CTest filter under Running to select the cases below by name.
   `AngleAdj` skipped, its weight halved, its divisor or remainder wrong, and its final inversion dropped) must each be
   caught. The test builds with `-fwrapv`: for the arguments just below a multiple of 360 degrees, upstream's `AngleAdj`
   multiplies a distance by `FRACUNIT` past 32 bits (unchanged here), which the UWP Xbox build wraps with `-fwrapv`.
+- **Line openings:** `line_opening` compiles the production `P_LineOpening` (with the helpers that read its heights through
+  a lazily found point, the section of `p_maputl.c` that starts at `// [ZE]: P_LineOpening's closest point on the line`),
+  `P_FoFOpening`, and `P_MidtextureIsSolid` from `p_maputl.c` and the slope getters from `p_slopes.c`, next to a frozen copy
+  of upstream's `P_LineOpening` that finds the closest point on the line for every two-sided line
+  (`fixtures/line-opening-baseline.c`). The level-dependent callees (`P_MobjFloorZ` and `P_MobjCeilingZ`, with the
+  object's radius changing their answer, `P_ClosestPointOnLine`, the midtexture bounds, the water-run check, and the
+  tripwire check) are the harness's stand-ins, the same for every version. Every stand-in call is logged, and every
+  `P_ClosestPointOnLine` call is counted with its arguments. Each scene (sectors with and without slopes, shared slopes and
+  equal heights for the tie-breaker that sets the radius to 1, up to four FOFs with flat and sloped tops and bottoms in all
+  the flag kinds, solid and tripwire midtextures, polyobject lines with every combination of `POF_TESTHEIGHT`,
+  `POF_CLIPPLANES`, and `POF_SOLID`, one-sided lines, polyobject lines with no object, and all three `fofType`s) is run
+  through both versions, and the production version must return every `opening_t` field the frozen copy returns, make the
+  same stand-in calls in the same order (including the bounds asked for at the midtexture's point), leave the object
+  as it was, and call `P_ClosestPointOnLine` at most once, with the same arguments the frozen copy used, and exactly
+  once when a sector edge slopes, the midtexture is solid, or a vertex delta wraps to `INT32_MIN` (preserving upstream's `FixedHypot` fault point) and never for a one-sided line, a non-`INT32_MIN` polyobject line, a line with no
+  object, or a flat line with flat FOFs. About 560,000 scenes: none different, with the scenes counted by kind (flat, flat
+  with FOFs, sector slopes, midtexture, both, FOF slopes read and not read, polyobject, one-sided, no object, and `INT32_MIN` delta) checked to
+  be large enough. Eighteen generated negative controls (each of the four sector and FOF slope readers and the
+  midtexture not finding the point, each of the four flat heights read from the wrong field, a point found for a flat
+  ceiling or a flat FOF top, the point not remembered, the point found at swapped coordinates, the point found for every
+  two-sided line as upstream did, each half of the `INT32_MIN` vertex-delta guard dropped, and the back sector's ceiling or floor read from the front) must each be caught.
 
 - **Texture animation step:** `texture_anim` compiles the production `P_AnimateTextures` (the texture animation part of
   `P_UpdateSpecials`, which divides once per animation) and `anim_t` from `p_spec.c`, and compares the function with a

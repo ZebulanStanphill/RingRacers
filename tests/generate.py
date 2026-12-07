@@ -545,6 +545,87 @@ def generate_fixed_angle(engine, templates, output):
         "VARIANT_LIST": "\n".join(listing),
     }, output / "fixed_angle.cpp")
 
+def generate_line_opening(engine, templates, output):
+    maputl = Source(engine / "src/p_maputl.c")
+    slopes = Source(engine / "src/p_slopes.c")
+    helpers = maputl.section("// [ZE]: P_LineOpening's closest point on the line", "void P_LineOpening(")
+    production = helpers + maputl.function("P_LineOpening")
+    # Each negative control makes one read of the point, or one height, wrong.
+    mutations = {
+        "NO_POINT_FOR_SECTOR_CEILING_SLOPE": (
+            "\tP_LineOpeningCross(linedef, cross, has_cross);\n\treturn P_GetSlopeZAt(sector->c_slope, cross->x, cross->y);",
+            "\treturn P_GetSlopeZAt(sector->c_slope, cross->x, cross->y);"),
+        "NO_POINT_FOR_SECTOR_FLOOR_SLOPE": (
+            "\tP_LineOpeningCross(linedef, cross, has_cross);\n\treturn P_GetSlopeZAt(sector->f_slope, cross->x, cross->y);",
+            "\treturn P_GetSlopeZAt(sector->f_slope, cross->x, cross->y);"),
+        "NO_POINT_FOR_FFLOOR_BOTTOM_SLOPE": (
+            "\tP_LineOpeningCross(linedef, cross, has_cross);\n\treturn P_GetSlopeZAt(*rover->b_slope, cross->x, cross->y);",
+            "\treturn P_GetSlopeZAt(*rover->b_slope, cross->x, cross->y);"),
+        "NO_POINT_FOR_FFLOOR_TOP_SLOPE": (
+            "\tP_LineOpeningCross(linedef, cross, has_cross);\n\treturn P_GetSlopeZAt(*rover->t_slope, cross->x, cross->y);",
+            "\treturn P_GetSlopeZAt(*rover->t_slope, cross->x, cross->y);"),
+        "NO_POINT_FOR_MIDTEXTURE": (
+            "\t\t\tP_LineOpeningCross(linedef, &cross, &has_cross); // [ZE]\n", ""),
+        "FLAT_CEILING_READS_FLOOR": ("return sector->ceilingheight;", "return sector->floorheight;"),
+        "FLAT_FLOOR_READS_CEILING": ("return sector->floorheight;", "return sector->ceilingheight;"),
+        "FLAT_FFLOOR_BOTTOM_READS_TOP": ("return *rover->bottomheight;", "return *rover->topheight;"),
+        "FLAT_FFLOOR_TOP_READS_BOTTOM": ("return *rover->topheight;", "return *rover->bottomheight;"),
+        "POINT_FOR_FLAT_CEILING": (
+            "\tif (!sector->c_slope)\n\t\treturn sector->ceilingheight;\n\n\tP_LineOpeningCross(linedef, cross, has_cross);",
+            "\tP_LineOpeningCross(linedef, cross, has_cross);\n\tif (!sector->c_slope)\n\t\treturn sector->ceilingheight;\n"),
+        "POINT_FOR_FLAT_FFLOOR_TOP": (
+            "\tif (!*rover->t_slope)\n\t\treturn *rover->topheight;\n\n\tP_LineOpeningCross(linedef, cross, has_cross);",
+            "\tP_LineOpeningCross(linedef, cross, has_cross);\n\tif (!*rover->t_slope)\n\t\treturn *rover->topheight;\n"),
+        "POINT_NOT_REMEMBERED": ("\t\t*has_cross = true;\n", ""),
+        "POINT_AT_SWAPPED_COORDINATES": (
+            "P_ClosestPointOnLine(g_tm.x, g_tm.y, linedef, cross);", "P_ClosestPointOnLine(g_tm.y, g_tm.x, linedef, cross);"),
+        "POINT_FOR_EVERY_TWO_SIDED_LINE": (
+            "\t// [ZE]: upstream called P_ClosestPointOnLine(g_tm.x, g_tm.y, linedef, &cross) here; see P_LineOpeningCross.\n"
+            "\t// Keep upstream's call when a vertex delta wraps to INT32_MIN, where R_PointToDist2's FixedHypot reads tantoangle out of bounds.\n"
+            "\tif ((UINT32)linedef->v1->x - (UINT32)linedef->v2->x == 0x80000000u\n"
+            "\t\t|| (UINT32)linedef->v1->y - (UINT32)linedef->v2->y == 0x80000000u)\n"
+            "\t{\n"
+            "\t\tP_LineOpeningCross(linedef, &cross, &has_cross);\n"
+            "\t}\n",
+            "\tP_LineOpeningCross(linedef, &cross, &has_cross);\n"),
+        "NO_INT32_MIN_X_GUARD": (
+            "(UINT32)linedef->v1->x - (UINT32)linedef->v2->x == 0x80000000u",
+            "0"),
+        "NO_INT32_MIN_Y_GUARD": (
+            "(UINT32)linedef->v1->y - (UINT32)linedef->v2->y == 0x80000000u",
+            "0"),
+        "BACK_CEILING_FROM_FRONT": (
+            "topedge[BACK]  = P_LineOpeningSectorCeilingZ(back,", "topedge[BACK]  = P_LineOpeningSectorCeilingZ(front,"),
+        "BACK_FLOOR_FROM_FRONT": (
+            "botedge[BACK]  = P_LineOpeningSectorFloorZ(back,", "botedge[BACK]  = P_LineOpeningSectorFloorZ(front,"),
+    }
+    for name, (original, replacement) in mutations.items():
+        if production.count(original) != 1 or original == replacement:
+            raise ValueError(f"Could not inject the P_LineOpening {name} negative control")
+    renamed = ("P_LineOpening", "P_LineOpeningCross", "P_LineOpeningSectorCeilingZ", "P_LineOpeningSectorFloorZ",
+               "P_LineOpeningFFloorBottomZ", "P_LineOpeningFFloorTopZ")
+
+    def version(space, text):
+        return ("".join(f"#define {name} {space}_{name}\n" for name in renamed) + text + "\n"
+                + "".join(f"#undef {name}\n" for name in renamed))
+
+    blocks = [version("prod", production)]
+    listing = ['\t{"production", prod_P_LineOpening},']
+    for name, (original, replacement) in mutations.items():
+        space = "mut_" + name.lower()
+        blocks.append(version(space, production.replace(original, replacement)))
+        listing.append(f'\t{{"{name}", {space}_P_LineOpening}},')
+    render(templates / "line_opening.cpp.in", {
+        "FIXED_MUL": Source(engine / "src/m_fixed.c").function("FixedMul"),
+        "SLOPES": "\n".join(slopes.function(name) for name in [
+            "P_GetSlopeZAt", "P_GetSectorFloorZAt", "P_GetSectorCeilingZAt", "P_GetFFloorTopZAt", "P_GetFFloorBottomZAt"]),
+        "FOFOPENING": maputl.function("P_FoFOpening"),
+        "MIDTEXTURE": maputl.function("P_MidtextureIsSolid"),
+        "REFERENCE": (templates.parent / "fixtures/line-opening-baseline.c").read_text(encoding="utf-8"),
+        "VERSIONS": "\n".join(blocks),
+        "VARIANT_LIST": "\n".join(listing),
+    }, output / "line_opening.cpp")
+
 
 def generate(engine, output):
     output.mkdir(parents=True, exist_ok=True)
@@ -558,6 +639,7 @@ def generate(engine, output):
     generate_hypot_multiplier(engine, templates, output)
     generate_angle_fixed(engine, templates, output)
     generate_fixed_angle(engine, templates, output)
+    generate_line_opening(engine, templates, output)
     generate_texture_anim(engine, templates, output)
     render(templates / "split_projection.cpp.in", {
         "TRANSFORM": Source(engine / "src/hardware/r_viberant/r_viberant.cpp").function("VibeRant_SetTransform"),
