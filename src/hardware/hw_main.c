@@ -6825,6 +6825,16 @@ static void HWR_DrawVisSprite(gl_vissprite_t *spr)
 	else
 #endif
 	{
+		// [ZE]: With models off, upstream's test below ends in HWR_DrawSprite(spr) in both branches: the
+		// player branch's first condition is !cv_glmodels.value, and so is the other branch's, and neither
+		// reads anything else before it (|| stops there). The test's own reads, spr->mobj->skin (a cold cache
+		// line of the object) and spr->mobj->sprite, decide nothing, so they are skipped, with spr->mobj
+		// null or not.
+		if (!cv_glmodels.value)
+		{
+			HWR_DrawSprite(spr);
+			return;
+		}
 
 		if (spr->mobj && spr->mobj->skin && spr->mobj->sprite == SPR_PLAY)
 		{
@@ -6849,14 +6859,42 @@ static void HWR_DrawVisSprite(gl_vissprite_t *spr)
 	}
 }
 
+// [ZE]: A hint for the sprite draw loop (m_prefetch.h). Sprites are drawn in depth order, not in the order the
+// level walk found them, so each one's visible sprite, patch header, and object are cold reads: in a profile of
+// 16-racer races on Xbox One X, HWR_DrawVisSprite spent 75% of its time on the first read of the object, and
+// HWR_DrawSprite and HWR_SpriteVertices on the patch and the object after it. The sprite asked for is a few
+// entries ahead, so none of these reads depends on one that is still loading. Reads only the visible sprite
+// (already requested two draws ago) and the sort order, writes nothing, and decides nothing. The tests are in
+// the function so that HWR_DrawSprites keeps its control-flow shape for profile-guided optimization.
+static void HWR_PrefetchVisSpriteAt(UINT32 index)
+{
+	const gl_vissprite_t *spr;
+
+	if (index >= gl_visspritecount)
+		return;
+
+	spr = gl_vsprorder[index];
+	if (!spr)
+		return;
+
+	M_PrefetchSpan(spr, sizeof(*spr));
+	if (!spr->bbox)
+		M_PrefetchSpan(spr->gpatch, offsetof(patch_t, hardware) + sizeof(void *));
+	if (!spr->bbox && !spr->precip)
+		HWR_PrefetchThing(spr->mobj);
+}
+
 static void HWR_DrawSprites(void)
 {
 	UINT32 i;
 	boolean skipshadow = false;
 	HWR_BeginSpriteDraw();
+	HWR_PrefetchVisSpriteAt(0); // [ZE]
+	HWR_PrefetchVisSpriteAt(1); // [ZE]
 	for (i = 0; i < gl_visspritecount; ++i)
 	{
 		gl_vissprite_t *spr = gl_vsprorder[i];
+		HWR_PrefetchVisSpriteAt(i + 2); // [ZE]
 		// Shadows stay on the ground pass so water/fog in front can affect them.
 		HWR_DrawSpriteShadow(spr, &skipshadow);
 		if (!HWR_SpriteNeedsSorting(spr))
