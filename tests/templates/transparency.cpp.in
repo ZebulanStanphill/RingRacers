@@ -24,6 +24,7 @@
 #include "hardware/hw_drv.h"
 #include "hardware/hw_md2.h"
 #include "hardware/hw_batching.h"
+#include "m_prefetch.h"
 #include "z_zone.h"
 #undef min
 #undef max
@@ -156,7 +157,9 @@ void HWR_RenderWall(FOutVector *, FSurfaceInfo *surf, FBITFIELD, boolean, INT32 
 @@BEGIN_SPRITES@@
 @@END_SPRITES@@
 @@SPRITE_SHADOW@@
+@@PREFETCH_THING@@
 @@DRAW_SPRITE@@
+@@PREFETCH_SPRITE@@
 @@DRAW_SPRITES@@
 
 // The pass's six buffers (the draw nodes, their index and sort keys, and the transparent sprite pass's three arrays) are kept
