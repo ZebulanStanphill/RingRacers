@@ -31,6 +31,8 @@
 //   2. the production code with a driver that refuses passes (the main thread draws, as on OpenGL, Vulkan, and Metal), and
 //   3. the production code with a driver that takes them, which here runs each pass on a second std::thread and joins it
 //      when the production code waits for it.
+// Three of every four passes reach the render with the TF_BRIGHTMAP flags of the mipmaps scrambled, so that the roles which
+// the production code writes for the pairs it walked (HWR_BatchRolesConflict) must equal those of the baseline's loop over every polygon.
 // The TF_BRIGHTMAP flag and the name of every texture must be the same after every pass too, and so must the statistics.
 // The test fails with a message and a nonzero exit status, never an abort, so no core dump is made.
 
@@ -278,6 +280,53 @@ static PassSpec makePass(std::mt19937 &rng, int size, Kind kind)
     return pass;
 }
 
+// Hand-made passes for the role walk: its edge cases, made certain rather than left to the random streams. Each polygon is
+// (texture, brightmap, flags), with mipmaps 0 to 5 as textures, 6 to 9 as brightmaps, and 10 as either.
+static PassSpec handPass(std::initializer_list<std::array<int, 3>> polygons)
+{
+    PassSpec pass;
+    unsigned seed = 5;
+    for (const auto &p : polygons)
+    {
+        PolygonSpec spec{};
+        spec.texture = p[0];
+        spec.brightmap = p[1];
+        spec.flags = (FBITFIELD)p[2];
+        spec.vertices = 3;
+        spec.surface.PolyFlags = spec.flags;
+        spec.seed = seed += 17;
+        pass.polygons.push_back(spec);
+    }
+    return pass;
+}
+static std::vector<PassSpec> handPasses()
+{
+    const int M = PF_Masked, N = PF_NoTexture;
+    std::vector<PassSpec> passes = {
+        handPass({}),                                                  // empty
+        handPass({{0, 6, N}, {1, 7, N}, {-1, -1, N | PF_Invisible}}),  // only PF_NoTexture polygons
+        handPass({{0, 6, M}, {2, 8, N}, {0, 6, M}, {2, 8, N}, {0, 6, M}}), // a pair, interrupted by PF_NoTexture polygons
+        handPass({{0, 6, M}, {0, 6, M}, {0, 6, M}, {1, 6, M}, {1, 6, M}, {0, 6, M}}), // runs, and a pair that returns
+        handPass({{0, -1, M}, {1, -1, M}, {2, -1, M}}),                // textures only
+        handPass({{-1, 6, M}, {-1, 7, M}, {-1, 6, M}}),                // brightmaps only
+        handPass({{-1, -1, M}, {-1, -1, M}}),                          // neither
+        handPass({{10, 10, M}}),                                       // one mipmap as both roles of one polygon
+        handPass({{10, 6, M}, {0, 10, M}}),                            // a texture in one, a brightmap in the next
+        handPass({{0, 10, M}, {10, 6, M}}),                            // and the other way around
+        handPass({{10, 6, M}, {0, 6, M}, {10, 6, M}}),                 // a texture twice with a pair between
+        handPass({{0, 10, M}, {0, 7, M}, {0, 10, M}, {1, 7, M}}),      // a brightmap twice with a pair between
+        handPass({{0, 6, M}, {1, 6, M}}),                              // a brightmap shared by two textures, no conflict
+        handPass({{0, 6, M}, {0, 6, N}, {1, 7, M}, {1, 7, N}, {0, 6, M}}),
+    };
+    // The same passes with a name missing: they draw on the main thread for the upload, and must leave the flags as the baseline does
+    for (size_t i = 2; i < 14; i++)
+    {
+        passes.push_back(passes[i]);
+        passes.back().evict = {i % 2 ? 6 : 0};
+    }
+    return passes;
+}
+
 struct Implementation
 {
     void (*start)();
@@ -359,6 +408,12 @@ static void run(World &w, const Implementation &impl, const std::vector<PassSpec
         w.current = &w.passes[k];
         // In the overlap mode the previous pass may still be running here: collecting touches the collect arrays only
         collect(impl, pass);
+        // Most passes reach the render with the roles in the flags scrambled, as the texture cache leaves them when a texture
+        // is collected between others, so what a pass leaves in TF_BRIGHTMAP is the roles it binds with, not what collecting left.
+        // Every implementation and mode scrambles the same flags, by the pass and the mipmap.
+        if (k % 4 != 3)
+            for (int i = 0; i < kMipmaps; i++)
+                if (((unsigned)(k * 7 + i * 13 + (k >> 2)) * 2654435761u >> 13) & 1) w.mips[i].flags ^= TF_BRIGHTMAP;
         const bool handoff = expectHandoff(pass, w);
         if (expected && accept && vibeRant && !pass.polygons.empty())
         {
@@ -432,6 +487,7 @@ int main()
         isolate = mode == Isolate;
         std::mt19937 rng(1234 + (unsigned)runs);
         std::vector<PassSpec> passes;
+        passes = handPasses();
         for (int size : sizes) for (int kind = 0; kind < Count; kind++) passes.push_back(makePass(rng, size, (Kind)kind));
         // One pass past the first doubling of the collect arrays, with the rest of the polygons' states
         if (mode != Isolate && shaders) passes.push_back(makePass(rng, 70000, Plain));
