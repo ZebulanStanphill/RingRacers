@@ -495,6 +495,57 @@ def generate_angle_fixed(engine, templates, output):
     }, output / "angle_fixed.cpp")
 
 
+def generate_fixed_angle(engine, templates, output):
+    tables = Source(engine / "src/tables.c")
+    production = tables.section("static FUNCMATH angle_t AngleAdj(", "angle_t AngleDelta(")
+    # Each negative control makes one piece of the quotient, the table, or AngleAdj wrong.
+    mutations = {
+        "REMAINDER_44_ONCE": ("24, 24, 25, 26, 27, 28, 28, 29, 30, 31, 32, 32, 32,", "24, 24, 25, 26, 27, 28, 28, 29, 30, 31, 32, 32, 31,"),
+        "REMAINDER_43": ("24, 24, 25, 26, 27, 28, 28, 29, 30, 31, 32, 32, 32,", "24, 24, 25, 26, 27, 28, 28, 29, 30, 31, 32, 31, 32,"),
+        "REMAINDER_10_ONCE": (" 8,  8,  8,  9,", " 8,  8,  7,  9,"),
+        "REMAINDER_5_ONCE": (" 4,  4,  5,  6,", " 4,  5,  5,  6,"),
+        "REMAINDER_22": ("16, 16, 16, 17,", "16, 16, 17, 17,"),
+        "FIRST_ENTRY": ("\t 0,  1,  2,  3,  4,", "\t 1,  1,  2,  3,  4,"),
+        "LOW_SHIFT_7": ("<< 8)", "<< 7)"),
+        "LOW_SHIFT_9": ("<< 8)", "<< 9)"),
+        "HIGH_SHIFT_12": ("q << 13", "q << 12"),
+        "HIGH_SHIFT_14": ("q << 13", "q << 14"),
+        "DIVISOR_44": ("ufa / 45u;\n\tconst UINT32 r = ufa - q * 45u;", "ufa / 44u;\n\tconst UINT32 r = ufa - q * 44u;"),
+        "INT32_MIN_NOT_ZERO": ("\tif (fa == 0 || fa == INT32_MIN)\n\t\treturn 0;\n",
+                               "\tif (fa == 0)\n\t\treturn 0;\n\tif (fa == INT32_MIN)\n\t\treturn ANGLE_90;\n"),
+        "NEGATIVE_NOT_INVERTED": ("return (fa < 0) ? InvAngle(ra) : ra;", "return ra;"),
+        "ABSOLUTE_VALUE_DROPPED": ("(fa < 0) ? (UINT32)(-fa) : (UINT32)fa", "(UINT32)fa"),
+        "ADJUSTMENT_DROPPED": ("\tif (ra == 0)\n\t\treturn AngleAdj(fa, 180*FRACUNIT, 0);\n\n", ""),
+        "ADJUSTMENT_WEIGHT_90": ("AngleAdj(fa, 180*FRACUNIT, 0)", "AngleAdj(fa, 90*FRACUNIT, 0)"),
+        "ADJUSTMENT_DIVISOR": ("FixedDiv(fa, wf*2)", "FixedDiv(fa, wf)"),
+        "ADJUSTMENT_REMAINDER": ("fa % (wf*2)", "fa % (wf*2 + 1)"),
+        "ADJUSTMENT_NEGATIVE_NOT_INVERTED": ("\tif (fan)\n\t\treturn InvAngle(ra);\n\telse\n\t\treturn ra;", "\t(void)fan;\n\treturn ra;"),
+    }
+    for name, (original, replacement) in mutations.items():
+        if production.count(original) != 1 or original == replacement:
+            raise ValueError(f"Could not inject the FixedAngle {name} negative control")
+    renamed = ("AngleAdj", "FixedAngleC", "FixedAngle", "kFixedAngleLow")
+
+    def version(space, text):
+        # FixedAngleC calls FixedAngle, which tables.h declares under its own name only.
+        return ("".join(f"#define {name} {space}_{name}\n" for name in renamed) + "angle_t FixedAngle(fixed_t fa);\n" + text + "\n"
+                + "".join(f"#undef {name}\n" for name in renamed))
+
+    blocks = [version("prod", production)]
+    listing = ['\t\t{"production", prod_FixedAngle, prod_FixedAngleC},']
+    for name, (original, replacement) in mutations.items():
+        space = "mut_" + name.lower()
+        blocks.append(version(space, production.replace(original, replacement)))
+        listing.append(f'\t\t{{"{name}", {space}_FixedAngle, {space}_FixedAngleC}},')
+    render(templates / "fixed_angle.cpp.in", {
+        "FIXED_MUL": Source(engine / "src/m_fixed.c").function("FixedMul"),
+        "FIXED_DIV2": Source(engine / "src/m_fixed.c").function("FixedDiv2"),
+        "REFERENCE": (templates.parent / "fixtures/fixed-angle-baseline.c").read_text(encoding="utf-8"),
+        "VERSIONS": "\n".join(blocks),
+        "VARIANT_LIST": "\n".join(listing),
+    }, output / "fixed_angle.cpp")
+
+
 def generate(engine, output):
     output.mkdir(parents=True, exist_ok=True)
     templates = Path(__file__).parent / "templates"
@@ -506,6 +557,7 @@ def generate(engine, output):
     generate_target_sight(engine, templates, output)
     generate_hypot_multiplier(engine, templates, output)
     generate_angle_fixed(engine, templates, output)
+    generate_fixed_angle(engine, templates, output)
     generate_texture_anim(engine, templates, output)
     render(templates / "split_projection.cpp.in", {
         "TRANSFORM": Source(engine / "src/hardware/r_viberant/r_viberant.cpp").function("VibeRant_SetTransform"),

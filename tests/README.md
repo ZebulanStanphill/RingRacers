@@ -172,6 +172,25 @@ Use the CTest filter under Running to select the cases below by name.
   the high weight 46, the index shifted one bit either way, its mask cut to four bits, and the low byte's top bit
   added) must each be caught.
 
+- **Fixed point to angle:** `fixed_angle` compiles the production `AngleAdj`, `FixedAngleC`, 45-entry table, and
+  `FixedAngle` (the section of `tables.c` that starts at `static FUNCMATH angle_t AngleAdj(`) next to frozen copies of
+  upstream's (`fixtures/fixed-angle-baseline.c`): `FixedAngle` as the loop that subtracts a halved weight from `|fa|` as
+  often as it fits, and `AngleAdj` as it computed a division, remainder, and distance on every call. It first checks the
+  constants the argument uses (the loop starts at 180 degrees and bit 31, 360 degrees is 45 << 19, and the remainder 44
+  spends the weight 22 twice). Then it compares `FixedAngle` with the copy, and `FixedAngleC` with 15 factors (including
+  large terminating factors where `wf * 2` overflows signed 32-bit in `AngleAdj`),
+  on `INT32_MIN`, `INT32_MAX`, and their neighbors, every multiple of 360 degrees and every argument within 100 of one
+  (the sum of weights wraps to 0 there, and just below, and `AngleAdj` finishes them), all 200,001 values from -100,000
+  to 100,000, all 45 remainders over every quotient to 20,000 and over the quotients next to each power of two and the
+  largest one, 2 million random quotients and remainders, a stride of 997 through all 2^32 values, and 6 million random
+  values with a random number of low bits cleared: about 20 million arguments, none different. A one-off run of the two
+  `FixedAngle` functions over every one of the 2^32 arguments on eight threads (GCC at `-O2` and Clang at `-O2 -fwrapv`)
+  also found no difference. Nineteen generated negative controls (six entries of the table, the low and high shifts one
+  off each way, the divisor 44, `INT32_MIN` not returning 0, a negative argument not inverted, the absolute value dropped,
+  `AngleAdj` skipped, its weight halved, its divisor or remainder wrong, and its final inversion dropped) must each be
+  caught. The test builds with `-fwrapv`: for the arguments just below a multiple of 360 degrees, upstream's `AngleAdj`
+  multiplies a distance by `FRACUNIT` past 32 bits (unchanged here), which the UWP Xbox build wraps with `-fwrapv`.
+
 - **Texture animation step:** `texture_anim` compiles the production `P_AnimateTextures` (the texture animation part of
   `P_UpdateSpecials`, which divides once per animation) and `anim_t` from `p_spec.c`, and compares the function with a
   frozen copy of the earlier loop (`fixtures/texture-anim-baseline.c`, two divisions per frame). Leveltime, the animation

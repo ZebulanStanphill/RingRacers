@@ -1,0 +1,184 @@
+// Checks FixedAngle's quotient and 45-entry table, and AngleAdj's deferred division and remainder, against frozen copies
+// of upstream's functions (fixtures/fixed-angle-baseline.c). The production AngleAdj, FixedAngleC, table, and FixedAngle
+// are extracted from tables.c; the engine's FixedMul and FixedDiv2 are the real ones.
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <random>
+#include <unistd.h>
+#include "doomdef.h"
+#include "tables.h"
+#include "m_fixed.h"
+
+extern "C" void I_Error(const char *, ...) { std::fprintf(stderr, "I_Error\n"); _exit(1); }
+
+@@FIXED_MUL@@
+@@FIXED_DIV2@@
+@@REFERENCE@@
+@@VERSIONS@@
+
+typedef angle_t (*FixedAngleFn)(fixed_t);
+typedef angle_t (*FixedAngleCFn)(fixed_t, fixed_t);
+
+struct Variant
+{
+	const char *name;
+	FixedAngleFn fixedAngle;
+	FixedAngleCFn fixedAngleC;
+};
+
+static void Check(bool ok, const char *what)
+{
+	if (!ok)
+	{
+		std::printf("FAILED: %s\n", what);
+		std::fflush(stdout);
+		_exit(1);
+	}
+}
+
+static unsigned long long compared;
+static unsigned long long mismatches;
+static bool stopAtFirst; // a wrong version is done once it has been caught
+
+static void Compare(const Variant &v, fixed_t fa)
+{
+	++compared;
+	if (OriginalFixedAngle(fa) != v.fixedAngle(fa))
+		++mismatches;
+}
+
+static void CompareC(const Variant &v, fixed_t fa, fixed_t factor)
+{
+	++compared;
+	if (OriginalFixedAngleC(fa, factor) != v.fixedAngleC(fa, factor))
+		++mismatches;
+}
+
+static bool Done() { return stopAtFirst && mismatches; }
+
+// The size of 360 degrees: the angle wraps to 0, and FixedAngle hands the argument to AngleAdj, at every multiple and at the
+// three values below it (upstream's sum of weights is 2^32 there).
+static const int64_t kTurn = 360 * (int64_t)FRACUNIT;
+
+static void CompareAt(const Variant &v, int64_t fa)
+{
+	if (fa >= INT32_MIN && fa <= INT32_MAX)
+		Compare(v, (fixed_t)fa);
+}
+
+static void run_checks(const Variant &v)
+{
+	std::mt19937_64 rng(7);
+
+	// Edge cases.
+	for (int64_t fa : {(int64_t)0, (int64_t)1, (int64_t)-1, (int64_t)INT32_MIN, (int64_t)INT32_MIN + 1, (int64_t)INT32_MAX, (int64_t)INT32_MAX - 1,
+	                   (int64_t)44, (int64_t)45, (int64_t)46, (int64_t)-44, (int64_t)-45, (int64_t)-46, (int64_t)FRACUNIT, (int64_t)-FRACUNIT,
+	                   (int64_t)45 * FRACUNIT, (int64_t)-45 * FRACUNIT, (int64_t)180 * FRACUNIT, (int64_t)-180 * FRACUNIT})
+		CompareAt(v, fa);
+
+	// Every multiple of 360 degrees, and everything within 100 of it, either way (the three values below one wrap to 0 too).
+	for (int64_t k = -92; k <= 92 && !Done(); ++k)
+		for (int64_t d = -100; d <= 100; ++d)
+			CompareAt(v, k * kTurn + d);
+	for (int64_t k = -92; k <= 92 && !Done(); ++k)
+		for (int64_t d : {(int64_t)-1000, (int64_t)-45 * 45, (int64_t)45 * 45, (int64_t)1000, (int64_t)22, (int64_t)-22, (int64_t)kTurn / 2, (int64_t)-kTurn / 2})
+			CompareAt(v, k * kTurn + d);
+
+	// The first 100,000 values of either sign.
+	for (int64_t fa = -100000; fa <= 100000 && !Done(); ++fa)
+		CompareAt(v, fa);
+
+	// Every remainder of 45 over a spread of quotients: all quotients to 20,000, then ones next to every power of two and
+	// the largest quotient (INT32_MAX / 45 = 47,721,858), in both signs.
+	for (int64_t q = 0; q <= 20000 && !Done(); ++q)
+		for (int64_t r = 0; r < 45; ++r)
+		{
+			CompareAt(v, q * 45 + r);
+			CompareAt(v, -(q * 45 + r));
+		}
+	for (int shift = 0; shift < 27 && !Done(); ++shift)
+		for (int64_t dq = -3; dq <= 3; ++dq)
+			for (int64_t r = 0; r < 45; ++r)
+			{
+				const int64_t q = ((int64_t)1 << shift) + dq;
+				CompareAt(v, q * 45 + r);
+				CompareAt(v, -(q * 45 + r));
+			}
+	for (int64_t q = 47721858 - 200; q <= 47721858 && !Done(); ++q)
+		for (int64_t r = 0; r < 45; ++r)
+		{
+			CompareAt(v, q * 45 + r);
+			CompareAt(v, -(q * 45 + r));
+		}
+	for (int n = 0; n < 2000000 && !Done(); ++n)
+	{
+		const int64_t q = (int64_t)(rng() % 47721859);
+		const int64_t r = (int64_t)(rng() % 45);
+		CompareAt(v, q * 45 + r);
+		CompareAt(v, -(q * 45 + r));
+	}
+
+	// A stride through the whole range (a prime that is not a multiple of 45 or of any power of two), then random values over all
+	// 32 bits and with a random number of the low bits cleared.
+	for (int64_t fa = (int64_t)INT32_MIN; fa <= (int64_t)INT32_MAX && !Done(); fa += 997)
+		CompareAt(v, fa);
+	for (int n = 0; n < 6000000 && !Done(); ++n)
+	{
+		const int64_t fa = (int32_t)(uint32_t)rng();
+		CompareAt(v, fa & ~(((int64_t)1 << (rng() % 32)) - 1));
+	}
+
+	// FixedAngleC (which keeps upstream's loop but finishes in AngleAdj) with a spread of factors, including large
+	// terminating factors (95 and 180) where wf * 2 overflows signed 32-bit in AngleAdj.
+	const fixed_t factors[] = {0, FRACUNIT, -FRACUNIT, 2 * FRACUNIT, -2 * FRACUNIT, 3 * FRACUNIT, -3 * FRACUNIT, FRACUNIT / 2, -FRACUNIT / 2,
+	                           5 * (FRACUNIT / 4), -7 * FRACUNIT, 7 * FRACUNIT, 255 * (FRACUNIT / 64), 95 * FRACUNIT, 180 * FRACUNIT};
+	for (fixed_t factor : factors)
+	{
+		for (fixed_t fa : {(fixed_t)INT32_MIN, (fixed_t)INT32_MIN + 1, (fixed_t)INT32_MAX, (fixed_t)INT32_MAX - 1, (fixed_t)0, (fixed_t)1, (fixed_t)-1})
+			CompareC(v, fa, factor);
+		for (fixed_t fa = -20000; fa <= 20000 && !Done(); ++fa)
+			CompareC(v, fa, factor);
+		for (int64_t fa = (int64_t)INT32_MIN; fa <= (int64_t)INT32_MAX && !Done(); fa += 100003)
+			CompareC(v, (fixed_t)fa, factor);
+		for (int n = 0; n < 200000 && !Done(); ++n)
+			CompareC(v, (int32_t)(uint32_t)rng(), factor);
+	}
+}
+
+int main()
+{
+	std::printf("FixedAngle table\n");
+
+	// The constants the argument relies on, from the baseline's own start values.
+	Check(ANGLE_180 == (angle_t)1 << 31, "the loop starts at bit 31");
+	Check(180 * FRACUNIT == 45 * ((fixed_t)1 << 18), "the starting weight is 45 << 18");
+	Check(sizeof(angle_t) == 4 && sizeof(fixed_t) == 4, "angles and fixed-point values are 32 bits");
+	Check(kTurn == 45 * ((int64_t)1 << 19), "a turn of 360 degrees is 45 << 19, where the angle wraps to 0");
+	Check(OriginalFixedAngle(45 * FRACUNIT) == ANGLE_45, "45 degrees is ANGLE_45");
+	Check(OriginalFixedAngle(44) == 32 << 8, "the remainder 44 spends the weight 22 twice");
+	Check(OriginalFixedAngle(-44) == InvAngle(32 << 8), "a negative remainder is inverted");
+	Check(OriginalFixedAngle((fixed_t)kTurn) == 128, "a full turn is finished by AngleAdj");
+	Check(OriginalFixedAngle((fixed_t)kTurn - 1) == InvAngle(0x77), "so is a value just below one (its sum of weights is 2^32)");
+
+	static const Variant variants[] = {
+@@VARIANT_LIST@@
+	};
+	compared = mismatches = 0;
+	run_checks(variants[0]);
+	std::printf("  production: %llu arguments, %llu differences\n", compared, mismatches);
+	Check(mismatches == 0, "the production FixedAngle and FixedAngleC return what the frozen copies return");
+	Check(compared > 19000000, "enough arguments were compared");
+
+	// Negative controls: each wrong version must differ from the frozen copies for some argument.
+	for (size_t m = 1; m < sizeof variants / sizeof variants[0]; ++m)
+	{
+		compared = mismatches = 0;
+		stopAtFirst = true;
+		run_checks(variants[m]);
+		std::printf("  negative control %s: %s\n", variants[m].name, mismatches ? "caught" : "NOT CAUGHT");
+		Check(mismatches != 0, "a deliberately wrong FixedAngle is caught");
+	}
+	std::printf("ok\n");
+	return 0;
+}

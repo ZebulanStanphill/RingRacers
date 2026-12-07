@@ -67,14 +67,17 @@ fixed_t AngleFixed(angle_t af)
 static FUNCMATH angle_t AngleAdj(const fixed_t fa, const fixed_t wf,
                                  angle_t ra)
 {
+	// [ZE]: sl, lb, and lo (a division and a remainder) move into the branch below, the only reader of them.
 	const angle_t adj = 0x77;
 	const boolean fan = fa < 0;
-	const fixed_t sl = FixedDiv(fa, wf*2);
-	const fixed_t lb = fa % (wf*2);
-	const fixed_t lo = (wf*2)-lb;
 
 	if (ra == 0)
 	{
+		// [ZE]: Upstream computed these three on every call, though only this branch reads them.
+		const fixed_t sl = FixedDiv(fa, wf*2);
+		const fixed_t lb = fa % (wf*2);
+		const fixed_t lo = (wf*2)-lb;
+
 		if (lb == 0)
 		{
 			ra = FixedMul(FRACUNIT/512, sl);
@@ -133,36 +136,40 @@ angle_t FixedAngleC(fixed_t fa, fixed_t factor)
 	return AngleAdj(cfa, cwf, ra);
 }
 
+// [ZE]: FixedAngle's table. Upstream's FixedAngle halved a weight and an angle, from 180 degrees and ANGLE_180, once per
+// bit position and subtracted the weight from |fa| as often as it fit (a loop of up to a couple hundred steps, since the
+// first weight fits up to 182 times). The weights are 45 << (18 - k) for the 19 positions k = 0 to 18, which add up to
+// the angle (|fa| / 45) << 13 (wrapping in 32 bits like upstream's sum), and then 22, 11, 5, 2, and 1 (the truncated
+// halvings of 45) for the next five, with angles 1 << 12 to 1 << 8, which the remainder |fa| % 45 spends greedily, some
+// of them twice (44 is 22 + 22, so it adds 2 << 12). This table holds that sum, divided by 256, for each of the 45
+// remainders; the weight after the 1 is 0, so nothing is left over.
+static const UINT8 kFixedAngleLow[45] =
+{
+	 0,  1,  2,  3,  4,  4,  5,  6,  7,  8,  8,  8,  9, 10, 11, 12,
+	12, 13, 14, 15, 16, 16, 16, 17, 18, 19, 20, 20, 21, 22, 23, 24,
+	24, 24, 25, 26, 27, 28, 28, 29, 30, 31, 32, 32, 32,
+};
+
 angle_t FixedAngle(fixed_t fa)
 {
-	angle_t wa = ANGLE_180;
-	fixed_t wf = 180*FRACUNIT;
-	angle_t ra = 0;
-	const fixed_t cfa = fa;
-	const fixed_t cwf = wf;
-
-	if (fa == 0)
+	// [ZE]: Upstream's loop is replaced by the quotient and the table above. -2,147,483,648 returns 0 as upstream does
+	// (it has no absolute value in 32 bits).
+	if (fa == 0 || fa == INT32_MIN)
 		return 0;
 
-	// -2,147,483,648 has no absolute value in a 32 bit signed integer
-	// so this code _would_ infinite loop if passed it
-	if (fa == INT32_MIN)
-		return 0;
+	// [ZE]: ufa is |fa|, q and r its quotient and remainder by 45, and ra the angle upstream's loop adds up.
+	const UINT32 ufa = (fa < 0) ? (UINT32)(-fa) : (UINT32)fa;
+	const UINT32 q = ufa / 45u;
+	const UINT32 r = ufa - q * 45u;
+	const angle_t ra = ((angle_t)q << 13) + ((angle_t)kFixedAngleLow[r] << 8);
 
-	fa = abs(fa);
+	// [ZE]: The angle wraps to 0 for a multiple of 360 degrees and for the three values below one (|fa| % 45 is 42 to 44
+	// and (|fa| / 45) % 2^19 is 2^19 - 1, which add 2^32), and upstream hands every such sum of 0 to AngleAdj.
+	if (ra == 0)
+		return AngleAdj(fa, 180*FRACUNIT, 0);
 
-	while (fa)
-	{
-		while (fa < wf)
-		{
-			wa /= 2;
-			wf /= 2;
-		}
-		ra = ra + wa;
-		fa = fa - wf;
-	}
-
-	return AngleAdj(cfa, cwf, ra);
+	// [ZE]: A negative argument's angle is the inverse of the positive one's, as AngleAdj returns it.
+	return (fa < 0) ? InvAngle(ra) : ra;
 }
 
 angle_t AngleDelta(angle_t a1, angle_t a2)
