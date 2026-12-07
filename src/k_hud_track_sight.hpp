@@ -152,7 +152,7 @@ public:
 
 private:
 	static constexpr std::size_t kSlots = 128;
-	static constexpr std::size_t kProbes = 8;
+	static constexpr std::size_t kProbes = 32;
 
 	struct Slot
 	{
@@ -166,9 +166,11 @@ private:
 
 	static std::size_t hash(const mobj_t* looker, const mobj_t* target)
 	{
-		const std::uintptr_t a = reinterpret_cast<std::uintptr_t>(looker) >> 4;
-		const std::uintptr_t b = reinterpret_cast<std::uintptr_t>(target) >> 4;
-		return static_cast<std::size_t>((a * 31u) ^ (b * 2654435761u) ^ (b >> 7));
+		std::uint64_t h = (static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(looker)) * 0x9E3779B97F4A7C15ULL)
+			^ (static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(target)) * 0xBF58476D1CE4E5B9ULL);
+		h ^= h >> 30;
+		h *= 0x94D049BB133111EBULL;
+		return static_cast<std::size_t>(h >> 57);
 	}
 
 	std::array<Slot, kSlots> slots_ {};
