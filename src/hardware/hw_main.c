@@ -3935,9 +3935,13 @@ static void HWR_PrefetchSubsector(size_t num, const subsector_t *sub, const seg_
 		HWR_PrefetchThing(sector->thinglist);
 }
 
-// What drawing a seg reads first through it: the start of its linedef and its two corners. The seg loop reads
-// every one of these segs (at least the flags that say whether to draw it), so the reads here are of segs it
-// reads too. A seg the loop skips can have no linedef or corners; a NULL is passed on and ignored.
+// What drawing a seg reads first through it: its linedef up to the last field read (the corners, flags, side numbers,
+// sectors, and tripwire flag), its sidedef up to the end of the fields before the UDMF properties, and its two corners.
+// The seg loop reads these for every seg that is not a miniseg or a polyobject seg (it skips those two kinds), so the
+// reads here are of segs it reads too. A NULL is passed on and ignored.
+// [ZE]: Upstream had no prefetch here. The profile of a ThinLTO build on Xbox showed one stall in HWR_ProcessSeg
+// that was the first read of seg->sidedef and the third cache line of seg->linedef, so those are now asked for too,
+// and minisegs and polyobject segs, which the loop skips, are no longer.
 static void HWR_PrefetchSegTargets(const seg_t *line, INT16 count)
 {
 	INT16 i;
@@ -3947,7 +3951,11 @@ static void HWR_PrefetchSegTargets(const seg_t *line, INT16 count)
 
 	for (i = 0; i < count; i++)
 	{
-		M_PrefetchSpan(line[i].linedef, M_CACHELINE);
+		if (line[i].glseg || line[i].polyseg)
+			continue;
+
+		M_PrefetchSpan(line[i].linedef, offsetof(line_t, tripwire) + sizeof(boolean));
+		M_PrefetchSpan(line[i].sidedef, offsetof(side_t, user));
 		M_PrefetchSpan(line[i].pv1, sizeof(polyvertex_t));
 		M_PrefetchSpan(line[i].pv2, sizeof(polyvertex_t));
 	}
