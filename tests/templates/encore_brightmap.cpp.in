@@ -96,6 +96,9 @@ static void fillRemap(unsigned shift) {
     for(unsigned i = 0; i < 256; ++i) maps[COLORMAP_REMAPOFFSET + i] = remap(i, shift);
 }
 static void clear(patch_t &patch) {
+    // This frees the mipmaps and remakes the patch at the same address, as HWR_FreeTextureColormaps and HWR_FreeTexture do
+    // (HWR_FreeTextureColormaps also empties the lookup table, which this stands in for).
+    HWR_InvalidateMappedPatchCache();
     for(auto *mip = base.nextcolormap; mip;) {
         auto *next = mip->nextcolormap; std::free(mip); mip = next;
     }

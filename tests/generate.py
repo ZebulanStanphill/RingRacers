@@ -88,9 +88,10 @@ def check_blockmap_search_depth(search_blockmap):
 
 
 def mapped_patch_functions(cache):
-    """HWR_GetMappedPatch and what it calls in hw_cache.c, with the casts the C++ harness needs."""
-    code = "\n".join(cache.function(name) for name in [
-        "HWR_ColormapGeneration", "HWR_ColormapUnchanged", "HWR_GetMappedPatchWith",
+    """HWR_GetMappedPatch and what it calls in hw_cache.c (with its lookup table), with the casts the C++ harness needs."""
+    code = cache.section("// [ZE]: BEGIN mapped patch lookup cache", "// [ZE]: END mapped patch lookup cache") + "\n"
+    code += "\n".join(cache.function(name) for name in [
+        "HWR_ColormapGeneration", "HWR_ColormapUnchanged", "HWR_UseMappedMipmap", "HWR_GetMappedPatchWith",
         "HWR_GetMappedPatch", "HWR_GetMappedPatchImmutable"])
     return code.replace(
         "grPatch = patch->hardware;", "grPatch = (GLPatch_t *)patch->hardware;").replace(
@@ -1607,10 +1608,12 @@ def generate(engine, output):
     colormap_draw = "\n".join([
         draw_source.section("#define DEFAULT_TT_CACHE_INDEX MAXSKINS", "CV_PossibleValue_t Color_cons_t"),
         draw_source.function("R_GetTranslationColormap"), draw_source.function("R_FlushTranslationColormapCache")])
+    # The lookup table comes with mapped_patch_functions, and HWR_FreeTextureColormaps clears it, so it follows them.
     colormap_cache = "\n".join([cache.function(name).replace(
         "= patch->hardware;", "= (GLPatch_t *)patch->hardware;") for name in [
-        "HWR_LoadPatchMipmap", "HWR_UpdatePatchMipmap", "HWR_GetPatch", "HWR_FreeTextureColormaps"]]
-        + [mapped_patch_functions(cache)])
+        "HWR_LoadPatchMipmap", "HWR_UpdatePatchMipmap", "HWR_GetPatch"]]
+        + [mapped_patch_functions(cache), cache.function("HWR_FreeTextureColormaps").replace(
+            "= patch->hardware;", "= (GLPatch_t *)patch->hardware;")])
     mapped_stamp = "grMipmap->colormap->generation = HWR_ColormapGeneration(colormap, immutable);"
     colormap_mutations = {
         "no_bump_on_rebuild": (colormap_draw,
@@ -1628,15 +1631,30 @@ def generate(engine, output):
             "(colormap->generation != 0 && colormap->generation == r_translation_colormap_generation)",
             "(colormap->generation == r_translation_colormap_generation || colormap->generation == 0)"),
         "changed_copy_stamped": (colormap_cache,
-            mapped_stamp + "\n\t\t\t\tHWR_UpdatePatchMipmap", "grMipmap->colormap->generation = r_translation_colormap_generation;\n\t\t\t\tHWR_UpdatePatchMipmap"),
+            mapped_stamp + "\n\t\tHWR_UpdatePatchMipmap", "grMipmap->colormap->generation = r_translation_colormap_generation;\n\t\tHWR_UpdatePatchMipmap"),
         "made_copy_stamped": (colormap_cache,
             "newMipmap->colormap->generation = HWR_ColormapGeneration(colormap, immutable);", "newMipmap->colormap->generation = r_translation_colormap_generation;"),
         "found_copy_stamped": (colormap_cache,
-            "\t\t\t\tif (grMipmap->colormap->generation || immutable)\n\t\t\t\t\t" + mapped_stamp,
-            "\t\t\t\tgrMipmap->colormap->generation = r_translation_colormap_generation;"),
+            "\t\tif (grMipmap->colormap->generation || immutable)\n\t\t\t" + mapped_stamp,
+            "\t\tgrMipmap->colormap->generation = r_translation_colormap_generation;"),
         "list_drops_the_rest": (colormap_cache,
             "grMipmap->nextcolormap = grPatch->mipmap->nextcolormap;", "grMipmap->nextcolormap = NULL;"),
         "list_keeps_the_gap": (colormap_cache, "previous->nextcolormap = grMipmap->nextcolormap;", ""),
+        # The lookup table in front of the list: each control breaks one piece of the argument that a hit is the mipmap
+        # the walk would have found, and that no slot outlives what it points to.
+        "table_not_cleared_on_free": (colormap_cache, "\tHWR_InvalidateMappedPatchCache();\n", ""),
+        "table_never_cleared": (colormap_cache,
+            "\tif (!hwr_mapped_patch_cache_dirty)\n\t\treturn;", "\tif (true)\n\t\treturn;"),
+        "table_keeps_slots": (colormap_cache,
+            "\tmemset(hwr_mapped_patch_cache, 0, sizeof hwr_mapped_patch_cache);", "\t(void)0;"),
+        "table_matches_patch_only": (colormap_cache,
+            "slot->patch == grPatch && slot->colormap == colormap", "slot->patch == grPatch"),
+        "table_matches_colormap_only": (colormap_cache,
+            "slot->patch == grPatch && slot->colormap == colormap", "slot->colormap == colormap"),
+        "table_hit_skips_comparison": (colormap_cache,
+            "HWR_UseMappedMipmap(patch, slot->mipmap, colormap, immutable);", "HWR_LoadPatchMipmap(patch, slot->mipmap);"),
+        "table_found_stores_wrong_mipmap": (colormap_cache, "slot->mipmap = grMipmap;", "slot->mipmap = previous;"),
+        "table_made_stores_wrong_mipmap": (colormap_cache, "slot->mipmap = newMipmap;", "slot->mipmap = grPatch->mipmap;"),
     }
     for name, (text, old, new) in colormap_mutations.items():
         if text.count(old) != 1:
