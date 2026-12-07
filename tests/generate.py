@@ -495,6 +495,46 @@ def generate_angle_fixed(engine, templates, output):
     }, output / "angle_fixed.cpp")
 
 
+def check_sprite_flag_users(hardware):
+    """The sorted pass must read the flag and count HWR_SortVisSprites makes, not ask the sprites' objects again.
+
+    HWR_SpriteNeedsSorting is called by HWR_MarkSpriteSorting alone, which only HWR_SortVisSprites calls; the pass's users
+    (HWR_DrawSprites, HWR_InsertTransparentSprites, HWR_TransparentSpriteCount) read spr->needsSorting or the count; and the view
+    pass clears its sprites, then sorts them, before it draws them or asks the count. Comments are stripped first."""
+    code = blank_syntax(hardware.text)
+    def body(name):
+        return blank_syntax(hardware.function(name))
+    if len(re.findall(r"\bHWR_SpriteNeedsSorting\s*\(", code)) != 2:
+        raise ValueError("HWR_SpriteNeedsSorting must be defined once and called once (by HWR_MarkSpriteSorting)")
+    if not re.search(r"\bHWR_SpriteNeedsSorting\s*\(", body("HWR_MarkSpriteSorting")):
+        raise ValueError("HWR_MarkSpriteSorting must call HWR_SpriteNeedsSorting")
+    if len(re.findall(r"\bHWR_MarkSpriteSorting\s*\(", code)) != 2 \
+            or not re.search(r"\bHWR_MarkSpriteSorting\s*\(", body("HWR_SortVisSprites")):
+        raise ValueError("HWR_SortVisSprites must call HWR_MarkSpriteSorting, and nothing else may")
+    if not re.search(r"\bgl_transparentspritecount\s*=\s*0\s*;", body("HWR_SortVisSprites")):
+        raise ValueError("HWR_SortVisSprites must reset the transparent sprite count")
+    for name in ("HWR_DrawSprites", "HWR_InsertTransparentSprites"):
+        if not re.search(r"->needsSorting\b", body(name)):
+            raise ValueError(f"{name} must read the sprite's needsSorting")
+    if not re.search(r"return\s+gl_transparentspritecount\s*;", body("HWR_TransparentSpriteCount")):
+        raise ValueError("HWR_TransparentSpriteCount must return the count HWR_SortVisSprites made")
+    # gl_transparentspritecount's writers: the clear, the sort, and the marker, and no other
+    writers = {name for name in ("HWR_ClearSprites", "HWR_SortVisSprites", "HWR_MarkSpriteSorting", "HWR_NewVisSprite")
+               if re.search(r"\bgl_transparentspritecount\s*(?:\+?=(?!=))", body(name))}
+    if writers != {"HWR_ClearSprites", "HWR_SortVisSprites", "HWR_MarkSpriteSorting"}:
+        raise ValueError(f"The transparent sprite count is written by {sorted(writers)}")
+    if len(re.findall(r"\bgl_transparentspritecount\s*\+?=(?!=)", code)) != 3:
+        raise ValueError("Something besides HWR_ClearSprites, HWR_SortVisSprites, and HWR_MarkSpriteSorting writes the count")
+    # The view pass: clear, then (after the sprites are projected) sort, then draw and ask the count
+    view = body("HWR_RenderViewPass")
+    order = [view.find(call) for call in ("HWR_ClearSprites(", "HWR_SortVisSprites(", "HWR_DrawSprites(", "HWR_TransparentSpriteCount(")]
+    if -1 in order or order != sorted(order):
+        raise ValueError("HWR_RenderViewPass must clear the sprites, sort them, then draw them and ask the count")
+    # Nothing between the sort and the draws adds a sprite
+    if re.search(r"\bHWR_NewVisSprite\s*\(", view[order[1]:]):
+        raise ValueError("A sprite is added after the sort in HWR_RenderViewPass")
+
+
 def generate(engine, output):
     output.mkdir(parents=True, exist_ok=True)
     templates = Path(__file__).parent / "templates"
@@ -1956,6 +1996,7 @@ def generate(engine, output):
         "SHADOW_SHEAR": hardware.function("HWR_ShadowDrawShear"),
         "SPRITE_VERTICES": hardware.function("HWR_SpriteVertices"),
         "SORT_MACROS": hardware.section("// [ZE]: Upstream sorted with the C library's qsort", SORT_MACROS_END),
+        "MARK": hardware.function("HWR_SpriteNeedsSorting") + hardware.function("HWR_MarkSpriteSorting"),
         "DRAW_NODES": hardware.section("// A drawnode is something", "//\n// HWR_CreateDrawNodes\n"),
         "ADD_WALL": hardware.function("HWR_AddTransparentWall"),
         "CREATE_NODES": hardware.function("HWR_CreateDrawNodes"),
@@ -1998,6 +2039,7 @@ def generate(engine, output):
         "SORT_MACROS": hardware.section("// [ZE]: Upstream sorted with the C library's qsort", SORT_MACROS_END),
         "KEY": hardware.section("// [ZE]: Upstream sorted gl_vsprorder directly", "// [ZE]: The comparator's transparency expression"),
         "TRANSPARENCY": hardware.function("HWR_SpriteSortTransparency"),
+        "MARK": hardware.function("HWR_SpriteNeedsSorting") + hardware.function("HWR_MarkSpriteSorting"),
         "FILL": sprite_fill,
         "COMPARE": sprite_compare,
         "SORT": hardware.section("// [ZE]: The sort of the pointers to the keys", "// [ZE]: Fills the keys, sorts pointers")
@@ -2007,6 +2049,50 @@ def generate(engine, output):
         "BAD_FILL": sprite_fill.replace("HWR_FillSpriteSortKey(", "BadFillSpriteSortKey(")
             .replace(wrong_precip, "HWR_SpriteSortTransparency(spr->mobj->renderflags, spr->mobj->frame)"),
     }, output / "sprite_sort.cpp")
+
+    # The sprite flag and count: the production code, and copies of it with one mistake each that the test must notice
+    needs = hardware.function("HWR_SpriteNeedsSorting")
+    mark = hardware.function("HWR_MarkSpriteSorting")
+    sort = hardware.function("HWR_SortVisSprites")
+    clear = hardware.function("HWR_ClearSprites")
+    check_sprite_flag_users(hardware)
+    flag_mistakes = {
+        # name: (which piece, production text, the mistake)
+        "NO_COUNT_RESET": ("sort", "\tgl_transparentspritecount = 0; // [ZE]: Counted again below, for this pass's sprites.\n", ""),
+        "NO_CLEAR_RESET": ("clear", "\tgl_transparentspritecount = 0; // [ZE]: There are no sprites to count.\n", ""),
+        "NO_FLAG_WRITE": ("mark", "\tspr->needsSorting = needsSorting ? 1 : 0;\n", ""),
+        "FLAG_NEVER_CLEARED": ("mark", "\tspr->needsSorting = needsSorting ? 1 : 0;\n", "\tif (needsSorting) spr->needsSorting = 1;\n"),
+        "WRONG_COUNT": ("mark", "gl_transparentspritecount += needsSorting ? 1 : 0;", "gl_transparentspritecount += 1;"),
+        "NO_LINKDRAW": ("needs", "\t\t|| ((spr->mobj->flags2 & MF2_LINKDRAW) && spr->mobj->tracer)\n", ""),
+        "NO_SPRITECLIP": ("needs", "\n\t\t|| cv_debugrender_spriteclip.value;", ";"),
+    }
+    pieces = {"needs": needs, "mark": mark, "sort": sort, "clear": clear}
+    controls, variants = [], []
+    for name, (piece, good, bad) in flag_mistakes.items():
+        texts = dict(pieces)
+        if texts[piece].count(good) != 1:
+            raise ValueError(f"Could not inject the sprite flag negative control {name}")
+        texts[piece] = texts[piece].replace(good, bad)
+        suffix = "_" + name
+        for key, old in (("needs", "HWR_SpriteNeedsSorting("), ("mark", "HWR_MarkSpriteSorting("),
+                         ("sort", "HWR_SortVisSprites("), ("clear", "HWR_ClearSprites(")):
+            for other in texts:
+                texts[other] = texts[other].replace(old, old[:-1] + suffix + "(")
+        controls.append("\n".join(texts[key] for key in ("needs", "mark", "sort", "clear")))
+        variants.append(f'{{"{name}", HWR_SortVisSprites{suffix}, HWR_ClearSprites{suffix}}}')
+    render(templates / "transparent_sprite_flag.cpp.in", {
+        "SORT_MACROS": hardware.section("// [ZE]: Upstream sorted with the C library's qsort", SORT_MACROS_END),
+        "KEY": hardware.section("// [ZE]: Upstream sorted gl_vsprorder directly", "// [ZE]: The comparator's transparency expression"),
+        "TRANSPARENCY": hardware.function("HWR_SpriteSortTransparency"),
+        "MARK": needs + mark,
+        "FILL": hardware.function("HWR_FillSpriteSortKey"),
+        "COMPARE": hardware.function("CompareVisSpriteKeys"),
+        "SORT": hardware.section("// [ZE]: The sort of the pointers to the keys", "// [ZE]: Fills the keys, sorts pointers") + sort,
+        "CLEAR": clear,
+        "COUNT": hardware.function("HWR_TransparentSpriteCount"),
+        "CONTROLS": "\n".join(controls),
+        "VARIANTS": "static const Variant variants[] = {" + ", ".join(variants) + "};",
+    }, output / "transparent_sprite_flag.cpp")
 
 
 if __name__ == "__main__":

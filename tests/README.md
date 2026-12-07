@@ -999,6 +999,32 @@ Use the CTest filter under Running to select the cases below by name.
   linkdraw-versus-other branch, and a precipitation sprite that takes its render
   flags from its object) must each change a result in some scene.
 
+- **Sprite sorted-pass flag:** run `ctest -R '^transparent_sprite_flag'` to check
+  the `needsSorting` flag and the transparent sprite count that
+  `HWR_SortVisSprites` (through `HWR_MarkSpriteSorting`) keeps for the sorted
+  pass. The test extracts `HWR_SpriteNeedsSorting`, `HWR_MarkSpriteSorting`, the
+  sort with its key and comparator, `HWR_ClearSprites`, and
+  `HWR_TransparentSpriteCount` from `hw_main.c`. It runs 1,500 seeded sequences
+  of six views each (an empty one among them, with a stale count and wrong flags
+  planted before every sort, and a second sort of the same view) with opaque,
+  translucent, blended, always-on-top, linkdraw (with and without a tracer, and a
+  tracer without the flag), plain, bbox, and precipitation sprites (on objects
+  only as long as a `precipmobj_t`), with `cv_debugrender_spriteclip` on and off.
+  Every sprite's flag must be 0 or 1 as a written-out version of the rules says,
+  the production `HWR_SpriteNeedsSorting` must agree with it, and the count must
+  equal a fresh scan. It also checks sprites with no object (which only the
+  marker is asked about), a full store, and that the flag sits in the padding
+  after `rotateflags`. `tests/generate.py` checks the source: the sort is the only
+  caller of `HWR_MarkSpriteSorting`, which is the only caller of
+  `HWR_SpriteNeedsSorting`; `HWR_DrawSprites` and `HWR_InsertTransparentSprites`
+  read the flag; the count has three writers (the clear, the sort, and the
+  marker); and `HWR_RenderViewPass` clears, sorts, then draws and asks the count.
+  Seven negative controls (copies of the code with no count reset in the sort, no
+  count reset in the clear, no flag write, a flag that is never cleared, a count
+  of every sprite, no linkdraw test, and no `debugrender_spriteclip` test) must each be
+  noticed. `sprite_sort` and `transparency` check the same flag and count in their
+  own scenes.
+
 - **Sprite brightmaps:** run `ctest -R '^sprite_brightmap'` to check brightmap
   admission, rotation, cache lifetime, and binding. The test runs the shared
   Software lookup, real patch converters and pixel reader, production sprite

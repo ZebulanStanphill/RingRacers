@@ -86,6 +86,7 @@ typedef struct gl_vissprite_s
 
 	UINT32 renderflags;
 	UINT8 rotateflags;
+	UINT8 needsSorting; // [ZE]: Drawn in the sorted pass with the translucent surfaces; set by HWR_SortVisSprites (fits in padding).
 
 	boolean flip, vflip;
 	boolean precip; // Tails 08-25-2002

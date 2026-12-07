@@ -40,6 +40,7 @@ UINT8 paused;
 FTransform atransform{};
 static sector_t *gl_frontsector;
 static UINT32 gl_visspritecount;
+static size_t gl_transparentspritecount;
 static gl_vissprite_t testSprites[64];
 gl_vissprite_t *gl_vsprorder[MAXVISSPRITES];
 static mobj_t mobjs[64];
@@ -135,6 +136,7 @@ boolean HWR_DrawModel(gl_vissprite_t *spr) {
 @@SPRITE_VERTICES@@
 #define ABS(x) ((x) < 0 ? -(x) : (x))
 @@SORT_MACROS@@
+@@MARK@@
 @@DRAW_NODES@@
 @@ADD_WALL@@
 static std::vector<std::pair<sector_t *, boolean>> fogFaces;
@@ -210,6 +212,9 @@ static void wall(float depth, int id = 1, float lateral = 0, float height = 0) {
     HWR_AddTransparentWall(v, &surf, PF_NoTexture, PF_NoTexture, PF_Translucent|PF_NoTexture, false, id, nullptr);
 }
 static void finish() {
+    // What HWR_SortVisSprites does for each sprite of a pass, which the scene above has not run (it set gl_vsprorder itself)
+    gl_transparentspritecount = 0;
+    for (UINT32 i = 0; i < gl_visspritecount; i++) HWR_MarkSpriteSorting(&testSprites[i]);
     HWR_DrawSprites(); HWR_CreateDrawNodes();
     assert(modelLighting == 0);
     assert(numwalls == 0 && numplanes == 0 && numpolyplanes == 0);

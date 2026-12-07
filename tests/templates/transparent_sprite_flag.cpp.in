@@ -1,0 +1,287 @@
+// The sorted pass reads each sprite's needsSorting and one count of those sprites, both worked out once by HWR_SortVisSprites
+// (HWR_MarkSpriteSorting); upstream's sorted pass asked every sprite's object four times instead. This runs the production
+// sort over random scenes, view after view, and checks the flag of every sprite and the count against a fresh scan.
+#include <algorithm>
+#include <cassert>
+#include <cstddef>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <memory>
+#include <random>
+#include <vector>
+#include "doomdef.h"
+#include "p_mobj.h"
+#include "p_pspr.h"
+#include "r_defs.h"
+#include "r_things.h"
+#include "r_main.h"
+#include "hardware/hw_glob.h"
+#undef min
+#undef max
+
+// The flag fits in the padding after rotateflags, so the struct grows by nothing.
+static_assert(offsetof(gl_vissprite_t, needsSorting) == offsetof(gl_vissprite_t, rotateflags) + 1, "needsSorting follows rotateflags");
+static_assert(offsetof(gl_vissprite_t, flip) == offsetof(gl_vissprite_t, rotateflags) + 4, "the flag is in what was padding");
+
+// Stand-ins for the sprite store: a scene fills testSprites and sets gl_visspritecount.
+static UINT32 gl_visspritecount;
+static size_t gl_transparentspritecount;
+consvar_t cv_debugrender_spriteclip{};
+static gl_vissprite_t testSprites[MAXVISSPRITES];
+gl_vissprite_t *gl_vsprorder[MAXVISSPRITES];
+static gl_vissprite_t *HWR_GetVisSprite(UINT32 n) { assert(n < MAXVISSPRITES); return &testSprites[n]; }
+void I_Error(const char *, ...) { std::abort(); }
+
+@@SORT_MACROS@@
+@@KEY@@
+@@TRANSPARENCY@@
+@@MARK@@
+@@FILL@@
+@@COMPARE@@
+@@SORT@@
+@@CLEAR@@
+@@COUNT@@
+
+// Copies of the same code with one mistake each, which the checks below must notice.
+@@CONTROLS@@
+
+struct Scene {
+    std::vector<std::unique_ptr<mobj_t>> mobjs;
+    std::vector<std::unique_ptr<precipmobj_t>> precips;
+    std::vector<mobj_t *> tracers;
+};
+
+struct Rng {
+    std::mt19937_64 engine;
+    explicit Rng(uint64_t seed) : engine(seed) {}
+    uint32_t below(uint32_t n) { return (uint32_t)(engine() % n); }
+    bool chance(uint32_t percent) { return below(100) < percent; }
+    // Each bit the answer reads is set on its own, over bits the answer ignores
+    UINT32 renderflags() {
+        UINT32 flags = (UINT32)engine() & ~(UINT32)(RF_TRANSMASK | RF_BLENDMASK | RF_ALWAYSONTOP);
+        if (chance(15)) flags |= (UINT32)(1 + below(7)) << RF_TRANSSHIFT;
+        if (chance(10)) flags |= (UINT32)engine() & RF_BLENDMASK;
+        if (chance(12)) flags |= RF_ALWAYSONTOP;
+        return flags;
+    }
+    UINT32 frame() {
+        UINT32 frame = (UINT32)engine() & ~(UINT32)(FF_TRANSMASK | FF_BLENDMASK);
+        if (chance(15)) frame |= (UINT32)(1 + below(7)) << FF_TRANSSHIFT;
+        if (chance(8)) frame |= (UINT32)engine() & FF_BLENDMASK;
+        return frame;
+    }
+};
+
+static mobj_t *NewMobj(Scene &scene, Rng &rng)
+{
+    scene.mobjs.emplace_back(new mobj_t());
+    mobj_t *mo = scene.mobjs.back().get();
+    memset((void *)mo, 0, sizeof(*mo));
+    mo->renderflags = rng.renderflags();
+    mo->frame = rng.frame();
+    mo->flags2 = rng.chance(50) ? MF2_LINKDRAW : 0;
+    return mo;
+}
+
+// A scene of count sprites. Without nullMobj, every sprite can go through the sort (a non-bbox sprite always has an object
+// there); with it, some have no object at all, which only HWR_SpriteNeedsSorting is asked about.
+static void MakeScene(Scene &scene, Rng &rng, UINT32 count, bool nullMobj)
+{
+    UINT32 pool = 1 + rng.below(4);
+    for (UINT32 i = 0; i < pool; i++) scene.tracers.push_back(NewMobj(scene, rng));
+    gl_visspritecount = count;
+    for (UINT32 i = 0; i < count; i++) {
+        gl_vissprite_t *spr = &testSprites[i];
+        memset((void *)spr, 0, sizeof(*spr));
+        spr->tz = (float)(int)rng.below(20);
+        spr->tracertz = (float)(int)rng.below(20);
+        spr->dispoffset = (INT32)rng.below(5) - 2;
+        uint32_t kind = rng.below(100);
+        if (kind < 10) {
+            // bbox: nothing else is read, so its object is null or a dangling pointer
+            spr->bbox = true;
+            spr->mobj = rng.chance(50) ? nullptr : reinterpret_cast<mobj_t *>(uintptr_t(1) << 40);
+            spr->precip = rng.chance(50);
+        } else if (nullMobj && kind < 18) {
+            spr->mobj = nullptr;
+            spr->precip = rng.chance(50);
+        } else if (kind < 35) {
+            // Precipitation, on an object only as long as a precipmobj_t, whose tracer and flags2 are not there to read; what a
+            // wrongly read flags2 would say is written where the mobj_t's flags2 is
+            spr->precip = true;
+            scene.precips.emplace_back(new precipmobj_t());
+            precipmobj_t *pm = scene.precips.back().get();
+            memset((void *)pm, 0, sizeof(*pm));
+            pm->renderflags = rng.renderflags();
+            pm->frame = rng.frame();
+            static_assert(offsetof(mobj_t, flags2) + sizeof(UINT32) <= sizeof(precipmobj_t), "flags2 is inside a precipmobj_t");
+            static_assert(offsetof(mobj_t, tracer) >= sizeof(precipmobj_t), "tracer is past the end of a precipmobj_t");
+            UINT32 linkflag = MF2_LINKDRAW;
+            memcpy(reinterpret_cast<char *>(pm) + offsetof(mobj_t, flags2), &linkflag, sizeof(linkflag));
+            spr->mobj = reinterpret_cast<mobj_t *>(pm);
+        } else {
+            mobj_t *mo = NewMobj(scene, rng);
+            if (kind < 60) {
+                // linkdraw: the flag and a tracer from the pool
+                mo->flags2 |= MF2_LINKDRAW;
+                mo->tracer = scene.tracers[rng.below((uint32_t)scene.tracers.size())];
+                // Often nothing else makes it sorted, so only the linkdraw test can
+                if (rng.chance(60)) { mo->renderflags &= ~(UINT32)(RF_TRANSMASK | RF_BLENDMASK | RF_ALWAYSONTOP); mo->frame &= ~(UINT32)(FF_TRANSMASK | FF_BLENDMASK); }
+            } else if (kind < 70) {
+                mo->flags2 |= MF2_LINKDRAW; // flag without a tracer
+            } else if (kind < 80) {
+                mo->flags2 &= ~(UINT32)MF2_LINKDRAW; // tracer without the flag
+                mo->tracer = scene.tracers[rng.below((uint32_t)scene.tracers.size())];
+            } else if (kind < 90) {
+                // Plain, so that only cv_debugrender_spriteclip can make it sorted
+                mo->flags2 &= ~(UINT32)MF2_LINKDRAW;
+                mo->renderflags &= ~(UINT32)(RF_TRANSMASK | RF_BLENDMASK | RF_ALWAYSONTOP);
+                mo->frame &= ~(UINT32)(FF_TRANSMASK | FF_BLENDMASK);
+            }
+            spr->mobj = mo;
+        }
+    }
+}
+
+struct Variant {
+    const char *name;
+    void (*sort)(void);
+    void (*clear)(void);
+};
+
+@@VARIANTS@@
+
+// The answer written out from what the sorted pass is for, apart from the production function.
+static bool Expected(const gl_vissprite_t *spr)
+{
+    if (spr->bbox || !spr->mobj) return false;
+    if (spr->precip) {
+        UINT32 frame = reinterpret_cast<const precipmobj_t *>(spr->mobj)->frame;
+        return (frame & FF_TRANSMASK) || (frame & FF_BLENDMASK);
+    }
+    const mobj_t *mo = spr->mobj;
+    return (mo->renderflags & RF_TRANSMASK) || (mo->renderflags & RF_BLENDMASK) || (mo->renderflags & RF_ALWAYSONTOP)
+        || (mo->frame & FF_TRANSMASK) || (mo->frame & FF_BLENDMASK)
+        || ((mo->flags2 & MF2_LINKDRAW) && mo->tracer) || cv_debugrender_spriteclip.value;
+}
+
+// Sets what a pass would find before its sort (flags and count that are wrong, so a sort that doesn't write them is noticed),
+// runs the variant's sort, and returns whether every flag and the count are what a fresh scan says.
+static bool CheckPass(const Variant &v, Rng &rng, UINT32 count, bool viaSort, size_t *totalTransparent)
+{
+    for (UINT32 i = 0; i < count; i++) {
+        static const UINT8 poison[] = {0, 1, 0xAA, 1, 0};
+        testSprites[i].needsSorting = poison[rng.below(5)];
+    }
+    gl_transparentspritecount = 1 + rng.below(50); // a stale count from another view
+    if (viaSort) {
+        v.sort();
+    } else {
+        gl_transparentspritecount = 0;
+        for (UINT32 i = 0; i < count; i++) HWR_MarkSpriteSorting(&testSprites[i]);
+    }
+    size_t expected = 0;
+    for (UINT32 i = 0; i < count; i++) {
+        bool want = Expected(&testSprites[i]);
+        if (testSprites[i].needsSorting != (want ? 1 : 0)) return false;
+        // The production answer is the same as the written-out one
+        if (HWR_SpriteNeedsSorting(&testSprites[i]) != want) { fprintf(stderr, "HWR_SpriteNeedsSorting differs from the expected answer\n"); std::exit(1); }
+        expected += want;
+    }
+    *totalTransparent += expected;
+    return gl_transparentspritecount == expected && HWR_TransparentSpriteCount() == expected;
+}
+
+// Several views one after the other, like the passes of a frame (portals and the skybox included), each with its own sprites:
+// the clear, the sort, then every flag and the count. The count after a clear alone is checked as well.
+static bool RunViews(const Variant &v, uint64_t seed, size_t *totalTransparent, int *sortedViews)
+{
+    Rng rng(seed);
+    for (int view = 0; view < 6; view++) {
+        Scene scene;
+        cv_debugrender_spriteclip.value = rng.chance(20);
+        UINT32 count = view == 2 ? 0 : rng.chance(10) ? 0 : rng.chance(5) ? 150 + rng.below(100) : rng.below(30);
+        MakeScene(scene, rng, count, false);
+        gl_transparentspritecount = 1 + rng.below(50);
+        v.clear();
+        if (gl_visspritecount == 0 && HWR_TransparentSpriteCount() != 0) return false; // a view with no sprites counts none
+        // ClearSprites emptied the store; the view then projects its sprites again
+        gl_visspritecount = count;
+        for (UINT32 i = 0; i < MAXVISSPRITES; i++) gl_vsprorder[i] = nullptr;
+        if (!CheckPass(v, rng, count, true, totalTransparent)) return false;
+        ++*sortedViews;
+        // The sort kept every sprite
+        std::vector<gl_vissprite_t *> sorted(gl_vsprorder, gl_vsprorder + count);
+        std::sort(sorted.begin(), sorted.end());
+        for (UINT32 i = 0; i < count; i++) if (sorted[i] != &testSprites[i]) return false;
+        // A second sort of the same view, after the first one's results: the same flags and count
+        if (!CheckPass(v, rng, count, true, totalTransparent)) return false;
+    }
+    return true;
+}
+
+// The clear on its own, with a count left from a view with sprites
+static bool ClearResetsCount(const Variant &v)
+{
+    gl_visspritecount = 9;
+    gl_transparentspritecount = 7;
+    v.clear();
+    return gl_visspritecount == 0 && HWR_TransparentSpriteCount() == 0;
+}
+
+int main()
+{
+    const Variant production = {"production", HWR_SortVisSprites, HWR_ClearSprites};
+    size_t transparent = 0;
+    int sortedViews = 0, sprites = 0;
+
+    // Production, over thousands of seeded view sequences
+    for (int seed = 0; seed < 1500; seed++) {
+        if (!RunViews(production, 0xF1A60000u + (uint64_t)seed, &transparent, &sortedViews)) {
+            fprintf(stderr, "view sequence %d: a flag or the count differs from a fresh scan\n", seed);
+            return 1;
+        }
+        if (!ClearResetsCount(production)) { fprintf(stderr, "view sequence %d: the clear left a count\n", seed); return 1; }
+    }
+    // Sprites with no object at all (nothing but the flag and the count are asked there; the sort never gets them)
+    for (int seed = 0; seed < 600; seed++) {
+        Rng rng(0xBEEF0000u + (uint64_t)seed);
+        Scene scene;
+        cv_debugrender_spriteclip.value = rng.chance(30);
+        UINT32 count = rng.below(60);
+        MakeScene(scene, rng, count, true);
+        if (!CheckPass(production, rng, count, false, &transparent)) {
+            fprintf(stderr, "null-object scene %d: a flag or the count differs from a fresh scan\n", seed);
+            return 1;
+        }
+        sprites += (int)count;
+    }
+    // A full store, and a store with one sprite
+    {
+        Rng rng(0xFEED);
+        Scene scene;
+        cv_debugrender_spriteclip.value = 0;
+        MakeScene(scene, rng, MAXVISSPRITES, false);
+        if (!CheckPass(production, rng, MAXVISSPRITES, true, &transparent)) { fprintf(stderr, "full store: a flag or the count differs\n"); return 1; }
+    }
+    if (transparent < 10000) { fprintf(stderr, "too few sorted sprites in the scenes: %zu\n", transparent); return 1; }
+
+    // Negative controls: each copy with its one mistake must be noticed
+    int noticed = 0;
+    for (const Variant &v : variants) {
+        bool failed = false;
+        size_t ignore = 0;
+        int ignoreViews = 0;
+        for (int seed = 0; seed < 300 && !failed; seed++)
+            failed = !RunViews(v, 0xF1A60000u + (uint64_t)seed, &ignore, &ignoreViews) || !ClearResetsCount(v);
+        if (!failed) { fprintf(stderr, "negative control %s was not noticed\n", v.name); return 1; }
+        ++noticed;
+    }
+    printf("%d sequences, %zu sorted sprites in %d sorted views, %d sprites without objects; %d negative controls noticed\n",
+        1500, transparent, sortedViews, sprites, noticed);
+    return 0;
+}

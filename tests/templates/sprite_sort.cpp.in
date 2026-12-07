@@ -15,12 +15,15 @@
 #include "p_pspr.h"
 #include "r_defs.h"
 #include "r_things.h"
+#include "r_main.h"
 #include "hardware/hw_glob.h"
 #undef min
 #undef max
 
 // Stand-ins for the sprite store: a scene fills testSprites and sets gl_visspritecount.
 static UINT32 gl_visspritecount;
+static size_t gl_transparentspritecount;
+consvar_t cv_debugrender_spriteclip{};
 static gl_vissprite_t testSprites[MAXVISSPRITES];
 gl_vissprite_t *gl_vsprorder[MAXVISSPRITES];
 static gl_vissprite_t *HWR_GetVisSprite(UINT32 n) { assert(n < MAXVISSPRITES); return &testSprites[n]; }
@@ -30,6 +33,7 @@ void I_Error(const char *, ...) { std::abort(); }
 @@SORT_MACROS@@
 @@KEY@@
 @@TRANSPARENCY@@
+@@MARK@@
 @@FILL@@
 @@COMPARE@@
 @@SORT@@
@@ -244,6 +248,13 @@ int main()
         for (UINT32 i = 0; i < MAXVISSPRITES; i++) gl_vsprorder[i] = nullptr;
         HWR_SortVisSprites();
         std::vector<gl_vissprite_t *> got(gl_vsprorder, gl_vsprorder + count);
+        // The sort also keeps whether each sprite is drawn in the sorted pass, and how many are (HWR_MarkSpriteSorting)
+        size_t sortedPass = 0;
+        for (UINT32 i = 0; i < count; i++) {
+            if (testSprites[i].needsSorting != (HWR_SpriteNeedsSorting(&testSprites[i]) ? 1 : 0)) { fprintf(stderr, "%s: a sprite's flag differs\n", Name("flag", scene)); return 1; }
+            sortedPass += testSprites[i].needsSorting;
+        }
+        if (gl_transparentspritecount != sortedPass) { fprintf(stderr, "%s: the count differs\n", Name("flag", scene)); return 1; }
         for (UINT32 i = count; i < MAXVISSPRITES; i++)
             if (gl_vsprorder[i]) { fprintf(stderr, "%s: wrote past the count\n", Name("order", scene)); return 1; }
         std::vector<gl_vissprite_t *> sortedSprites = got, input(count);

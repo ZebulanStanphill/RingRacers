@@ -4565,6 +4565,9 @@ void HWR_InitTextureMapping(void)
 // sprite translucency effects apply on the rendered view (instead of the background sky!!)
 
 static UINT32 gl_visspritecount;
+// [ZE]: How many of this pass's sprites have needsSorting set, worked out by HWR_SortVisSprites (upstream had no such sprite
+// flag or count; the sorted pass asked each sprite's object every time).
+static size_t gl_transparentspritecount;
 static gl_vissprite_t *gl_visspritechunks[MAXVISSPRITES >> VISSPRITECHUNKBITS] = {NULL};
 
 // --------------------------------------------------------------------------
@@ -4574,6 +4577,7 @@ static gl_vissprite_t *gl_visspritechunks[MAXVISSPRITES >> VISSPRITECHUNKBITS] =
 static void HWR_ClearSprites(void)
 {
 	gl_visspritecount = 0;
+	gl_transparentspritecount = 0; // [ZE]: There are no sprites to count.
 }
 
 // --------------------------------------------------------------------------
@@ -5905,6 +5909,37 @@ static INT32 HWR_SpriteSortTransparency(int renderflags, int frame)
 		((frame & FF_TRANSMASK)>>FF_TRANSSHIFT);
 }
 
+// [ZE]: Whether the sprite is drawn in the sorted pass with the translucent surfaces (see HWR_CreateDrawNodes), instead of in the
+// ordinary one. HWR_MarkSpriteSorting asks it once per pass.
+static boolean HWR_SpriteNeedsSorting(const gl_vissprite_t *spr)
+{
+	UINT32 flags, frame;
+	if (spr->bbox || !spr->mobj)
+		return false;
+	if (spr->precip)
+		return (((const precipmobj_t *)spr->mobj)->frame & (FF_TRANSMASK|FF_BLENDMASK)) != 0;
+	flags = spr->mobj->renderflags;
+	frame = spr->mobj->frame;
+	return (flags & (RF_TRANSMASK|RF_BLENDMASK|RF_ALWAYSONTOP))
+		|| (frame & (FF_TRANSMASK|FF_BLENDMASK))
+		|| ((spr->mobj->flags2 & MF2_LINKDRAW) && spr->mobj->tracer)
+		|| cv_debugrender_spriteclip.value;
+}
+
+// [ZE]: Keeps the answer of HWR_SpriteNeedsSorting in the sprite and counts the sprites that say yes, while the sprite and its object
+// are already being read for the sort key. HWR_DrawSprites, HWR_InsertTransparentSprites, HWR_TransparentSpriteCount, and the
+// pass itself used to ask it again, each time reading the object's renderflags, frame, flags2, and tracer from memory the sort
+// had touched long before. Between this and the last of them nothing adds a sprite or changes the sprite or its object:
+// projection (HWR_ProjectSprite, HWR_ProjectPrecipitationSprite, HWR_ProjectBoundingBox) is over, the game does not run during
+// a view, and nothing in the pass writes the fields the answer reads. Portal and skybox views are whole passes of their own,
+// which finish before the pass that contains them clears its sprites.
+static void HWR_MarkSpriteSorting(gl_vissprite_t *spr)
+{
+	const boolean needsSorting = HWR_SpriteNeedsSorting(spr);
+	spr->needsSorting = needsSorting ? 1 : 0;
+	gl_transparentspritecount += needsSorting ? 1 : 0;
+}
+
 // [ZE]: Fills a key with what CompareVisSprites read from the sprite and its objects.
 static void HWR_FillSpriteSortKey(hwr_spritesortkey_t *key, gl_vissprite_t *spr)
 {
@@ -6032,10 +6067,13 @@ HWR_DEFINE_SORT(HWR_SortSpriteKeys, hwr_spritesortkey_t *, HWR_SPRITE_KEY_BEFORE
 static void HWR_SortVisSprites(void)
 {
 	UINT32 i;
+	gl_transparentspritecount = 0; // [ZE]: Counted again below, for this pass's sprites.
 	for (i = 0; i < gl_visspritecount; i++)
 	{
 		// [ZE]: Upstream stored the sprite in gl_vsprorder here.
-		HWR_FillSpriteSortKey(&hwr_spritesortkeys[i], HWR_GetVisSprite(i));
+		gl_vissprite_t *spr = HWR_GetVisSprite(i);
+		HWR_FillSpriteSortKey(&hwr_spritesortkeys[i], spr);
+		HWR_MarkSpriteSorting(spr);
 		hwr_spritesortorder[i] = &hwr_spritesortkeys[i];
 	}
 	// [ZE]: Upstream called qsort here.
@@ -6329,21 +6367,6 @@ static void HWR_BeginSpriteDraw(void);
 static void HWR_EndSpriteDraw(void);
 static void HWR_DrawVisSprite(gl_vissprite_t *spr);
 
-static boolean HWR_SpriteNeedsSorting(const gl_vissprite_t *spr)
-{
-	UINT32 flags, frame;
-	if (spr->bbox || !spr->mobj)
-		return false;
-	if (spr->precip)
-		return (((const precipmobj_t *)spr->mobj)->frame & (FF_TRANSMASK|FF_BLENDMASK)) != 0;
-	flags = spr->mobj->renderflags;
-	frame = spr->mobj->frame;
-	return (flags & (RF_TRANSMASK|RF_BLENDMASK|RF_ALWAYSONTOP))
-		|| (frame & (FF_TRANSMASK|FF_BLENDMASK))
-		|| ((spr->mobj->flags2 & MF2_LINKDRAW) && spr->mobj->tracer)
-		|| cv_debugrender_spriteclip.value;
-}
-
 static void HWR_TransparencyBoundsInit(hwr_transbounds_t *bounds)
 {
 	memset(bounds, 0, sizeof(*bounds));
@@ -6483,13 +6506,10 @@ static int HWR_CompareTransparentSprites(const void *a, const void *b)
 	return first->sequence < second->sequence ? -1 : first->sequence != second->sequence;
 }
 
+// [ZE]: Counted by HWR_SortVisSprites (HWR_MarkSpriteSorting); upstream had no transparent sprites to count.
 static size_t HWR_TransparentSpriteCount(void)
 {
-	size_t count = 0;
-	UINT32 i;
-	for (i = 0; i < gl_visspritecount; ++i)
-		count += HWR_SpriteNeedsSorting(HWR_GetVisSprite(i));
-	return count;
+	return gl_transparentspritecount;
 }
 
 static float HWR_TransparencySpriteDepth(gl_vissprite_t *spr, const hwr_transbounds_t *bounds)
@@ -6551,7 +6571,7 @@ static size_t HWR_InsertTransparentSprites(size_t faces, size_t sprites)
 		hwr_transbounds_t projected;
 		FOutVector v[4] = {{0}};
 		boolean onTop;
-		if (!HWR_SpriteNeedsSorting(spr))
+		if (!spr->needsSorting) // [ZE]: Set by HWR_SortVisSprites.
 			continue;
 		HWR_SpriteVertices(spr, v);
 		HWR_TransparencyBoundsInit(&projected);
@@ -6859,7 +6879,7 @@ static void HWR_DrawSprites(void)
 		gl_vissprite_t *spr = gl_vsprorder[i];
 		// Shadows stay on the ground pass so water/fog in front can affect them.
 		HWR_DrawSpriteShadow(spr, &skipshadow);
-		if (!HWR_SpriteNeedsSorting(spr))
+		if (!spr->needsSorting) // [ZE]: Set by HWR_SortVisSprites.
 			HWR_DrawVisSprite(spr);
 	}
 	HWR_EndSpriteDraw();
