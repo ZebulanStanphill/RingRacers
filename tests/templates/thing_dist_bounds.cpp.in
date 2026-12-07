@@ -1,0 +1,404 @@
+// Checks R_ThingWithinDist's early returns (limit_dist 0, MF_DRAWFROMFARAWAY, and bounds on FixedHypot) against a frozen copy
+// of upstream's function, which calls R_PointToDist first (fixtures/thing-dist-baseline.c). The production function is extracted
+// from r_things.cpp; R_PointToDist and R_PointToDist2 are the real ones from r_main.cpp, and FixedHypot is the real
+// production FixedHypot with the engine's tables (t_fsin.c and t_tan2a.c) and FixedDiv. Only an argument of exactly
+// INT32_MIN differs: upstream's FixedHypot indexes tantoangle[] outside the table for it (undefined), so the harness gives
+// those calls a fixed pseudo-random result that depends on the arguments alone. Both versions make the same call there,
+// so the result they get is the same whatever it is. Every call of FixedHypot is counted, which is every call of
+// R_PointToDist: the production function may skip it when the answer is known, and must skip it in the cases the bounds cover.
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <random>
+#include <vector>
+#include <unistd.h>
+#include "doomdef.h"
+#include "tables.h"
+#include "m_fixed.h"
+
+extern "C" void I_Error(const char *, ...) { std::fprintf(stderr, "I_Error\n"); _exit(1); }
+
+#include "t_fsin.c"
+#include "t_tan2a.c"
+@@FIXED_DIV2@@
+#define FixedHypot real_FixedHypot
+@@FIXED_HYPOT@@
+#undef FixedHypot
+
+static unsigned long long hypotCalls;
+
+// The production FixedHypot, except for an argument of exactly INT32_MIN.
+static fixed_t HarnessHypot(fixed_t x, fixed_t y)
+{
+	++hypotCalls;
+	if (x == INT32_MIN || y == INT32_MIN)
+	{
+		uint64_t h = (uint64_t)(uint32_t)x * 0x9E3779B97F4A7C15ull ^ (uint64_t)(uint32_t)y * 0xC2B2AE3D27D4EB4Full;
+		h ^= h >> 31;
+		h *= 0xD6E8FEB86659FD93ull;
+		h ^= h >> 32;
+		return (fixed_t)(uint32_t)h;
+	}
+	return real_FixedHypot(x, y);
+}
+
+fixed_t viewx, viewy;
+
+#define FixedHypot HarnessHypot
+@@POINT_TO_DIST@@
+#undef FixedHypot
+
+// The part of a mobj the function reads, and the flag it tests (the value is read from p_mobj.h).
+struct mobj_t
+{
+	fixed_t x, y;
+	UINT32 flags;
+};
+@@FLAG@@
+@@REFERENCE@@
+@@VERSIONS@@
+
+typedef boolean (*WithinFn)(mobj_t *, fixed_t);
+
+struct Variant
+{
+	const char *name;
+	WithinFn within;
+};
+
+static void Check(bool ok, const char *what)
+{
+	if (!ok)
+	{
+		std::printf("FAILED: %s\n", what);
+		std::fflush(stdout);
+		_exit(1);
+	}
+}
+
+static unsigned long long compared;
+static unsigned long long mismatches; // a different result, a distance computed where the bounds decide, or two distances
+static unsigned long long skipped; // calls of the version under test that computed no distance
+static unsigned long long decidedCases; // of all the calls compared, how many the bounds decide
+static unsigned long long computed; // calls that computed the distance
+static bool stopAtFirst; // a wrong version is done once it has been caught
+static bool Done() { return stopAtFirst && mismatches; }
+
+static const int64_t kSaturation = (int64_t)46340 << 14; // 759,234,560
+
+static fixed_t divisor(unsigned index)
+{
+	return FINESINE((tantoangle[index] + ANGLE_90) >> ANGLETOFINESHIFT);
+}
+
+static fixed_t Wrapped(fixed_t a, fixed_t b) { return (fixed_t)((uint32_t)a - (uint32_t)b); }
+
+struct Parts
+{
+	bool usable; // neither delta is INT32_MIN
+	int64_t hi, lo;
+};
+
+static Parts Split(int64_t dx, int64_t dy)
+{
+	Parts p = {dx != INT32_MIN && dy != INT32_MIN, 0, 0};
+	if (p.usable)
+	{
+		const int64_t ax = dx < 0 ? -dx : dx, ay = dy < 0 ? -dy : dy;
+		p.hi = ax > ay ? ax : ay;
+		p.lo = ax > ay ? ay : ax;
+	}
+	return p;
+}
+
+// Whether the bounds decide the answer, computed apart from the production text and with 64-bit arithmetic: limit_dist 0,
+// MF_DRAWFROMFARAWAY, hi above the limit, or hi below the saturation point with hi + lo within the limit.
+static bool Decided(int64_t dx, int64_t dy, int64_t limit, UINT32 flags)
+{
+	if (limit == 0 || (flags & MF_DRAWFROMFARAWAY))
+		return true;
+	const Parts p = Split(dx, dy);
+	return p.usable && (p.hi > limit || (p.hi < kSaturation && p.hi + p.lo <= limit));
+}
+
+// One thing, one view, one limit. The thing sits at (tx, ty) and the view at (vx, vy).
+static void Probe(WithinFn candidate, fixed_t tx, fixed_t ty, fixed_t vx, fixed_t vy, fixed_t limit, UINT32 flags)
+{
+	viewx = vx;
+	viewy = vy;
+	mobj_t thing = {tx, ty, flags};
+	hypotCalls = 0;
+	const boolean want = OriginalR_ThingWithinDist(&thing, limit);
+	Check(hypotCalls == 1, "upstream's function computes the distance exactly once");
+	hypotCalls = 0;
+	const boolean got = candidate(&thing, limit);
+	const unsigned long long calls = hypotCalls;
+	++compared;
+	const bool decided = Decided(Wrapped(tx, vx), Wrapped(ty, vy), limit, flags);
+	decidedCases += decided;
+	skipped += calls == 0;
+	computed += calls != 0;
+	if (calls > 1 || (decided && calls != 0) || want != got)
+		++mismatches;
+}
+
+static std::mt19937_64 rng(11);
+
+// A thing at offset (dx, dy) from a view somewhere in the full 32-bit range (the coordinates wrap).
+static void ProbeDelta(WithinFn candidate, int64_t dx, int64_t dy, fixed_t limit, UINT32 flags)
+{
+	const fixed_t vx = (fixed_t)(uint32_t)rng(), vy = (fixed_t)(uint32_t)rng();
+	Probe(candidate, (fixed_t)((uint32_t)vx + (uint32_t)dx), (fixed_t)((uint32_t)vy + (uint32_t)dy), vx, vy, limit, flags);
+}
+
+static const UINT32 kFlagSets[] = {0, MF_DRAWFROMFARAWAY, ~(UINT32)MF_DRAWFROMFARAWAY, 0xFFFFFFFFu, 1u << 9, 1u << 11};
+
+// The limits where the bounds change their answer for one offset: around hi, hi + lo, the distance itself, and the
+// saturation point, and the extremes.
+static std::vector<int64_t> Limits(int64_t dx, int64_t dy)
+{
+	std::vector<int64_t> limits = {0, 1, 2, -1, -2, INT32_MIN, INT32_MIN + 1, INT32_MAX, INT32_MAX - 1};
+	const Parts p = Split(dx, dy);
+	// For an INT32_MIN delta the distance is the harness's pseudo-random result.
+	const int64_t dist = p.usable ? (int64_t)real_FixedHypot((fixed_t)dx, (fixed_t)dy) : (int64_t)HarnessHypot((fixed_t)dx, (fixed_t)dy);
+	for (int64_t k = -2; k <= 2; ++k)
+	{
+		limits.push_back(dist + k);
+		if (p.usable)
+		{
+			limits.push_back(p.hi + k);
+			limits.push_back(p.hi + p.lo + k);
+			limits.push_back(p.hi + (p.lo >> 1) + k);
+			limits.push_back(p.hi + (p.lo >> 2) + k);
+		}
+		else
+			limits.push_back(k * 1000003);
+	}
+	std::vector<int64_t> inRange;
+	for (int64_t limit : limits)
+		if (limit >= INT32_MIN && limit <= INT32_MAX)
+			inRange.push_back(limit);
+	return inRange;
+}
+
+static void ProbeAllLimits(WithinFn candidate, int64_t dx, int64_t dy)
+{
+	for (int64_t limit : Limits(dx, dy))
+		for (UINT32 flags : kFlagSets)
+			ProbeDelta(candidate, dx, dy, (fixed_t)limit, flags);
+}
+
+// A few of the limits and flag sets, for the larger runs.
+static void ProbeSome(WithinFn candidate, int64_t dx, int64_t dy)
+{
+	const std::vector<int64_t> limits = Limits(dx, dy);
+	for (int n = 0; n < 6; ++n)
+		ProbeDelta(candidate, dx, dy, (fixed_t)limits[rng() % limits.size()], n < 4 ? 0 : kFlagSets[rng() % 6]);
+}
+
+static void run_checks(const Variant &v)
+{
+	WithinFn f = v.within;
+
+	// The thing's and the view's coordinates wrapping around: the offset is the wrapped difference, whatever the
+	// coordinates are.
+	const fixed_t coords[] = {INT32_MIN, INT32_MIN + 1, -1, 0, 1, INT32_MAX - 1, INT32_MAX};
+	for (fixed_t tx : coords)
+		for (fixed_t vx : coords)
+			for (fixed_t ty : coords)
+				for (fixed_t vy : coords)
+					for (fixed_t limit : {0, 1, 2, 65536, INT32_MAX, -1, INT32_MIN})
+						for (UINT32 flags : {(UINT32)0, (UINT32)MF_DRAWFROMFARAWAY})
+							Probe(f, tx, ty, vx, vy, limit, flags);
+
+	// Offsets of interest, all pairs of them, with every limit that matters and every set of flags: zero, one, the
+	// extremes, powers of two, the saturation point and its neighbors, and around the smallest and largest divisors.
+	std::vector<int64_t> values = {0, 1, 2, 3, 46339, 46340, 46341, 65535, 65536, 65537, INT32_MAX, INT32_MAX - 1, INT32_MIN,
+	                              INT32_MIN + 1, INT32_MIN + 2, kSaturation - 2, kSaturation - 1, kSaturation, kSaturation + 1,
+	                              kSaturation + 2, 16384, 16383, 16385, 759234559LL / 2, 759234560LL / 2};
+	for (int b = 2; b < 31; ++b)
+	{
+		values.push_back((int64_t)1 << b);
+		values.push_back(((int64_t)1 << b) - 1);
+		values.push_back(((int64_t)1 << b) + 1);
+	}
+	std::vector<int64_t> signed_values;
+	for (int64_t x : values)
+	{
+		signed_values.push_back(x);
+		if (x != 0 && x != INT32_MIN)
+			signed_values.push_back(-x);
+	}
+	for (int64_t dx : signed_values)
+		for (int64_t dy : signed_values)
+			if (!Done())
+				ProbeAllLimits(f, dx, dy);
+
+	// Every slope index (2,049 of them) over hi near the saturation point, near 65,536 and near hi = d * 16,384 for that
+	// index's own divisor, with lo chosen to give that index and the values on either side, in both orders and signs.
+	for (unsigned index = 0; index <= SLOPERANGE && !Done(); ++index)
+	{
+		const int64_t d = divisor(index);
+		const int64_t his[] = {kSaturation - 1, kSaturation, kSaturation + 1, 65536 * 100 + 7, ((int64_t)1 << 28) + 3,
+		                       d * 16384 - 1, d * 16384, d * 16384 + 1};
+		for (int64_t hi : his)
+		{
+			if (hi > INT32_MAX)
+				continue;
+			for (int64_t off : {0, 31})
+				for (int64_t adj : {-1, 0, 1})
+				{
+					int64_t lo = ((hi * (int64_t)(index * 32 + off)) >> 16) + adj;
+					if (lo < 0 || lo > hi)
+						continue;
+					const int64_t dist = real_FixedHypot((fixed_t)hi, (fixed_t)lo);
+					for (int64_t limit : {hi, hi + 1, hi + lo - 1, hi + lo, hi + lo + 1, dist - 1, dist, dist + 1})
+						if (limit >= INT32_MIN && limit <= INT32_MAX)
+						{
+							const int64_t sx = rng() % 2 ? hi : -hi, sy = rng() % 2 ? lo : -lo;
+							const bool swap = rng() % 2;
+							ProbeDelta(f, swap ? sy : sx, swap ? sx : sy, (fixed_t)limit, 0);
+							ProbeDelta(f, swap ? sy : sx, swap ? sx : sy, (fixed_t)limit, MF_DRAWFROMFARAWAY);
+						}
+				}
+		}
+	}
+
+	// Random offsets: realistic map scales (a few thousand units, with a view up to the size of the largest maps), the full 32-bit
+	// range, offsets that give a chosen slope index, offsets around the saturation point, and sums that wrap.
+	for (int n = 0; n < 1200000 && !Done(); ++n)
+	{
+		int64_t dx, dy;
+		switch (rng() % 6)
+		{
+		case 0: // map scales
+			dx = (int64_t)(rng() % (1ull << (16 + rng() % 14))) - (int64_t)(1ull << 15);
+			dy = (int64_t)(rng() % (1ull << (16 + rng() % 14))) - (int64_t)(1ull << 15);
+			break;
+		case 1: // the full 32-bit range
+			dx = (fixed_t)(uint32_t)rng();
+			dy = (fixed_t)(uint32_t)rng();
+			break;
+		case 2: // any number of bits
+			dx = (int64_t)(rng() & ((1ull << (1 + rng() % 31)) - 1)) * (rng() % 2 ? 1 : -1);
+			dy = (int64_t)(rng() & ((1ull << (1 + rng() % 31)) - 1)) * (rng() % 2 ? 1 : -1);
+			break;
+		case 3: // a chosen slope index
+		{
+			const int64_t hi = 1 + (int64_t)(rng() % (rng() % 2 ? 0x7FFFFFFEu : 0x30000000u));
+			dx = hi;
+			dy = (hi * (int64_t)(rng() % 65537)) >> 16;
+			if (rng() % 2) std::swap(dx, dy);
+			if (rng() % 2) dx = -dx;
+			if (rng() % 2) dy = -dy;
+			break;
+		}
+		case 4: // around the saturation point
+			dx = kSaturation + (int64_t)(rng() % 2001) - 1000 + (rng() % 2 ? (int64_t)(rng() % 70000) * 16384 - 100000000 : 0);
+			dy = dx - (int64_t)(rng() % 400000);
+			if (dy < 0) dy = -dy;
+			if (dx > INT32_MAX) dx = INT32_MAX;
+			if (rng() % 2) dx = -dx;
+			if (rng() % 2) dy = -dy;
+			break;
+		default: // either INT32_MIN
+			dx = rng() % 2 ? (int64_t)INT32_MIN : (fixed_t)(uint32_t)rng();
+			dy = dx == INT32_MIN ? (int64_t)(fixed_t)(uint32_t)rng() : (int64_t)INT32_MIN;
+			if (rng() % 2) std::swap(dx, dy);
+			break;
+		}
+		ProbeSome(f, dx, dy);
+	}
+}
+
+// The facts the bounds rest on, checked directly on the real FixedHypot and the engine's tables.
+static void CheckBounds()
+{
+	fixed_t lowest = INT32_MAX, highest = 0;
+	for (unsigned index = 0; index <= SLOPERANGE; ++index)
+	{
+		const int64_t d = divisor(index);
+		lowest = std::min(lowest, (fixed_t)d);
+		highest = std::max(highest, (fixed_t)d);
+		// 65,536^2 <= d * (65,536 + idx * 32): with idx * 32 <= lo * 65,536 / hi, this gives 65,536 * hi <= d * (hi + lo)
+		Check((uint64_t)65536 * 65536 <= (uint64_t)d * (65536 + (uint64_t)index * 32), "d * (65,536 + index * 32) is at least 65,536^2 for every index");
+		Check(d <= 65536, "no divisor is above 65,536 (so FixedDiv(hi, d) is at least hi)");
+	}
+	Check(lowest >= 46340, "no divisor is below 46,340");
+	Check(kSaturation == 759234560, "the saturation point is 46,340 << 14");
+	Check((kSaturation - 1) / 16384 < lowest, "below the saturation point hi / 16,384 is below every divisor, so FixedDiv does not saturate");
+	std::printf("  2,049 divisors, %d to %d\n", lowest, highest);
+
+	// The saturation guard is needed: at hi = 46,340 << 14 some slope has the smallest divisor, FixedDiv saturates, and
+	// the hypotenuse is INT32_MAX, far above hi + lo.
+	bool saturates = false;
+	for (unsigned index = 0; index <= SLOPERANGE; ++index)
+	{
+		const int64_t lo = (kSaturation * (int64_t)(index * 32)) >> 16;
+		if ((int64_t)real_FixedHypot((fixed_t)kSaturation, (fixed_t)lo) > kSaturation + lo)
+			saturates = true;
+	}
+	Check(saturates, "FixedHypot at the saturation point can exceed hi + lo (the guard is needed)");
+
+	// hi <= FixedHypot(dx, dy) always, and below the saturation point it is at most hi + lo.
+	unsigned long long checked = 0;
+	for (unsigned index = 0; index <= SLOPERANGE; ++index)
+		for (int64_t hi : {(int64_t)1, (int64_t)2, (int64_t)65535, (int64_t)65536, (int64_t)1000003, (int64_t)7 * 65536, (int64_t)1 << 24,
+		                   (int64_t)1 << 28, kSaturation / 2 + 1, kSaturation - 16384, kSaturation - 2, kSaturation - 1, kSaturation, kSaturation + 1,
+		                   (int64_t)INT32_MAX - 1, (int64_t)INT32_MAX})
+			for (int64_t off : {0, 1, 17, 31})
+				for (int64_t adj : {-2, -1, 0, 1, 2})
+				{
+					const int64_t lo = ((hi * (int64_t)(index * 32 + off)) >> 16) + adj;
+					if (lo < 0 || lo > hi)
+						continue;
+					const int64_t h = real_FixedHypot((fixed_t)hi, (fixed_t)lo);
+					Check(h >= hi, "FixedHypot is never below the larger argument");
+					if (hi < kSaturation)
+						Check(h <= hi + lo, "FixedHypot below the saturation point is at most hi + lo");
+					++checked;
+				}
+	for (int n = 0; n < 4000000; ++n)
+	{
+		const int64_t hi = 1 + (int64_t)(rng() & ((1ull << (1 + rng() % 31)) - 1)) % INT32_MAX;
+		const int64_t lo = (int64_t)(rng() & ((1ull << (1 + rng() % 31)) - 1)) % (hi + 1);
+		const int64_t h = real_FixedHypot((fixed_t)hi, (fixed_t)lo);
+		Check(h >= hi, "FixedHypot is never below the larger argument (random)");
+		if (hi < kSaturation)
+			Check(h <= hi + lo, "FixedHypot below the saturation point is at most hi + lo (random)");
+		const int64_t h2 = real_FixedHypot((fixed_t)-hi, (fixed_t)lo);
+		Check(h2 == h && real_FixedHypot((fixed_t)lo, (fixed_t)hi) == h, "FixedHypot ignores signs and order");
+		++checked;
+	}
+	std::printf("  %llu pairs: hi <= FixedHypot, and FixedHypot <= hi + lo below the saturation point\n", checked);
+}
+
+int main()
+{
+	std::printf("R_ThingWithinDist bounds\n");
+	CheckBounds();
+
+	static const Variant variants[] = {
+@@VARIANT_LIST@@
+	};
+	compared = mismatches = skipped = decidedCases = computed = 0;
+	run_checks(variants[0]);
+	std::printf("  production: %llu cases, %llu differences; %llu without a distance (%llu decided by the bounds), %llu with\n",
+	            compared, mismatches, skipped, decidedCases, computed);
+	Check(mismatches == 0, "the production R_ThingWithinDist returns what the frozen copy returns, and computes no distance where the bounds decide");
+	Check(compared > 15000000, "enough cases were compared");
+	Check(skipped >= decidedCases && skipped < compared && computed > compared / 50, "both ways through the function were taken often");
+
+	// Negative controls: each wrong version must differ from the frozen copy, or compute a distance where the bounds decide.
+	for (size_t m = 1; m < sizeof variants / sizeof variants[0]; ++m)
+	{
+		compared = mismatches = skipped = decidedCases = computed = 0;
+		stopAtFirst = true;
+		run_checks(variants[m]);
+		std::printf("  negative control %s: %s\n", variants[m].name, mismatches ? "caught" : "NOT CAUGHT");
+		Check(mismatches != 0, "a deliberately wrong R_ThingWithinDist is caught");
+	}
+	std::printf("ok\n");
+	return 0;
+}

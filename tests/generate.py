@@ -627,6 +627,81 @@ def generate_line_opening(engine, templates, output):
     }, output / "line_opening.cpp")
 
 
+def generate_thing_dist_bounds(engine, templates, output):
+    fixed = Source(engine / "src/m_fixed.c")
+    main = Source(engine / "src/r_main.cpp")
+    things = Source(engine / "src/r_things.cpp")
+    production = things.section("boolean R_ThingWithinDist (mobj_t *thing, fixed_t limit_dist)", "/* Check if precipitation may be drawn")
+    flag = re.findall(r"^\s*MF_DRAWFROMFARAWAY\s*=\s*(1<<\d+),", (engine / "src/p_mobj.h").read_text(encoding="utf-8"), re.MULTILINE)
+    if len(flag) != 1:
+        raise ValueError("Could not read MF_DRAWFROMFARAWAY from p_mobj.h")
+    # Each negative control makes one piece of the argument wrong. The replacements are code that occurs once in the production text
+    # (comments aside), and an unsigned negation stands where a mutant would negate INT32_MIN (undefined, so not a check).
+    early = "\tif (!limit_dist || (thing->flags & MF_DRAWFROMFARAWAY))\n"
+    guard = "\tif (dx != INT32_MIN && dy != INT32_MIN)\n"
+    lower = "\t\tif (hi > limit_dist)\n\t\t{\n\t\t\treturn false;\n"
+    upper = "\t\tif (hi < (46340 << 14) && (UINT32)hi + (UINT32)lo <= (UINT32)limit_dist)\n"
+    final = "\treturn R_PointToDist(thing->x, thing->y) <= limit_dist;\n"
+    wrap_x = "\t\tconst fixed_t ax = dx < 0 ? -dx : dx;\n"
+    wrap_y = "\t\tconst fixed_t ay = dy < 0 ? -dy : dy;\n"
+    unsafe_x = "\t\tconst fixed_t ax = dx < 0 ? (fixed_t)(0u - (UINT32)dx) : dx;\n"
+    unsafe_y = "\t\tconst fixed_t ay = dy < 0 ? (fixed_t)(0u - (UINT32)dy) : dy;\n"
+    mutations = {
+        "FLAG_NOT_TESTED": (early, "\tif (!limit_dist)\n"),
+        "ZERO_LIMIT_NOT_TESTED": (early, "\tif (thing->flags & MF_DRAWFROMFARAWAY)\n"),
+        "WRONG_FLAG": (early, "\tif (!limit_dist || (thing->flags & (MF_DRAWFROMFARAWAY << 1)))\n"),
+        "ALWAYS_WITHIN": (early, "\tif (1)\n"),
+        "DELTA_MIN_NOT_EXCLUDED": [(guard, "\tif (1)\n"), (wrap_x, unsafe_x), (wrap_y, unsafe_y)],
+        "ONLY_DY_EXCLUDED": [(guard, "\tif (dy != INT32_MIN)\n"), (wrap_x, unsafe_x), (wrap_y, unsafe_y)],
+        "ONLY_DX_EXCLUDED": [(guard, "\tif (dx != INT32_MIN)\n"), (wrap_x, unsafe_x), (wrap_y, unsafe_y)],
+        "LOWER_BOUND_AT_LIMIT": (lower, lower.replace("hi > limit_dist", "hi >= limit_dist")),
+        "LOWER_BOUND_PAST_LIMIT": (lower, lower.replace("hi > limit_dist", "hi - 1 > limit_dist")),
+        "LOWER_BOUND_ANSWERS_TRUE": (lower, lower.replace("return false;", "return true;")),
+        "LOWER_BOUND_ON_SMALLER": ("const fixed_t hi = ax > ay ? ax : ay;", "const fixed_t hi = ax > ay ? ay : ax;"),
+        "UPPER_BOUND_ON_LARGER": ("const fixed_t lo = ax > ay ? ay : ax;", "const fixed_t lo = ax > ay ? ax : ay;"),
+        "SATURATION_GUARD_REMOVED": (upper, upper.replace("hi < (46340 << 14) && ", "")),
+        "SATURATION_GUARD_INCLUSIVE": (upper, upper.replace("hi < (46340 << 14)", "hi <= (46340 << 14)")),
+        "SATURATION_GUARD_LOOSE": (upper, upper.replace("(46340 << 14)", "(46341 << 14)")),
+        "UPPER_BOUND_STRICT": (upper, upper.replace("<= (UINT32)limit_dist", "< (UINT32)limit_dist")),
+        "UPPER_BOUND_WITHOUT_LO": (upper, upper.replace("(UINT32)hi + (UINT32)lo", "(UINT32)hi + 0 * (UINT32)lo")),
+        "UPPER_BOUND_QUARTER_LO": (upper, upper.replace("(UINT32)hi + (UINT32)lo", "(UINT32)hi + ((UINT32)lo >> 2)")),
+        "UPPER_BOUND_ANSWERS_FALSE": (upper, upper + "\t\t{\n\t\t\treturn false;\n\t\t}\n\t\tif (0)\n"),
+        "FINAL_STRICT": (final, "\treturn R_PointToDist(thing->x, thing->y) < limit_dist;\n"),
+        "FINAL_ALWAYS_WITHIN": (final, "\t(void)R_PointToDist(thing->x, thing->y);\n\treturn true;\n"),
+        "DISTANCE_FIRST": ("\tif (!limit_dist || (thing->flags & MF_DRAWFROMFARAWAY))\n", "\t(void)R_PointToDist(thing->x, thing->y);\n\tif (!limit_dist || (thing->flags & MF_DRAWFROMFARAWAY))\n"),
+    }
+    code = blank_syntax(production)
+    mutations = {name: edit if isinstance(edit, list) else [edit] for name, edit in mutations.items()}
+    for name, edits in mutations.items():
+        for original, replacement in edits:
+            if production.count(original) != 1 or code.count(original) != 1 or original == replacement:
+                raise ValueError(f"Could not inject the R_ThingWithinDist {name} negative control")
+    renamed = ("R_ThingWithinDist",)
+
+    def version(space, text):
+        return ("".join(f"#define {name} {space}_{name}\n" for name in renamed) + text + "\n"
+                + "".join(f"#undef {name}\n" for name in renamed))
+
+    blocks = [version("prod", production)]
+    listing = ['\t\t{"production", prod_R_ThingWithinDist},']
+    for name, edits in mutations.items():
+        space = "mut_" + name.lower()
+        text = production
+        for original, replacement in edits:
+            text = text.replace(original, replacement, 1)
+        blocks.append(version(space, text))
+        listing.append(f'\t\t{{"{name}", {space}_R_ThingWithinDist}},')
+    render(templates / "thing_dist_bounds.cpp.in", {
+        "FIXED_DIV2": fixed.function("FixedDiv2"),
+        "FIXED_HYPOT": fixed.section("// [ZE]: FixedHypot's second division", "vector2_t *FV2_Load("),
+        "POINT_TO_DIST": main.function("R_PointToDist2") + main.function("R_PointToDist"),
+        "FLAG": f"static const UINT32 MF_DRAWFROMFARAWAY = {flag[0]};\n",
+        "REFERENCE": (templates.parent / "fixtures/thing-dist-baseline.c").read_text(encoding="utf-8"),
+        "VERSIONS": "\n".join(blocks),
+        "VARIANT_LIST": "\n".join(listing),
+    }, output / "thing_dist_bounds.cpp")
+
+
 def generate(engine, output):
     output.mkdir(parents=True, exist_ok=True)
     templates = Path(__file__).parent / "templates"
@@ -640,6 +715,7 @@ def generate(engine, output):
     generate_angle_fixed(engine, templates, output)
     generate_fixed_angle(engine, templates, output)
     generate_line_opening(engine, templates, output)
+    generate_thing_dist_bounds(engine, templates, output)
     generate_texture_anim(engine, templates, output)
     render(templates / "split_projection.cpp.in", {
         "TRANSFORM": Source(engine / "src/hardware/r_viberant/r_viberant.cpp").function("VibeRant_SetTransform"),
