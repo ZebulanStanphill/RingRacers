@@ -20,7 +20,7 @@ file(GLOB_RECURSE smoke_sources CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/a
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     ${smoke_sources} addons/shader-smoke/build.py addons/shader-smoke/D_ShaderSmoke_v1.pk3
     ${templates} fixtures/sprite-rotation-baseline.c source.py generate.py title_replay.py title_fixture.py title-shifts.ignorelist fixtures/title-map.json fixtures/title-znodes.bin fixtures/rhi_glsl_fragment_postimg.glsl fixtures/water-palace-horizons.json fixtures/water-palace-water.json
-    fixtures/block-lines-baseline.c fixtures/batch-sort-baseline.c fixtures/batch-pass-baseline.c fixtures/sprite-sort-baseline.c fixtures/pathfind-baseline.c
+    fixtures/block-lines-baseline.c fixtures/batch-sort-baseline.c fixtures/batch-pass-baseline.c fixtures/sprite-sort-baseline.c fixtures/sprite-draw-baseline.c fixtures/pathfind-baseline.c
     fixtures/mapped-patch-baseline.c fixtures/thing-check-order-baseline.inc fixtures/thing-walk-baseline.c fixtures/node-walk-baseline.inc fixtures/sight-lines-baseline.c fixtures/waypoint-best-baseline.inc fixtures/fixed-hypot-baseline.c fixtures/angle-fixed-baseline.c fixtures/scroll-baseline.c fixtures/texture-anim-baseline.c
     "${RR_SOURCE_DIR}/src/p_setup.cpp"
     "${RR_SOURCE_DIR}/src/r_defs.h"
@@ -299,6 +299,7 @@ regression(transparency_both transparency HWRENDER HWPRECIP HAVE_VIBERANT)
 regression(inline_sorts inline_sorts)
 regression(sprite_sort sprite_sort HWRENDER)
 target_compile_options(sprite_sort PRIVATE -fwrapv -fno-sanitize=signed-integer-overflow)
+regression(sprite_draw_dispatch sprite_draw_dispatch HWRENDER HWPRECIP)
 target_compile_options(transparency_uwp PRIVATE -Wno-missing-field-initializers)
 target_compile_options(transparency_desktop PRIVATE -Wno-missing-field-initializers)
 target_compile_options(transparency_both PRIVATE -Wno-missing-field-initializers)

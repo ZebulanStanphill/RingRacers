@@ -999,6 +999,25 @@ Use the CTest filter under Running to select the cases below by name.
   linkdraw-versus-other branch, and a precipitation sprite that takes its render
   flags from its object) must each change a result in some scene.
 
+- **Sprite dispatch and hint:** run `ctest -R '^sprite_draw_dispatch'` to compare
+  the production `HWR_DrawVisSprite` with upstream's, frozen in
+  `fixtures/sprite-draw-baseline.c` (it read `spr->mobj->skin`, and for a
+  non-player `spr->mobj->sprite`, before the models-off test). All 992 states of
+  box, precipitation, models on or off, no object, a player with a skin, a
+  player without one, and another sprite, with every combination of a model's
+  `notfound` and negative `scale` in both tables and a model that loads or not,
+  must make the same calls in the same order. With models off, the object is a
+  page that faults when read: the production function must draw the sprite
+  without touching it, and both upstream's code and a copy with the models-off
+  test disabled must fault in a child process (negative controls that show the page
+  works). A copy that returns without drawing must differ in all 128 models-off
+  states. The test also runs `HWR_PrefetchVisSpriteAt` with the real
+  `m_prefetch.h`, recording each cache line requested through a stand-in for
+  `__builtin_prefetch`, and requires exactly the sprite's lines, the patch's first
+  line unless it is a box, and the object's first 640 bytes for an ordinary sprite,
+  and nothing for an index past the end or an empty entry. Copies without the bounds
+  check, and without the box test, must each ask for other lines.
+
 - **Sprite brightmaps:** run `ctest -R '^sprite_brightmap'` to check brightmap
   admission, rotation, cache lifetime, and binding. The test runs the shared
   Software lookup, real patch converters and pixel reader, production sprite

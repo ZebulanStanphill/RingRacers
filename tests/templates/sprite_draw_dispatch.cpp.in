@@ -1,0 +1,201 @@
+// The hardware renderer's per-sprite dispatch (HWR_DrawVisSprite) against upstream's, frozen in
+// fixtures/sprite-draw-baseline.c, and the hint the sprite draw loop gives for the sprites ahead of it
+// (HWR_PrefetchVisSpriteAt), both from src/hardware/hw_main.c.
+//
+// Upstream read spr->mobj->skin, and for a non-player spr->mobj->sprite, before it looked at the models setting, though
+// with models off every path ends in HWR_DrawSprite. The production function asks the setting first. Every state the
+// dispatch can see (bbox, precipitation, models on or off, no object, a player with and without a skin, other
+// sprites, every combination of a model's notfound and negative scale for both tables, a model that loads or not) is
+// run through both, and the sequences of calls must match. With models off, the object is a page that faults when
+// read: the production function must not touch it, and the frozen one must (the negative control that proves the
+// page does fault). The hint's cache lines are recorded through a stand-in for __builtin_prefetch, so what it asks for
+// is checked exactly.
+//
+// A failed check prints its name and the program exits with 1.
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <set>
+#include <vector>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include "doomdef.h"
+#include "doomstat.h"
+#include "p_local.h"
+#include "r_things.h"
+#include "hardware/hw_glob.h"
+#include "hardware/hw_md2.h"
+
+// What the prefetch stands in for: the real m_prefetch.h runs, with every request recorded.
+static std::vector<uintptr_t> requested;
+static void RecordPrefetch(const void *address) { requested.push_back((uintptr_t)address); }
+#define __builtin_prefetch(address) RecordPrefetch(address)
+#include "m_prefetch.h"
+#undef __builtin_prefetch
+
+consvar_t cv_glmodels{};
+md2_t md2_models[NUMSPRITES]{}, md2_playermodels[MAXSKINS]{};
+static UINT32 gl_visspritecount;
+gl_vissprite_t *gl_vsprorder[MAXVISSPRITES];
+
+// What was called, in order: 'B' bounding box, 'P' precipitation, 'S' sprite, 'M' model tried
+static std::vector<char> calls;
+static bool modelSucceeds;
+static void HWR_DrawBoundingBox(gl_vissprite_t *) { calls.push_back('B'); }
+static void HWR_DrawPrecipitationSprite(gl_vissprite_t *) { calls.push_back('P'); }
+static void HWR_DrawSprite(gl_vissprite_t *) { calls.push_back('S'); }
+boolean HWR_DrawModel(gl_vissprite_t *) { calls.push_back('M'); return modelSucceeds; }
+
+@@PREFETCH_THING@@
+@@BASELINE@@
+@@DRAW@@
+@@BAD_DRAW@@
+@@UNGUARDED_DRAW@@
+@@PREFETCH@@
+@@BAD_PREFETCH_BOUNDS@@
+@@BAD_PREFETCH_BBOX@@
+
+static char *poison; // a page nothing may read
+
+static bool Faults(void (*dispatch)(gl_vissprite_t *), gl_vissprite_t *spr)
+{
+    fflush(stdout); fflush(stderr);
+    pid_t child = fork();
+    if (child == 0) {
+        int null = open("/dev/null", O_WRONLY);
+        if (null >= 0) { dup2(null, 1); dup2(null, 2); }
+        dispatch(spr);
+        _exit(0);
+    }
+    int status = 0;
+    waitpid(child, &status, 0);
+    return !(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+static std::vector<char> Run(void (*dispatch)(gl_vissprite_t *), gl_vissprite_t *spr)
+{
+    calls.clear();
+    dispatch(spr);
+    return calls;
+}
+
+// The line sets a hint should request: every cache line holding any of a span's bytes
+static void AddLines(std::set<uintptr_t> &lines, const void *object, size_t bytes)
+{
+    if (!object) return;
+    for (uintptr_t line = (uintptr_t)object & ~(uintptr_t)63; line <= ((uintptr_t)object + bytes - 1); line += 64) lines.insert(line);
+}
+
+static int failures;
+static void Check(bool ok, const char *what, int a = 0, int b = 0)
+{
+    if (ok) return;
+    fprintf(stderr, "CHECK FAILED: %s (%d, %d)\n", what, a, b);
+    failures++;
+}
+
+int main()
+{
+    poison = (char *)mmap(nullptr, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (poison == MAP_FAILED) { fprintf(stderr, "no poison page\n"); return 1; }
+
+    static mobj_t objects[3]; // 0: a player skin's object, 1: a non-player, 2: a player sprite with no skin
+    static skin_t skin;
+    skin.skinnum = 5;
+    std::memset((void *)objects, 0, sizeof objects);
+    objects[0].sprite = SPR_PLAY; objects[0].skin = &skin;
+    objects[1].sprite = SPR_RING;
+    objects[2].sprite = SPR_PLAY;
+
+    unsigned cases = 0, mutantMismatches = 0;
+    for (int bbox = 0; bbox < 2; bbox++)
+    for (int precip = 0; precip < 2; precip++)
+    for (int models = 0; models < 2; models++)
+    for (int object = 0; object < 4; object++) // 3: none
+    for (int bits = 0; bits < 16; bits++) // playermodel notfound, scale < 0; model table notfound, scale < 0
+    for (int loads = 0; loads < 2; loads++) {
+        // Upstream reads the object of an ordinary sprite when models are on, so it needs one then
+        if (!bbox && !precip && models && object == 3) continue;
+        std::memset(md2_models, 0, sizeof md2_models); std::memset(md2_playermodels, 0, sizeof md2_playermodels);
+        md2_playermodels[5].notfound = bits & 1; md2_playermodels[5].scale = (bits & 2) ? -1.0f : 1.0f;
+        md2_models[SPR_RING].notfound = (bits >> 2) & 1; md2_models[SPR_RING].scale = (bits & 8) ? -1.0f : 1.0f;
+        md2_models[SPR_PLAY].notfound = (bits >> 2) & 1; md2_models[SPR_PLAY].scale = (bits & 8) ? -1.0f : 1.0f;
+        cv_glmodels.value = models;
+        modelSucceeds = loads;
+        gl_vissprite_t spr{};
+        spr.bbox = bbox; spr.precip = precip;
+        spr.mobj = object == 3 ? nullptr : &objects[object];
+        // A box or a raindrop never reads the object (a precipmobj_t is shorter, and a box has none)
+        if (bbox || precip) spr.mobj = (mobj_t *)poison;
+
+        std::vector<char> expected = Run(OldDrawVisSprite, &spr);
+        std::vector<char> got = Run(HWR_DrawVisSprite, &spr);
+        Check(got == expected, "same calls as upstream", bbox * 8 + precip * 4 + models * 2 + loads, object);
+        if (Run(BadDrawVisSprite, &spr) != expected) mutantMismatches++;
+        cases++;
+    }
+    Check(mutantMismatches >= 100, "negative control: a dispatch that draws nothing is noticed", (int)mutantMismatches);
+    // With models off, nothing reads the object: not even a faulting page. Run in child processes, which are slow under
+    // the sanitizers, so once rather than for every state above.
+    {
+        std::memset(md2_models, 0, sizeof md2_models); std::memset(md2_playermodels, 0, sizeof md2_playermodels);
+        cv_glmodels.value = 0;
+        gl_vissprite_t spr{};
+        spr.mobj = (mobj_t *)poison;
+        Check(!Faults(HWR_DrawVisSprite, &spr), "models off must not read the object");
+        // Negative controls: the page faults when upstream or the unguarded copy reads it, so the line above proves something
+        Check(Faults(OldDrawVisSprite, &spr), "negative control: upstream reads the object with models off");
+        Check(Faults(UnguardedDrawVisSprite, &spr), "negative control: the unguarded copy reads the object");
+        Check(Run(HWR_DrawVisSprite, &spr) == std::vector<char>{'S'}, "models off draws the sprite");
+    }
+
+    // The hint: the sprite's own lines, the patch's first line for anything but a box, the object's first 640 bytes for
+    // an ordinary sprite, and nothing for an index past the end or an empty entry. Out-of-range entries hold sprites so
+    // that reading them would show.
+    static gl_vissprite_t sprites[8];
+    static patch_t patches[8];
+    static mobj_t things[8];
+    unsigned hints = 0, mutantsCaught = 0;
+    for (UINT32 count = 0; count <= 5; count++)
+    for (int kind = 0; kind < 5; kind++) // ordinary, precipitation, box, null entry, no patch
+    for (UINT32 index = 0; index < 8; index++) {
+        std::memset((void *)sprites, 0, sizeof sprites);
+        std::memset(gl_vsprorder, 0, sizeof gl_vsprorder);
+        gl_visspritecount = count;
+        for (UINT32 i = 0; i < 8; i++) {
+            gl_vsprorder[i] = &sprites[i];
+            sprites[i].gpatch = &patches[i];
+            sprites[i].mobj = &things[i];
+            sprites[i].precip = kind == 1;
+            sprites[i].bbox = kind == 2;
+            if (kind == 2) { sprites[i].gpatch = (patch_t *)poison; sprites[i].mobj = (mobj_t *)poison; }
+            if (kind == 3) gl_vsprorder[i] = nullptr;
+            if (kind == 4) sprites[i].gpatch = nullptr;
+        }
+        std::set<uintptr_t> lines;
+        if (index < count && kind != 3) {
+            const gl_vissprite_t *spr = &sprites[index];
+            AddLines(lines, spr, sizeof(*spr));
+            if (!spr->bbox) AddLines(lines, spr->gpatch, offsetof(patch_t, hardware) + sizeof(void *));
+            if (!spr->bbox && !spr->precip) AddLines(lines, spr->mobj, 640);
+        }
+        requested.clear();
+        HWR_PrefetchVisSpriteAt(index);
+        Check(std::set<uintptr_t>(requested.begin(), requested.end()) == lines, "the hint asks for the right lines", count * 100 + kind * 10, index);
+        requested.clear(); HWR_BadPrefetchBounds(index);
+        bool boundsCaught = std::set<uintptr_t>(requested.begin(), requested.end()) != lines;
+        requested.clear(); HWR_BadPrefetchBbox(index);
+        bool bboxCaught = std::set<uintptr_t>(requested.begin(), requested.end()) != lines;
+        if (boundsCaught) mutantsCaught |= 1;
+        if (bboxCaught) mutantsCaught |= 2;
+        hints++;
+    }
+    Check(mutantsCaught == 3, "negative control: a hint without its bounds check, and one that reads a box's patch, are noticed", (int)mutantsCaught);
+
+    if (failures) return 1;
+    printf("%u dispatch states and %u hints agree; the dispatch that draws nothing differed in %u\n", cases, hints, mutantMismatches);
+    return 0;
+}

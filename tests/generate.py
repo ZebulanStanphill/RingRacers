@@ -1962,7 +1962,9 @@ def generate(engine, output):
         "BEGIN_SPRITES": hardware.function("HWR_BeginSpriteDraw"),
         "END_SPRITES": hardware.function("HWR_EndSpriteDraw"),
         "SPRITE_SHADOW": hardware.function("HWR_DrawSpriteShadow"),
+        "PREFETCH_THING": hardware.section("#define HWR_PREFETCH_SEGS 16", "// A BSP node's child"),
         "DRAW_SPRITE": hardware.function("HWR_DrawVisSprite"),
+        "PREFETCH_SPRITE": hardware.function("HWR_PrefetchVisSpriteAt"),
         "DRAW_SPRITES": hardware.function("HWR_DrawSprites"),
     }, output / "transparency.cpp")
 
@@ -2007,6 +2009,30 @@ def generate(engine, output):
         "BAD_FILL": sprite_fill.replace("HWR_FillSpriteSortKey(", "BadFillSpriteSortKey(")
             .replace(wrong_precip, "HWR_SpriteSortTransparency(spr->mobj->renderflags, spr->mobj->frame)"),
     }, output / "sprite_sort.cpp")
+
+    # The sprite dispatch against upstream's, and the draw loop's hint, each with copies carrying one mistake the test must notice
+    draw = hardware.function("HWR_DrawVisSprite")
+    fast_path = "\t\tif (!cv_glmodels.value)\n\t\t{\n\t\t\tHWR_DrawSprite(spr);\n\t\t\treturn;\n\t\t}"
+    prefetch = hardware.function("HWR_PrefetchVisSpriteAt")
+    bounds_check = "\tif (index >= gl_visspritecount)\n\t\treturn;\n"
+    bbox_check = "\tif (!spr->bbox)\n\t\tM_PrefetchSpan(spr->gpatch"
+    if draw.count(fast_path) != 1 or prefetch.count(bounds_check) != 1 or prefetch.count(bbox_check) != 1:
+        raise ValueError("Could not inject the sprite dispatch negative controls")
+    render(templates / "sprite_draw_dispatch.cpp.in", {
+        "PREFETCH_THING": hardware.section("#define HWR_PREFETCH_SEGS 16", "// A BSP node's child"),
+        "BASELINE": Source(templates.parent / "fixtures/sprite-draw-baseline.c").section(
+            "// Frozen sprite dispatch", "\n// END"),
+        "DRAW": draw,
+        "BAD_DRAW": draw.replace("HWR_DrawVisSprite(", "BadDrawVisSprite(")
+            .replace(fast_path, "\t\tif (!cv_glmodels.value)\n\t\t\treturn;"),
+        "UNGUARDED_DRAW": draw.replace("HWR_DrawVisSprite(", "UnguardedDrawVisSprite(")
+            .replace(fast_path, "\t\tif (0)\n\t\t{\n\t\t\tHWR_DrawSprite(spr);\n\t\t\treturn;\n\t\t}"),
+        "PREFETCH": prefetch,
+        "BAD_PREFETCH_BOUNDS": prefetch.replace("HWR_PrefetchVisSpriteAt(", "HWR_BadPrefetchBounds(")
+            .replace(bounds_check, ""),
+        "BAD_PREFETCH_BBOX": prefetch.replace("HWR_PrefetchVisSpriteAt(", "HWR_BadPrefetchBbox(")
+            .replace(bbox_check, "\tM_PrefetchSpan(spr->gpatch"),
+    }, output / "sprite_draw_dispatch.cpp")
 
 
 if __name__ == "__main__":
