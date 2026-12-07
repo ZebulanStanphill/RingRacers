@@ -1929,6 +1929,60 @@ def generate(engine, output):
         "CROSS_SWAPPED": swapped_cross,
     }, output / "sight_lines.cpp")
 
+    # The sight check's walk over nodewalk[] against upstream's walk over nodes[]. Each negative control is the production text
+    # with one mistake, which the same comparison must notice.
+    cross = sight.function("P_CrossBSPNode")
+    side = sight.function("P_SightPointOnSide")
+    nodewalk_build = setup.function("P_BuildNodeWalk")
+    def cross_control(name, *changes):
+        text = cross.replace("P_CrossBSPNode", name)
+        for old, new in changes:
+            if cross.count(old) != 1:
+                raise ValueError(f"Could not inject the sight node walk negative control {name}: {old!r}")
+            text = text.replace(old, new)
+        return text
+    push = "stack[sp++] = bsp->children[side ^ 1];"
+    descend = "bspnum = bsp->children[side];  // cross the starting side"
+    pop = "bspnum = stack[--sp];"
+    leaf = "if (!P_CrossSubsector((bspnum == -1 ? 0 : bspnum & ~NF_SUBSECTOR), los, funcs))\n\t\t\t\treturn false;"
+    full = "else if (sp < stacksize)"
+    fallback_fails = "\n\t\t\t\t\t\treturn false;  // cross the starting side"
+    drained = "if (sp == 0)"
+    if side.count("x <= node->x ? node->dy > 0") != 1:
+        raise ValueError("Could not inject the sight node walk partition test negative control")
+    strict_side = side.replace("P_SightPointOnSide", "SightPointOnSideStrict").replace(
+        "x <= node->x ? node->dy > 0", "x < node->x ? node->dy > 0")
+    swapped_build = nodewalk_build.replace("P_BuildNodeWalk", "P_BuildNodeWalkSwappedChildren")
+    copy_children = "nodewalk[i].children[0] = nodes[i].children[0];"
+    if swapped_build.count(copy_children) != 1:
+        raise ValueError("Could not inject the sight node walk children negative control")
+    render(templates / "sight_nodewalk.cpp.in", {
+        "TYPES": sight.section("typedef struct\n{\n\tfixed_t sightzstart", "\nstatic INT32 sightcounts[2];"),
+        "FIXED_MUL": Source(engine / "src/m_fixed.c").function("FixedMul"),
+        "POINT_ON_SIDE": renderer.function("R_PointOnSideOf") + renderer.function("R_PointOnSide"),
+        "SIGHT_POINT_ON_SIDE": side,
+        "CROSS": cross,
+        "BUILD": nodewalk_build,
+        "BUILD_SWAPPED_CHILDREN": swapped_build.replace(copy_children, "nodewalk[i].children[0] = nodes[i].children[1];"),
+        "REFERENCE": (templates.parent / "fixtures/sight-nodewalk-baseline.c").read_text(encoding="utf-8"),
+        "CROSS_ENDING_FIRST": cross_control("CrossEndingFirst",
+            (push, "stack[sp++] = bsp->children[side];"),
+            (descend, "bspnum = bsp->children[side ^ 1];")),
+        "CROSS_FIFO": cross_control("CrossFifo",
+            (pop, "bspnum = stack[0]; memmove(stack, stack + 1, --sp * sizeof(*stack));")),
+        "CROSS_NO_MINUS_ONE": cross_control("CrossNoMinusOne",
+            (leaf, "if (!P_CrossSubsector((bspnum & ~NF_SUBSECTOR), los, funcs))\n\t\t\t\treturn false;")),
+        "CROSS_NO_EARLY_RETURN": cross_control("CrossNoEarlyReturn",
+            (leaf, "P_CrossSubsector((bspnum == -1 ? 0 : bspnum & ~NF_SUBSECTOR), los, funcs);")),
+        "SIGHT_POINT_ON_SIDE_STRICT": strict_side,
+        "CROSS_STRICT_SIDE": cross.replace("P_CrossBSPNode", "CrossStrictSide").replace(
+            "P_SightPointOnSide", "SightPointOnSideStrict"),
+        "CROSS_NO_FALLBACK": cross_control("CrossNoFallback",
+            (push, "if (sp < stacksize) stack[sp++] = bsp->children[side ^ 1];"), (full, "else if (true)")),
+        "CROSS_FALLBACK_IGNORES_FALSE": cross_control("CrossFallbackIgnoresFalse", (fallback_fails, "\n\t\t\t\t\t\t(void)0;")),
+        "CROSS_DROPS_LAST": cross_control("CrossDropsLast", (drained, "if (sp <= 1)")),
+    }, output / "sight_nodewalk.cpp")
+
     shader = Source(engine / "src/hardware/r_viberant/shaders.hlsl").function("PSWipeFull")
     shader = shader.replace(" : SV_Target", "")
     for size in (2, 3, 4):

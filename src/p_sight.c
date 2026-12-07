@@ -588,8 +588,89 @@ static boolean P_CrossSubsector(size_t num, register los_t *los, register los_fu
 //  could return 2 which was ambigous, and the former is
 //  better optimised; also removes two casts :-)
 
+// [ZE]: R_PointOnSide's body (R_PointOnSideOf in r_main.cpp, word for word) over the compact nodewalk[] entry instead of
+// node_t, read through a pointer as upstream did. The sight_nodewalk test compares it with R_PointOnSide on every kind of
+// partition and point.
+static inline INT32 P_SightPointOnSide(fixed_t x, fixed_t y, const node_walk_t *node)
+{
+	if (!node->dx)
+		return x <= node->x ? node->dy > 0 : node->dy < 0;
+
+	if (!node->dy)
+		return y <= node->y ? node->dx < 0 : node->dx > 0;
+
+	x -= node->x;
+	y -= node->y;
+
+	// Try to quickly decide by looking at sign bits.
+	// also use a mask to avoid branch prediction
+	INT32 mask = (node->dy ^ node->dx ^ x ^ y) >> 31;
+	return (mask & ((node->dy ^ x) < 0)) |  // (left is negative)
+		(~mask & (FixedMul(y, node->dx>>FRACBITS) >= FixedMul(node->dy>>FRACBITS, x)));
+}
+
 static boolean P_CrossBSPNode(INT32 bspnum, register los_t *los, register los_funcs_t *funcs)
 {
+	// [ZE]: Upstream's walk over nodes[] (below), run over nodewalk[], which holds the 20 bytes of each node it reads
+	// instead of the 52-byte node_t, and with the recursion on the starting side replaced by a stack of ending sides.
+	// Upstream, at a crossed partition, crosses the starting side's subtree and, if that returns true, continues with
+	// the ending side in the same loop; a subtree returns false at its first failing P_CrossSubsector, and otherwise
+	// the result of its last. Here the ending side is pushed and the loop descends into the starting side. At each
+	// subsector the result is returned if false; otherwise the most recently pushed ending side, which is where
+	// upstream's innermost pending call would continue, is popped, or true is returned if none is pending. That is
+	// the same subsectors in the same order, so the same stamps, slopes, and result. The stack only holds children[]
+	// values, so UINT16. A partition crossed with the stack full takes upstream's recursion for the starting side
+	// (with its own stack in that call), so no depth drops a subtree or overflows. nodewalk[] has the values nodes[]
+	// has, and neither is written while a sight check runs. With no nodes, bspnum is -1, the inner loop doesn't run,
+	// and subsector 0 is crossed, as in upstream's walk. A NULL nodewalk (before any level's BSP has loaded) keeps upstream's loop.
+	if (nodewalk != NULL)
+	{
+		enum { stacksize = 128 };
+		UINT16 stack[stacksize];
+		INT32 sp = 0;
+
+		for (;;)
+		{
+			while (!(bspnum & NF_SUBSECTOR))
+			{
+				const node_walk_t *bsp = nodewalk + bspnum;
+				INT32 side = P_SightPointOnSide(los->strace.x, los->strace.y, bsp);
+				INT32 side2 = P_SightPointOnSide(los->t2x, los->t2y, bsp);
+
+				if (side == side2)
+				{
+					// doesn't touch the other side
+					bspnum = bsp->children[side];
+				}
+				else if (sp < stacksize)
+				{
+					// the partition plane is crossed here
+					stack[sp++] = bsp->children[side ^ 1];  // cross the ending side later
+					bspnum = bsp->children[side];  // cross the starting side
+				}
+				else
+				{
+					if (!P_CrossBSPNode(bsp->children[side], los, funcs))
+					{
+						return false;  // cross the starting side
+					}
+					else
+					{
+						bspnum = bsp->children[side ^ 1];  // cross the ending side
+					}
+				}
+			}
+
+			if (!P_CrossSubsector((bspnum == -1 ? 0 : bspnum & ~NF_SUBSECTOR), los, funcs))
+				return false;
+
+			if (sp == 0)
+				return true;
+
+			bspnum = stack[--sp];
+		}
+	}
+
 	while (!(bspnum & NF_SUBSECTOR))
 	{
 		register node_t *bsp = nodes + bspnum;

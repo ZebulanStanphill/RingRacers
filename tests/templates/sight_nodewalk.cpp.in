@@ -1,0 +1,438 @@
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <algorithm>
+#include <random>
+#include <vector>
+#include <unistd.h>
+#include "doomdef.h"
+#include "doomdata.h"
+#include "m_fixed.h"
+#include "r_defs.h"
+#include "r_state.h"
+#include "m_bbox.h"
+#include "r_main.h"
+#include "p_maputl.h"
+#include "p_polyobj.h"
+#include "z_zone.h"
+
+// A failing check ends the process with a status and no core dump, like the other tests that run deliberate failures.
+extern "C" void __assert_fail(const char *expr, const char *file, unsigned line, const char *) noexcept
+{
+	std::fflush(stdout);
+	std::fprintf(stderr, "%s:%u: assertion failed: %s\n", file, line, expr);
+	_exit(1);
+}
+
+// A synthetic BSP stands in for a level's. P_CrossBSPNode, P_SightPointOnSide, R_PointOnSide, and P_BuildNodeWalk are
+// production code; what a sight check does in each subsector is a stub that records the order it was reached in.
+subsector_t *subsectors = nullptr;
+size_t numnodes = 0;
+node_t *nodes = nullptr;
+node_walk_t *nodewalk = nullptr;
+
+void *Z_Calloc2(size_t size, INT32, void *, INT32, const char *, INT32)
+{
+	return std::calloc(1, size ? size : 1);
+}
+
+// The engine's C code still has the register keyword.
+#define register
+@@TYPES@@
+
+// What the walk did: the subsectors P_CrossSubsector was called for, in order, and the slopes it left in the trace. The stub
+// changes the slopes from the subsector's number and from what was there, so a different order gives different slopes. Like
+// production P_CrossSubsector, it never mutates strace, t2x, or t2y.
+static std::vector<size_t> visited;
+static size_t failAt; // the call (counted from 1) that returns false; 0 for none
+
+static boolean P_CrossSubsector(size_t num, register los_t *los, register los_funcs_t *)
+{
+	visited.push_back(num);
+	los->topslope = (fixed_t)((uint32_t)los->topslope * 31u + (uint32_t)num + 1u);
+	los->bottomslope = (fixed_t)((uint32_t)los->bottomslope * 17u ^ ((uint32_t)num << 3));
+	return visited.size() != failAt;
+}
+
+#ifndef _UWP // _UWP builds have FixedMul inline in m_fixed.h
+@@FIXED_MUL@@
+#endif
+@@POINT_ON_SIDE@@
+@@SIGHT_POINT_ON_SIDE@@
+@@CROSS@@
+@@BUILD@@
+@@BUILD_SWAPPED_CHILDREN@@
+@@REFERENCE@@
+@@CROSS_ENDING_FIRST@@
+@@CROSS_FIFO@@
+@@CROSS_NO_MINUS_ONE@@
+@@CROSS_NO_EARLY_RETURN@@
+@@SIGHT_POINT_ON_SIDE_STRICT@@
+@@CROSS_STRICT_SIDE@@
+@@CROSS_NO_FALLBACK@@
+@@CROSS_FALLBACK_IGNORES_FALSE@@
+@@CROSS_DROPS_LAST@@
+#undef register
+
+static std::mt19937 rng(31);
+static uint32_t roll(uint32_t n) { return (uint32_t)(rng() % n); }
+
+// Partition values: small, whole units, on the 32-bit limits, around zero, and anything.
+static fixed_t RandValue()
+{
+	switch (roll(8))
+	{
+		case 0: return 0;
+		case 1: return (fixed_t)((int32_t)roll(257) - 128) * FRACUNIT;
+		case 2: return INT32_MAX - (int32_t)roll(4);
+		case 3: return INT32_MIN + (int32_t)roll(4);
+		case 4: return (fixed_t)((int32_t)roll(9) - 4);
+		case 5: return (fixed_t)((int32_t)rng() >> 8);
+		default: return (fixed_t)rng();
+	}
+}
+
+typedef boolean (*CrossFn)(INT32, los_t *, los_funcs_t *);
+typedef void (*BuildFn)(void);
+
+static std::vector<node_t> nodeStore;
+static size_t numLeaves;
+static los_funcs_t funcs;
+
+static UINT16 NewLeaf() { return (UINT16)(NF_SUBSECTOR | numLeaves++); }
+
+// A random partition line near the area the rays run in: axis-aligned (both ways), diagonal, or with extreme values.
+static node_t RandNode()
+{
+	node_t n{};
+	switch (roll(8))
+	{
+		case 0: n.x = RandValue(); n.y = RandValue(); n.dx = RandValue(); n.dy = RandValue(); break;
+		case 1: case 2: n.x = (fixed_t)((int32_t)roll(33) - 16) * FRACUNIT; n.y = (fixed_t)((int32_t)roll(33) - 16) * FRACUNIT;
+			n.dx = 0; n.dy = roll(2) ? (fixed_t)(1 + roll(64)) * FRACUNIT : -(fixed_t)(1 + roll(64)) * FRACUNIT; break;
+		case 3: case 4: n.x = (fixed_t)((int32_t)roll(33) - 16) * FRACUNIT; n.y = (fixed_t)((int32_t)roll(33) - 16) * FRACUNIT;
+			n.dy = 0; n.dx = roll(2) ? (fixed_t)(1 + roll(64)) * FRACUNIT : -(fixed_t)(1 + roll(64)) * FRACUNIT; break;
+		default: n.x = (fixed_t)((int32_t)roll(33) - 16) * FRACUNIT + (fixed_t)roll(FRACUNIT);
+			n.y = (fixed_t)((int32_t)roll(33) - 16) * FRACUNIT + (fixed_t)roll(FRACUNIT);
+			n.dx = (fixed_t)((int32_t)roll(129) - 64) * FRACUNIT + (fixed_t)roll(FRACUNIT);
+			n.dy = (fixed_t)((int32_t)roll(129) - 64) * FRACUNIT; break;
+	}
+	return n;
+}
+
+// A tree of the given number of leaves, built children first so that the root is the last node. shape 0 splits evenly, 1 peels
+// off one leaf at a time (so the tree is as deep as it has leaves), 2 splits anywhere.
+static UINT16 BuildTree(size_t leaves, int shape)
+{
+	if (leaves == 1)
+		return NewLeaf();
+	size_t left;
+	if (shape == 0)
+		left = leaves / 2;
+	else if (shape == 1)
+		left = roll(2) ? 1 : leaves - 1;
+	else
+		left = 1 + roll((uint32_t)(leaves - 1));
+	node_t n = RandNode();
+	n.children[0] = BuildTree(left, shape);
+	n.children[1] = BuildTree(leaves - left, shape);
+	nodeStore.push_back(n);
+	return (UINT16)(nodeStore.size() - 1);
+}
+
+static void Install(BuildFn build, bool withWalk)
+{
+	nodes = nodeStore.data();
+	numnodes = nodeStore.size();
+	std::free(nodewalk);
+	nodewalk = nullptr;
+	if (withWalk)
+		build();
+}
+
+// A ray's end points: on, next to, or far from the partitions' anchor points, so that the on-the-line cases are met.
+static fixed_t RandPoint()
+{
+	if (!nodeStore.empty() && roll(3) == 0)
+	{
+		const node_t &near = nodeStore[roll((uint32_t)nodeStore.size())];
+		switch (roll(4))
+		{
+			case 0: return near.x + (int32_t)roll(3) - 1;
+			case 1: return near.y + (int32_t)roll(3) - 1;
+			case 2: return near.x;
+			default: return near.y;
+		}
+	}
+	if (roll(8) == 0)
+		return roll(2) ? INT32_MIN : INT32_MAX;
+	if (roll(2))
+		return (fixed_t)((int32_t)roll(41) - 20) * FRACUNIT + (roll(2) ? 0 : (fixed_t)roll(FRACUNIT));
+	return RandValue();
+}
+
+struct Result
+{
+	bool value;
+	std::vector<size_t> visited;
+	fixed_t top, bottom;
+};
+
+static Result Run(CrossFn cross, INT32 start, los_t trace, size_t fail)
+{
+	visited.clear();
+	failAt = fail;
+	Result r;
+	r.value = cross(start, &trace, &funcs);
+	r.visited = visited;
+	r.top = trace.topslope;
+	r.bottom = trace.bottomslope;
+	return r;
+}
+
+struct Totals
+{
+	size_t cases = 0, differs = 0, calls = 0, stops = 0, longest = 0, fallbackCases = 0;
+};
+
+// Walks the same trace with upstream's frozen walk and with `cross` (with or without a nodewalk), and counts a difference in
+// the result, the subsectors reached and their order, or the trace afterwards. Where the frozen walk stops, the failing call
+// is the first, a middle one, the last, a random one, or none.
+static void Compare(CrossFn cross, INT32 start, Totals &total)
+{
+	los_t trace{};
+	trace.strace.x = RandPoint();
+	trace.strace.y = RandPoint();
+	trace.t2x = RandPoint();
+	trace.t2y = RandPoint();
+	trace.topslope = (fixed_t)rng();
+	trace.bottomslope = (fixed_t)rng();
+
+	const Result open = Run(UpstreamCrossBSPNode, start, trace, 0);
+	size_t fail = 0;
+	switch (roll(5))
+	{
+		case 0: fail = 1; break;
+		case 1: fail = open.visited.size() / 2 + 1; break;
+		case 2: fail = open.visited.size(); break;
+		case 3: fail = 1 + roll((uint32_t)open.visited.size() + 1); break;
+		default: break;
+	}
+	const Result expected = fail ? Run(UpstreamCrossBSPNode, start, trace, fail) : open;
+	const Result actual = Run(cross, start, trace, fail);
+
+	total.cases++;
+	total.calls += expected.visited.size();
+	total.stops += !expected.value;
+	total.longest = std::max(total.longest, expected.visited.size());
+	if (actual.value != expected.value || actual.visited != expected.visited || actual.top != expected.top ||
+		actual.bottom != expected.bottom)
+		total.differs++;
+}
+
+static INT32 Root() { return (INT32)numnodes - 1; }
+
+// Random trees of every shape, with and without the nodewalk, run from the root as P_CompareMobjsAcrossLines does.
+static void RandomTrees(CrossFn cross, BuildFn build, size_t trees, Totals &total)
+{
+	for (size_t t = 0; t < trees; t++)
+	{
+		nodeStore.clear();
+		numLeaves = 0;
+		const size_t leaves = t % 50 == 0 ? 2 + roll(4000) : 2 + roll(40);
+		BuildTree(leaves, (int)(t % 3));
+		Install(build, roll(8) != 0);
+		for (int ray = 0; ray < 8; ray++)
+			Compare(cross, Root(), total);
+	}
+}
+
+// A chain of crossed partitions: every node has one child that is the next node of the chain and one subsector. Its partitions
+// are all crossed by the rays, which run along the chain's axis, and whether the chain is the starting side or the ending side
+// at each node is chosen so that the pending ending sides pile up (as deep as the chain), never pile up, or mix.
+static void DeepChain(CrossFn cross, BuildFn build, size_t chains, Totals &total)
+{
+	for (size_t c = 0; c < chains; c++)
+	{
+		const size_t depth = 130 + roll(500);
+		const int mode = (int)(c % 3); // 0 chain is the starting side, 1 the ending side, 2 either
+		const bool vertical = roll(2);
+		nodeStore.clear();
+		numLeaves = 0;
+		fixed_t xs = -3000 * FRACUNIT, xe = 3000 * FRACUNIT;
+		const bool reversed = roll(2); // the ray runs from the high end to the low end
+		if (reversed)
+			std::swap(xs, xe);
+		UINT16 previous = NewLeaf();
+		for (size_t i = 0; i < depth; i++)
+		{
+			node_t n{};
+			const fixed_t at = (fixed_t)((int32_t)roll(4001) - 2000) * FRACUNIT;
+			if (vertical)
+			{
+				n.x = at; n.y = 0; n.dx = 0; n.dy = roll(2) ? FRACUNIT : -FRACUNIT;
+			}
+			else
+			{
+				n.x = 0; n.y = at; n.dy = 0; n.dx = roll(2) ? FRACUNIT : -FRACUNIT;
+			}
+			// The ray starts on one side and ends on the other, so the side of the start is what the walk crosses first.
+			const INT32 startSide = UpstreamPointOnSide(vertical ? xs : 0, vertical ? 0 : xs, &n);
+			const UINT16 other = NewLeaf();
+			int chainSide = mode == 0 ? startSide : mode == 1 ? startSide ^ 1 : (int)roll(2);
+			n.children[chainSide] = previous;
+			n.children[chainSide ^ 1] = other;
+			nodeStore.push_back(n);
+			previous = (UINT16)(nodeStore.size() - 1);
+		}
+		Install(build, true);
+		for (int ray = 0; ray < 6; ray++)
+		{
+			los_t trace{};
+			trace.strace.x = vertical ? xs : 0;
+			trace.strace.y = vertical ? 0 : xs;
+			trace.t2x = vertical ? xe : 0;
+			trace.t2y = vertical ? 0 : xe;
+			trace.topslope = (fixed_t)rng();
+			trace.bottomslope = (fixed_t)rng();
+			const Result open = Run(UpstreamCrossBSPNode, Root(), trace, 0);
+			size_t fail = 0;
+			switch (roll(4))
+			{
+				case 0: fail = 1; break;
+				case 1: fail = open.visited.size() / 2 + 1; break;
+				case 2: fail = open.visited.size(); break;
+				default: break;
+			}
+			const Result expected = fail ? Run(UpstreamCrossBSPNode, Root(), trace, fail) : open;
+			const Result actual = Run(cross, Root(), trace, fail);
+			total.cases++;
+			total.calls += expected.visited.size();
+			total.stops += !expected.value;
+			total.longest = std::max(total.longest, expected.visited.size());
+			if (mode == 0)
+				total.fallbackCases++;
+			if (actual.value != expected.value || actual.visited != expected.visited || actual.top != expected.top ||
+				actual.bottom != expected.bottom)
+				total.differs++;
+		}
+	}
+}
+
+// No nodes at all: bspnum is -1 and subsector 0 is crossed, with a nodewalk or without one. A single node, a tree that starts
+// at a subsector reference, and a start that is a node other than the root.
+static void SmallCases(CrossFn cross, BuildFn build, Totals &total)
+{
+	for (int with = 0; with < 2; with++)
+	{
+		nodeStore.clear();
+		numLeaves = 0;
+		Install(build, with);
+		// The nodes array is empty: numnodes - 1 wraps to -1 as an INT32.
+		for (int i = 0; i < 50; i++)
+			Compare(cross, Root(), total);
+	}
+	for (size_t i = 0; i < 400; i++)
+	{
+		nodeStore.clear();
+		numLeaves = 0;
+		node_t n = RandNode();
+		n.children[0] = NewLeaf();
+		n.children[1] = NewLeaf();
+		nodeStore.push_back(n);
+		Install(build, roll(4) != 0);
+		for (int ray = 0; ray < 8; ray++)
+			Compare(cross, Root(), total);
+	}
+	for (size_t i = 0; i < 100; i++)
+	{
+		nodeStore.clear();
+		numLeaves = 0;
+		BuildTree(2 + roll(60), (int)roll(3));
+		Install(build, roll(4) != 0);
+		// Starting at any node, at a subsector reference, and at the maximum of 15 bits.
+		const INT32 starts[] = {(INT32)roll((uint32_t)nodeStore.size()), (INT32)(NF_SUBSECTOR | roll(10)), 0x7FFF | NF_SUBSECTOR, -1};
+		for (INT32 start : starts)
+			Compare(cross, start, total);
+	}
+}
+
+// P_SightPointOnSide against R_PointOnSide, on partitions of every kind and points on, next to, and far from them.
+static size_t SideDisagreements(INT32 (*side)(fixed_t, fixed_t, const node_walk_t *), size_t count)
+{
+	size_t bad = 0;
+	for (size_t i = 0; i < count; i++)
+	{
+		node_t n{};
+		n.x = RandValue(); n.y = RandValue();
+		switch (roll(5))
+		{
+			case 0: n.dx = 0; n.dy = RandValue(); break;
+			case 1: n.dy = 0; n.dx = RandValue(); break;
+			case 2: n.dx = 0; n.dy = 0; break;
+			default: n.dx = RandValue(); n.dy = RandValue(); break;
+		}
+		const node_walk_t w{n.x, n.y, n.dx, n.dy, {0, 0}};
+		fixed_t x, y;
+		switch (roll(4))
+		{
+			case 0: x = n.x; y = n.y; break;
+			case 1: x = n.x + (int32_t)roll(3) - 1; y = n.y + (int32_t)roll(3) - 1; break;
+			default: x = RandValue(); y = RandValue(); break;
+		}
+		if (side(x, y, &w) != R_PointOnSide(x, y, &n) || side(x, y, &w) != UpstreamPointOnSide(x, y, &n))
+			bad++;
+	}
+	return bad;
+}
+
+static void All(CrossFn cross, BuildFn build, Totals &total, size_t scale)
+{
+	SmallCases(cross, build, total);
+	RandomTrees(cross, build, 600 * scale, total);
+	DeepChain(cross, build, 30 * scale, total);
+}
+
+static INT32 ProductionSide(fixed_t x, fixed_t y, const node_walk_t *node) { return P_SightPointOnSide(x, y, node); }
+static INT32 StrictSide(fixed_t x, fixed_t y, const node_walk_t *node) { return SightPointOnSideStrict(x, y, node); }
+
+int main()
+{
+	// P_BuildNodeWalk's entries are what nodes[] has; the other copies of the build are only used by the controls.
+	Totals production;
+	All(P_CrossBSPNode, P_BuildNodeWalk, production, 12);
+	assert(production.differs == 0);
+	std::printf("sight_nodewalk: %zu traces, %zu subsector visits (at most %zu in one trace), %zu stopped early, %zu on chains deeper than the stack\n",
+		production.cases, production.calls, production.longest, production.stops, production.fallbackCases);
+	assert(production.calls > 100000 && production.stops > 500 && production.longest > 100 && production.fallbackCases > 100);
+
+	assert(SideDisagreements(ProductionSide, 2000000) == 0);
+	std::puts("sight_nodewalk: P_SightPointOnSide agrees with R_PointOnSide and upstream's on 2,000,000 partitions and points");
+
+	// Negative controls: each of these is wrong in one way and must be caught.
+	const struct { const char *name; CrossFn cross; BuildFn build; } controls[] = {
+		{"ending side crossed first", CrossEndingFirst, P_BuildNodeWalk},
+		{"pending sides taken first in, first out", CrossFifo, P_BuildNodeWalk},
+		{"no empty tree special case", CrossNoMinusOne, P_BuildNodeWalk},
+		{"a failing subsector doesn't stop the walk", CrossNoEarlyReturn, P_BuildNodeWalk},
+		{"partition test counts the line as the other side", CrossStrictSide, P_BuildNodeWalk},
+		{"nothing past the full stack is crossed", CrossNoFallback, P_BuildNodeWalk},
+		{"the recursion past the full stack ignores a failure", CrossFallbackIgnoresFalse, P_BuildNodeWalk},
+		{"the last pending side is dropped", CrossDropsLast, P_BuildNodeWalk},
+		{"nodewalk built with the children swapped", P_CrossBSPNode, P_BuildNodeWalkSwappedChildren},
+	};
+	for (auto &control : controls)
+	{
+		Totals t;
+		All(control.cross, control.build, t, 3);
+		assert(t.differs > 0);
+		std::printf("Control (%s): the comparison failed in %zu of %zu traces.\n", control.name, t.differs, t.cases);
+	}
+	assert(SideDisagreements(StrictSide, 200000) > 0);
+	std::puts("Control (partition test counts the line as the other side): P_SightPointOnSide's comparison failed too.");
+
+	std::puts("sight_nodewalk: ok");
+	return 0;
+}

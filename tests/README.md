@@ -1287,6 +1287,24 @@ untouched padding.
   a level whose BSP isn't loaded on upstream's loop instead of the last level's freed lists. It runs eight controls
   on the production text (each of the four statements removed, and commented out) and fails generation if any of
   them is let through.
+- **Sight check BSP walk:** `sight_nodewalk` compiles the production `P_CrossBSPNode` (which walks `nodewalk[]` with an
+  explicit stack, and `nodes[]` as upstream did when there is no `nodewalk[]`), `P_SightPointOnSide`, `R_PointOnSide`,
+  and `P_BuildNodeWalk`, with a stub in place of `P_CrossSubsector` that records each subsector it is called for and
+  changes the trace's slopes from them and from what was there, and compares them with a frozen copy of upstream's
+  recursive walk (`fixtures/sight-nodewalk-baseline.c`). The trees are random (balanced, as deep as they have leaves, or
+  split anywhere; up to 4,000 leaves; partitions axis-aligned, diagonal, or with extreme values, with trace end points on,
+  next to, or far from them), empty, a single node, started at a node other than the root or at a subsector, or have no
+  `nodewalk[]`, and there are chains of 130 to 629 partitions that every trace crosses, with the chain as the starting
+  side at every node, as the ending side at every node, or either, so that the stack fills and the recursion past it
+  runs. The stub fails at the first call, a middle one, the last, a random one, or none. The result, the subsectors
+  reached and their order, and the trace's slopes afterwards must be the same. `P_SightPointOnSide` is also compared
+  with `R_PointOnSide` and upstream's on 2,000,000 random partitions (including zero and extreme values for the line and
+  the point) and points on or next to them. Nine negative controls must fail in-process: the ending side crossed first,
+  the pending sides taken first in, first out, no special case for a tree with no nodes, a failing subsector that doesn't
+  stop the walk, a partition test that puts a point on the line on the other side, a full stack that drops the
+  deferred side instead of recursing, a recursion past the full stack that ignores a failure, the last pending side dropped,
+  and a `nodewalk[]` built with its children swapped. The test is built with `-fwrapv`, as `node_walk` is, so
+  extreme coordinates wrap as they do in the engine.
 - **Extraction safeguards:** ensure comments, strings, nested blocks and prototypes
   do not truncate extracted functions; reject missing/ambiguous definitions.
 - **VibeRant without `_UWP`:** `python3 tests/check-viberant-desktop.py build/ninja-release/compile_commands.json`
