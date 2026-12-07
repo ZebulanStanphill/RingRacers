@@ -890,6 +890,145 @@ static fixed_t HighestOnLine(fixed_t radius, fixed_t x, fixed_t y, const line_t 
 		);
 }
 
+// [ZE]: P_SectorSlopeLineHeight tests a sector's lines against its box four at a time from the table P_BuildSectorLineBoxes
+// made (r_state.h), which holds the same bounds P_LineBox reads for every line of a sector no polyobject owns. Bit n of
+// the result is set when the n-th line of the group of four starting at index i is not wholly clear of bbox: it overlaps
+// when bbox's right and top are above, and its left and bottom below, the line's own, which is the negation of the test
+// upstream's loop makes. The entries past the sector's last line can't overlap anything.
+#if (defined(__SSE2__) || defined(_M_X64) || defined(_M_AMD64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)) && !defined(RR_SECTORLINES_SCALAR)
+#include <emmintrin.h>
+FUNCINLINE static ATTRINLINE unsigned P_SectorLinesOverlap(const fixed_t *box, size_t stride, size_t i, const fixed_t *bbox)
+{
+	const __m128i top = _mm_load_si128((const __m128i *)(box + BOXTOP * stride + i));
+	const __m128i bottom = _mm_load_si128((const __m128i *)(box + BOXBOTTOM * stride + i));
+	const __m128i left = _mm_load_si128((const __m128i *)(box + BOXLEFT * stride + i));
+	const __m128i right = _mm_load_si128((const __m128i *)(box + BOXRIGHT * stride + i));
+	const __m128i overlap = _mm_and_si128(
+		_mm_and_si128(_mm_cmpgt_epi32(_mm_set1_epi32(bbox[BOXRIGHT]), left), _mm_cmpgt_epi32(right, _mm_set1_epi32(bbox[BOXLEFT]))),
+		_mm_and_si128(_mm_cmpgt_epi32(_mm_set1_epi32(bbox[BOXTOP]), bottom), _mm_cmpgt_epi32(top, _mm_set1_epi32(bbox[BOXBOTTOM]))));
+
+	return (unsigned)_mm_movemask_ps(_mm_castsi128_ps(overlap));
+}
+#else
+FUNCINLINE static ATTRINLINE unsigned P_SectorLinesOverlap(const fixed_t *box, size_t stride, size_t i, const fixed_t *bbox)
+{
+	unsigned mask = 0;
+	INT32 lane;
+
+	for (lane = 0; lane < 4; lane++)
+	{
+		if (bbox[BOXRIGHT] <= box[BOXLEFT * stride + i + lane] || bbox[BOXLEFT] >= box[BOXRIGHT * stride + i + lane]
+			|| bbox[BOXTOP] <= box[BOXBOTTOM * stride + i + lane] || bbox[BOXBOTTOM] >= box[BOXTOP * stride + i + lane])
+			continue;
+
+		mask |= 1u << lane;
+	}
+
+	return mask;
+}
+#endif
+
+// [ZE]: The table entry for boundsec, or NULL when its lines have to be scanned one by one with their live bounds: there is
+// no table, boundsec isn't one of the level's sectors, its list has no entry (a polyobject owns one of its lines), or it is
+// no longer the list the entry was built from.
+static const sectorlinebox_t *P_SectorLineBoxEntry(const sector_t *boundsec)
+{
+	uintptr_t offset;
+	const sectorlinebox_t *entry;
+
+	if (!sectorlineboxes || !sectors)
+		return NULL;
+
+	offset = (uintptr_t)boundsec - (uintptr_t)sectors;
+	if (offset % sizeof(*sectors) || offset / sizeof(*sectors) >= numsectors)
+		return NULL;
+
+	entry = &sectorlineboxes[offset / sizeof(*sectors)];
+	if (!entry->box || entry->lines != boundsec->lines || entry->count != boundsec->linecount)
+		return NULL;
+
+	return entry;
+}
+
+// [ZE]: What P_MobjFloorZ and P_MobjCeilingZ did in their "perfect" loops over boundsec's lines (one copy of the loop, which
+// upstream has in both): the lowest or highest HighestOnLine of the lines that cross the object's box. It visits the same
+// lines in the same order as upstream's loop and calls the same functions on them; the table only skips lines the box
+// test would have skipped, four at a time, and a line it reports is tested again by P_BoxOnLineSide as before.
+static fixed_t P_SectorSlopeLineHeight(const mobj_t *mobj, const sector_t *boundsec, fixed_t x, fixed_t y, const pslope_t *slope, boolean lowest)
+{
+	size_t i;
+	line_t *ld;
+	fixed_t bbox[4];
+	fixed_t finalheight;
+	const sectorlinebox_t *entry;
+
+	if (lowest)
+		finalheight = INT32_MAX;
+	else
+		finalheight = INT32_MIN;
+
+	bbox[BOXLEFT] = x-mobj->radius;
+	bbox[BOXRIGHT] = x+mobj->radius;
+	bbox[BOXTOP] = y+mobj->radius;
+	bbox[BOXBOTTOM] = y-mobj->radius;
+
+	entry = P_SectorLineBoxEntry(boundsec);
+	if (entry)
+	{
+		const size_t stride = (entry->count + 3) & ~(size_t)3;
+
+		for (i = 0; i < entry->count; i += 4)
+		{
+			unsigned mask = P_SectorLinesOverlap(entry->box, stride, i, bbox);
+			unsigned lane;
+
+			if (!mask)
+				continue;
+
+			// Never visit an entry past the sector's last line, whatever the table holds there.
+			if (entry->count - i < 4)
+				mask &= (1u << (entry->count - i)) - 1;
+
+			for (lane = 0; lane < 4; lane++)
+			{
+				if (!(mask & (1u << lane)))
+					continue;
+
+				ld = boundsec->lines[i + lane];
+
+				if (P_BoxOnLineSide(bbox, ld) != -1)
+					continue;
+
+				if (lowest)
+					finalheight = min(finalheight, HighestOnLine(mobj->radius, x, y, ld, slope, true));
+				else
+					finalheight = max(finalheight, HighestOnLine(mobj->radius, x, y, ld, slope, false));
+			}
+		}
+
+		return finalheight;
+	}
+
+	for (i = 0; i < boundsec->linecount; i++) {
+		ld = boundsec->lines[i];
+		const fixed_t *linebox = P_LineBox(ld); // [ZE]
+
+		if (bbox[BOXRIGHT] <= linebox[BOXLEFT] || bbox[BOXLEFT] >= linebox[BOXRIGHT]
+		|| bbox[BOXTOP] <= linebox[BOXBOTTOM] || bbox[BOXBOTTOM] >= linebox[BOXTOP])
+			continue;
+
+		if (P_BoxOnLineSide(bbox, ld) != -1)
+			continue;
+
+		if (lowest)
+			finalheight = min(finalheight, HighestOnLine(mobj->radius, x, y, ld, slope, true));
+		else
+			finalheight = max(finalheight, HighestOnLine(mobj->radius, x, y, ld, slope, false));
+	}
+
+	return finalheight;
+}
+
 fixed_t P_MobjFloorZ(const mobj_t *mobj, const sector_t *sector, const sector_t *boundsec, fixed_t x, fixed_t y, const line_t *line, boolean lowest, boolean perfect)
 {
 	I_Assert(mobj != NULL);
@@ -924,38 +1063,8 @@ fixed_t P_MobjFloorZ(const mobj_t *mobj, const sector_t *sector, const sector_t 
 
 		// If boundsec is set, we're looking for specials. In that case, iterate over every line in this sector to find the TRUE highest/lowest point
 		if (perfect) {
-			size_t i;
-			line_t *ld;
-			fixed_t bbox[4];
-			fixed_t finalheight;
-
-			if (lowest)
-				finalheight = INT32_MAX;
-			else
-				finalheight = INT32_MIN;
-
-			bbox[BOXLEFT] = x-mobj->radius;
-			bbox[BOXRIGHT] = x+mobj->radius;
-			bbox[BOXTOP] = y+mobj->radius;
-			bbox[BOXBOTTOM] = y-mobj->radius;
-			for (i = 0; i < boundsec->linecount; i++) {
-				ld = boundsec->lines[i];
-				const fixed_t *linebox = P_LineBox(ld); // [ZE]
-
-				if (bbox[BOXRIGHT] <= linebox[BOXLEFT] || bbox[BOXLEFT] >= linebox[BOXRIGHT]
-				|| bbox[BOXTOP] <= linebox[BOXBOTTOM] || bbox[BOXBOTTOM] >= linebox[BOXTOP])
-					continue;
-
-				if (P_BoxOnLineSide(bbox, ld) != -1)
-					continue;
-
-				if (lowest)
-					finalheight = min(finalheight, HighestOnLine(mobj->radius, x, y, ld, slope, true));
-				else
-					finalheight = max(finalheight, HighestOnLine(mobj->radius, x, y, ld, slope, false));
-			}
-
-			return finalheight;
+			// [ZE]: The loop over boundsec's lines moved to P_SectorSlopeLineHeight, which both this and P_MobjCeilingZ run.
+			return P_SectorSlopeLineHeight(mobj, boundsec, x, y, slope, lowest);
 		}
 
 		// If we're just testing for base sector location (no collision line), just go for the center's spot...
@@ -1002,38 +1111,8 @@ fixed_t P_MobjCeilingZ(const mobj_t *mobj, const sector_t *sector, const sector_
 
 		// If boundsec is set, we're looking for specials. In that case, iterate over every line in this sector to find the TRUE highest/lowest point
 		if (perfect) {
-			size_t i;
-			line_t *ld;
-			fixed_t bbox[4];
-			fixed_t finalheight;
-
-			if (lowest)
-				finalheight = INT32_MAX;
-			else
-				finalheight = INT32_MIN;
-
-			bbox[BOXLEFT] = x-mobj->radius;
-			bbox[BOXRIGHT] = x+mobj->radius;
-			bbox[BOXTOP] = y+mobj->radius;
-			bbox[BOXBOTTOM] = y-mobj->radius;
-			for (i = 0; i < boundsec->linecount; i++) {
-				ld = boundsec->lines[i];
-				const fixed_t *linebox = P_LineBox(ld); // [ZE]
-
-				if (bbox[BOXRIGHT] <= linebox[BOXLEFT] || bbox[BOXLEFT] >= linebox[BOXRIGHT]
-				|| bbox[BOXTOP] <= linebox[BOXBOTTOM] || bbox[BOXBOTTOM] >= linebox[BOXTOP])
-					continue;
-
-				if (P_BoxOnLineSide(bbox, ld) != -1)
-					continue;
-
-				if (lowest)
-					finalheight = min(finalheight, HighestOnLine(mobj->radius, x, y, ld, slope, true));
-				else
-					finalheight = max(finalheight, HighestOnLine(mobj->radius, x, y, ld, slope, false));
-			}
-
-			return finalheight;
+			// [ZE]: The loop over boundsec's lines moved to P_SectorSlopeLineHeight, which both this and P_MobjCeilingZ run.
+			return P_SectorSlopeLineHeight(mobj, boundsec, x, y, slope, lowest);
 		}
 
 		// If we're just testing for base sector location (no collision line), just go for the center's spot...

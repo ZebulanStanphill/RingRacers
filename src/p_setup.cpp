@@ -171,6 +171,7 @@ line_t *lines;
 linecheck_t *linechecks; // [ZE]: Level-local linedef iteration data.
 linecell_t *linecells; // [ZE]: Per-cell line bounds for blockmap walks, built by P_BuildLineCells.
 linegroup_t *linegroups; // [ZE]: The four-line groups the cells' entries are stored in.
+sectorlinebox_t *sectorlineboxes; // [ZE]: Per-sector line bounds for P_SectorSlopeLineHeight, built by P_BuildSectorLineBoxes.
 side_t *sides;
 mapthing_t *mapthings;
 sector_t *spawnsectors;
@@ -4702,6 +4703,89 @@ static void P_BuildLineCells(void)
 	linegroups = builtgroups;
 }
 
+// [ZE]: Whether P_BuildSectorLineBoxes can store sec's lines: it has some, and every one is a line of the level that no
+// polyobject owns (a polyobject line's bounds move, so a sector that has one is scanned with live bounds).
+static boolean P_SectorLinesAreFixed(const sector_t *sec)
+{
+	if (!sec->lines || sec->linecount == 0)
+		return false;
+
+	for (size_t i = 0; i < sec->linecount; i++)
+	{
+		const line_t *ld = sec->lines[i];
+		const uintptr_t offset = reinterpret_cast<uintptr_t>(ld) - reinterpret_cast<uintptr_t>(lines);
+
+		if (!ld || offset % sizeof(*lines) || offset / sizeof(*lines) >= numlines || ld->polyobj)
+			return false;
+	}
+
+	return true;
+}
+
+// [ZE]: Build the per-sector line bounds table (r_state.h) that P_SectorSlopeLineHeight tests its box against, from each
+// sector's lines[] list as it stands once the level is set up: every sector's list is final after P_LinkMapData, and the
+// only bounds that change after the level is loaded are a polyobject line's, so a sector that has one gets no entry.
+// The entry keeps the list's order, so the scan finds the same lines in the same order as walking lines[] does.
+static void P_BuildSectorLineBoxes(void)
+{
+	sectorlineboxes = NULL;
+
+	if (!sectors || numsectors == 0 || !lines || !linechecks)
+		return;
+
+	size_t quads = 0; // groups of four lines, over every sector that gets an entry
+
+	for (size_t s = 0; s < numsectors; s++)
+	{
+		if (P_SectorLinesAreFixed(&sectors[s]))
+			quads += (sectors[s].linecount + 3) / 4;
+	}
+
+	sectorlinebox_t *built = static_cast<sectorlinebox_t*>(Z_Calloc(numsectors * sizeof(*built), PU_LEVEL, NULL));
+
+	// One block holds every sector's four arrays. Each sector takes 16 fixed_t per group of four lines, so every array
+	// starts on a 16-byte boundary once the block's start is rounded up, which the four spare fixed_t allow.
+	fixed_t *raw = static_cast<fixed_t*>(Z_Calloc((quads * 16 + 4) * sizeof(fixed_t), PU_LEVEL, NULL));
+	fixed_t *next = reinterpret_cast<fixed_t*>((reinterpret_cast<uintptr_t>(raw) + 15) & ~static_cast<uintptr_t>(15));
+
+	for (size_t s = 0; s < numsectors; s++)
+	{
+		const sector_t *sec = &sectors[s];
+
+		if (!P_SectorLinesAreFixed(sec))
+			continue;
+
+		const size_t stride = (sec->linecount + 3) & ~static_cast<size_t>(3);
+		fixed_t *box = next;
+		next += 4 * stride;
+
+		for (size_t i = 0; i < stride; i++)
+		{
+			fixed_t top = INT32_MIN, bottom = INT32_MAX, left = INT32_MAX, right = INT32_MIN; // overlaps nothing
+
+			if (i < sec->linecount)
+			{
+				const fixed_t *linebox = linechecks[sec->lines[i] - lines].bbox;
+				top = linebox[BOXTOP];
+				bottom = linebox[BOXBOTTOM];
+				left = linebox[BOXLEFT];
+				right = linebox[BOXRIGHT];
+			}
+
+			box[BOXTOP * stride + i] = top;
+			box[BOXBOTTOM * stride + i] = bottom;
+			box[BOXLEFT * stride + i] = left;
+			box[BOXRIGHT * stride + i] = right;
+		}
+
+		built[s].box = box;
+		built[s].lines = sec->lines;
+		built[s].count = sec->linecount;
+	}
+
+	sectorlineboxes = built;
+}
+
 static void P_LoadMapLUT(const virtres_t *virt)
 {
 	virtlump_t* virtblockmap = vres_Find(virt, "BLOCKMAP");
@@ -8745,6 +8829,7 @@ void P_FreeLevelState(void)
 	// [ZE]: The line cell table was PU_LEVEL too, and no walk is running when a level is freed.
 	linecells = NULL;
 	linegroups = NULL;
+	sectorlineboxes = NULL; // [ZE]: PU_LEVEL as well.
 	P_BlockLinesDepth = 0;
 
 	R_InitMobjInterpolators();
@@ -9141,6 +9226,7 @@ boolean P_LoadLevel(boolean fromnetsave, boolean reloadinggamestate)
 
 	// [ZE]: The polyobjects exist, so the lines that can move are known; see P_BuildLineCells.
 	P_BuildLineCells();
+	P_BuildSectorLineBoxes(); // [ZE]: Same reason; see P_BuildSectorLineBoxes.
 
 	if (!udmf)
 	{

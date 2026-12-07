@@ -707,6 +707,56 @@ def generate(engine, output):
             prefix += "\n\t(void)thingtop;\n\t(void)open;"
         block_lines[callback.upper()] = prefix + "\n\treturn Record(ld);\n}\n"
     render(templates / "block_lines.cpp.in", block_lines, output / "block_lines.cpp")
+    # Sector line scan: P_MobjFloorZ and P_MobjCeilingZ's "perfect" loop, from a per-sector table of the lines' bounds.
+    mobj_source = Source(engine / "src/p_mobj.c")
+    sector_scan = mobj_source.section("// [ZE]: P_SectorSlopeLineHeight tests a sector's lines", "\nfixed_t P_MobjFloorZ(")
+    sector_build = setup_source.function("P_SectorLinesAreFixed") + setup_source.function("P_BuildSectorLineBoxes")
+    # The test supplies its own stand-ins for the two functions a scan calls on a line, so it can't see the call sites: each
+    # of the two callers must hand its loop to the helper with its own arguments, and be left with no loop of its own.
+    for caller in ("P_MobjFloorZ", "P_MobjCeilingZ"):
+        body = mobj_source.function(caller)
+        if body.count("return P_SectorSlopeLineHeight(mobj, boundsec, x, y, slope, lowest);") != 1 \
+                or "P_BoxOnLineSide" in body or "boundsec->lines" in body or "if (perfect) {" not in body:
+            raise ValueError(f"{caller} no longer hands its perfect loop to P_SectorSlopeLineHeight as sector_lines_simd expects")
+
+    def sector_broken(text, old, new, times=1):
+        if text.count(old) != times:
+            raise ValueError("Could not inject the sector line scan negative control: " + old)
+        return text.replace(old, new)
+
+    top_load = "const __m128i top = _mm_load_si128((const __m128i *)(box + BOXTOP * stride + i));"
+    bottom_load = "const __m128i bottom = _mm_load_si128((const __m128i *)(box + BOXBOTTOM * stride + i));"
+    left_load = "const __m128i left = _mm_load_si128((const __m128i *)(box + BOXLEFT * stride + i));"
+    right_load = "const __m128i right = _mm_load_si128((const __m128i *)(box + BOXRIGHT * stride + i));"
+    tail_mask = "mask &= (1u << (entry->count - i)) - 1;"
+    pad = "fixed_t top = INT32_MIN, bottom = INT32_MAX, left = INT32_MAX, right = INT32_MIN; // overlaps nothing"
+    render(templates / "sector_lines_simd.cpp.in", {
+        "TYPES": line_state.section(
+            "typedef struct\n{\n\tfixed_t bbox[4];\n\tsize_t validcount;", "\nextern linecheck_t *linechecks;")
+            + line_state.section("typedef struct\n{\n\tfixed_t *box;\n\tline_t **lines;", "\nextern sectorlinebox_t *sectorlineboxes;"),
+        "ACCESSOR": line_state.function("P_LineBox"),
+        "REFERENCE": (templates.parent / "fixtures/sector-lines-baseline.c").read_text(encoding="utf-8"),
+        "BUILD": sector_build,
+        "SCAN": sector_scan,
+        "SCAN_SCALAR": sector_scan,
+        # Each negative control changes one piece the argument for the scan relies on.
+        "SCAN_STRICT_SIMD": sector_broken(sector_scan, "_mm_cmpgt_epi32(_mm_set1_epi32(bbox[BOXRIGHT]), left)",
+            "_mm_cmpgt_epi32(_mm_set1_epi32(bbox[BOXRIGHT]), _mm_sub_epi32(left, _mm_set1_epi32(1)))"),
+        "SCAN_STRICT_SCALAR": sector_broken(sector_scan, "if (bbox[BOXRIGHT] <= box[BOXLEFT * stride + i + lane]",
+            "if (bbox[BOXRIGHT] < box[BOXLEFT * stride + i + lane]"),
+        "SCAN_NO_TOP": sector_broken(sector_scan, "_mm_cmpgt_epi32(top, _mm_set1_epi32(bbox[BOXBOTTOM]))", "_mm_cmpeq_epi32(top, top)"),
+        "SCAN_SWAP_TOP_BOTTOM": sector_broken(sector_broken(sector_scan, top_load, top_load.replace("BOXTOP", "BOXBOTTOM")),
+            bottom_load, bottom_load.replace("BOXBOTTOM", "BOXTOP")),
+        "SCAN_SWAP_LEFT_RIGHT": sector_broken(sector_broken(sector_scan, left_load, left_load.replace("BOXLEFT", "BOXRIGHT")),
+            right_load, right_load.replace("BOXRIGHT", "BOXLEFT")),
+        "SCAN_NO_STALE_CHECK": sector_broken(sector_scan, "entry->lines != boundsec->lines ||", ""),
+        "SCAN_NO_TAIL_MASK": sector_broken(sector_scan, tail_mask, ""),
+        "BUILD_NO_POLYOBJ": sector_broken(sector_build, " || ld->polyobj)", ")"),
+        "BUILD_PAD_OVERLAPS": sector_broken(sector_build, pad,
+            "fixed_t top = INT32_MAX, bottom = INT32_MIN, left = INT32_MIN, right = INT32_MAX;"),
+        "BUILD_REVERSED": sector_broken(sector_build, "linechecks[sec->lines[i] - lines].bbox",
+            "linechecks[sec->lines[sec->linecount - 1 - i] - lines].bbox"),
+    }, output / "sector_lines_simd.cpp")
     events = Source(engine / "src/d_main.cpp")
     render(templates / "event_queue.cpp.in", {
         "ADDED": events.function("HandleGamepadDeviceAdded"),

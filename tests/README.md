@@ -255,6 +255,39 @@ Use the CTest filter under Running to select the cases below by name.
   `block_lines_paranoia` variant also checks that the accessor calls `I_Error`
   for a synthetic line and a one-past-end pointer.
 
+- **Sector line scan:** `sector_lines_simd` compares `P_SectorSlopeLineHeight`,
+  the loop over a sector's lines that `P_MobjFloorZ` and `P_MobjCeilingZ` run to
+  find where a slope meets the lines of a special sector (`perfect`), and the
+  builder of its per-sector table of line bounds (`P_BuildSectorLineBoxes`),
+  against a frozen copy of upstream's loop. The scan runs with SSE2 and with the
+  scalar lane test. For every query, in both `lowest` modes, the answer and the
+  list of calls the scan makes (`P_BoxOnLineSide` and `HighestOnLine`, with
+  their arguments, in order) must match, across sectors of 0, 1, 2, 3, 4, 5, 7,
+  8, 9, 15, 16, 17, and 100 lines with queries on, one short of, and one past
+  every edge of a line's box (the grid cases give neighbors shared edges),
+  700 seeded random levels (a third with polyobject lines), and 500 more
+  whose lines and queries sit at `INT32_MIN`, `INT32_MAX`, and their neighbors,
+  with radii that wrap and boxes that invert (the test is built with `-fwrapv`,
+  as the UWP Xbox build is; MSVC wraps in practice). The same queries also run after a polyobject's lines
+  move (a sector that has one must read live bounds), with a sector's list
+  replaced by another that holds the same lines in the other order, with a sector that isn't one
+  of the level's, and with no table at all; each of those must take the
+  per-line path. Each sector's list of line pointers is followed by four extra
+  pointers that a scan must never visit. The table's layout is checked
+  directly (aligned arrays, the live bounds in list order, padding no box
+  overlaps). Nine copies of the scan or the builder each with one piece
+  broken must each fail, and the test prints how often: a lane test that
+  counts a touching edge as overlap (in SSE2 and in scalar), one that leaves
+  out the top side, one that swaps top and bottom, one that swaps left and
+  right, an entry used though the sector's list is no longer the one it was
+  built from, a builder that keeps a sector with a polyobject line, one that
+  stores the lines in reverse, and padding that overlaps everything paired
+  with a scan that doesn't mask the tail (the padding and the mask each keep
+  the other from mattering, so the control breaks both). The test supplies its
+  own `P_BoxOnLineSide` and `HighestOnLine`, so `generate.py` also fails unless
+  `P_MobjFloorZ` and `P_MobjCeilingZ` each hand their loop to the helper with
+  their own arguments and have no loop of their own.
+
 - **Blockmap thing checks.** `thing_check_order` runs the collision guards from
   `PIT_CheckThing` through the point just before the paper-collision test.
   It compares skips and the radius sum on fall-through with frozen upstream

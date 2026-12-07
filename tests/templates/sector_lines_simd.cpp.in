@@ -1,0 +1,591 @@
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <vector>
+#include "doomdef.h"
+#include "m_bbox.h"
+#if defined(__SSE2__) || defined(_M_X64) || defined(_M_AMD64)
+#include <emmintrin.h>
+#endif
+
+#undef PARANOIA
+
+struct polyobj_t { int unused; };
+struct line_t
+{
+	polyobj_t *polyobj;
+};
+struct pslope_t { int unused; };
+struct sector_t
+{
+	size_t linecount;
+	line_t **lines;
+};
+struct mobj_t { fixed_t radius; };
+@@TYPES@@
+
+static line_t *lines;
+static size_t numlines;
+static linecheck_t *linechecks;
+static sector_t *sectors;
+static size_t numsectors;
+sectorlinebox_t *sectorlineboxes;
+
+// P_BuildSectorLineBoxes allocates from the level's zone, which a test frees after each run.
+#define PU_LEVEL 0
+static std::vector<void *> zoneBlocks;
+static void *TestCalloc(size_t size)
+{
+	void *block = std::calloc(1, size ? size : 1);
+	zoneBlocks.push_back(block);
+	return block;
+}
+#define Z_Calloc(size, tag, user) TestCalloc(size)
+static void FreeZone()
+{
+	for (void *block : zoneBlocks)
+		std::free(block);
+	zoneBlocks.clear();
+	sectorlineboxes = nullptr;
+}
+
+@@ACCESSOR@@
+
+// What the scan calls on each line it can't reject by its box: both record the call, and answer from tables the scene sets.
+struct Event
+{
+	int kind; // 0: P_BoxOnLineSide, 1: HighestOnLine
+	size_t line;
+	std::array<fixed_t, 4> values;
+	bool operator==(const Event &other) const { return kind == other.kind && line == other.line && values == other.values; }
+};
+static std::vector<Event> eventLog;
+static std::vector<INT32> sideOf; // what P_BoxOnLineSide answers, per line
+static std::vector<fixed_t> heightOf; // what HighestOnLine answers, per line
+
+INT32 P_BoxOnLineSide(const fixed_t *tmbox, const line_t *ld)
+{
+	const size_t index = static_cast<size_t>(ld - lines);
+	eventLog.push_back({0, index, {tmbox[0], tmbox[1], tmbox[2], tmbox[3]}});
+	return sideOf[index];
+}
+
+static fixed_t HighestOnLine(fixed_t radius, fixed_t x, fixed_t y, const line_t *line, const pslope_t *, boolean lowest)
+{
+	const size_t index = static_cast<size_t>(line - lines);
+	eventLog.push_back({1, index, {radius, x, y, lowest ? 1 : 0}});
+	return heightOf[index];
+}
+
+// The engine's min and max, which are macros there; only the code taken from it sees them.
+#define min(x, y) (((x) < (y)) ? (x) : (y))
+#define max(x, y) (((x) > (y)) ? (x) : (y))
+@@REFERENCE@@
+
+// The production builder and scans, as the game builds and runs them, and copies of them with one piece broken each,
+// which the comparison must catch. A copy is in its own namespace, so its statics are its own.
+namespace Production
+{
+@@BUILD@@
+@@SCAN@@
+}
+
+// What a machine without SSE2 runs: the same scan with the lanes tested one at a time.
+namespace Scalar
+{
+#define RR_SECTORLINES_SCALAR
+@@SCAN_SCALAR@@
+#undef RR_SECTORLINES_SCALAR
+}
+
+namespace StrictSimd
+{
+@@SCAN_STRICT_SIMD@@
+}
+
+namespace StrictScalar
+{
+#define RR_SECTORLINES_SCALAR
+@@SCAN_STRICT_SCALAR@@
+#undef RR_SECTORLINES_SCALAR
+}
+
+namespace NoTopSide
+{
+@@SCAN_NO_TOP@@
+}
+
+namespace SwappedTopBottom
+{
+@@SCAN_SWAP_TOP_BOTTOM@@
+}
+
+namespace SwappedLeftRight
+{
+@@SCAN_SWAP_LEFT_RIGHT@@
+}
+
+namespace NoStaleCheck
+{
+@@SCAN_NO_STALE_CHECK@@
+}
+
+namespace NoTailMask
+{
+@@SCAN_NO_TAIL_MASK@@
+}
+
+namespace NoPolyobjExclusion
+{
+@@BUILD_NO_POLYOBJ@@
+}
+
+namespace OverlappingPad
+{
+@@BUILD_PAD_OVERLAPS@@
+}
+
+namespace ReversedBuild
+{
+@@BUILD_REVERSED@@
+}
+
+#undef min
+#undef max
+
+using ScanFunction = fixed_t (*)(const mobj_t *, const sector_t *, fixed_t, fixed_t, const pslope_t *, boolean);
+
+// One implementation: how its table is built and how a sector is scanned. A control is meant to be wrong somewhere.
+struct Impl
+{
+	const char *name;
+	void (*build)();
+	ScanFunction scan;
+	bool control;
+	size_t caught;
+};
+
+static std::vector<Impl> impls = {
+	{"production (SSE2 where the machine has it)", Production::P_BuildSectorLineBoxes, Production::P_SectorSlopeLineHeight, false, 0},
+	{"scalar lane test", Production::P_BuildSectorLineBoxes, Scalar::P_SectorSlopeLineHeight, false, 0},
+	{"SSE2 lane test that counts a touching edge as overlap", Production::P_BuildSectorLineBoxes, StrictSimd::P_SectorSlopeLineHeight, true, 0},
+	{"scalar lane test that counts a touching edge as overlap", Production::P_BuildSectorLineBoxes, StrictScalar::P_SectorSlopeLineHeight, true, 0},
+	{"SSE2 lane test that leaves out the top side", Production::P_BuildSectorLineBoxes, NoTopSide::P_SectorSlopeLineHeight, true, 0},
+	{"SSE2 lane test that reads the top as the bottom and the bottom as the top", Production::P_BuildSectorLineBoxes, SwappedTopBottom::P_SectorSlopeLineHeight, true, 0},
+	{"SSE2 lane test that reads the left as the right and the right as the left", Production::P_BuildSectorLineBoxes, SwappedLeftRight::P_SectorSlopeLineHeight, true, 0},
+	{"entry used though the sector's list is no longer the one it was built from", Production::P_BuildSectorLineBoxes, NoStaleCheck::P_SectorSlopeLineHeight, true, 0},
+	{"builder that keeps a sector with a polyobject line", NoPolyobjExclusion::P_BuildSectorLineBoxes, Production::P_SectorSlopeLineHeight, true, 0},
+	{"builder that stores the lines in reverse order", ReversedBuild::P_BuildSectorLineBoxes, Production::P_SectorSlopeLineHeight, true, 0},
+	{"padding that overlaps everything and a scan that doesn't mask the tail", OverlappingPad::P_BuildSectorLineBoxes, NoTailMask::P_SectorSlopeLineHeight, true, 0},
+};
+
+// A level: lines with their bounds, sectors that list some of them, and the polyobject some lines belong to.
+using Box = std::array<fixed_t, 4>; // indexed by BOXTOP, BOXBOTTOM, BOXLEFT, BOXRIGHT
+struct Level
+{
+	std::vector<Box> boxes;
+	std::vector<bool> owned; // the line belongs to the polyobject
+	std::vector<std::vector<size_t>> members; // per sector, indexes of its lines, in list order
+	std::vector<bool> nullEmpty; // per sector: an empty list has a null pointer, as P_LinkMapData makes it
+	std::vector<INT32> sides;
+	std::vector<fixed_t> heights;
+};
+
+struct Query { fixed_t x, y, radius; };
+
+static polyobj_t polyobject;
+static size_t compared, usedTable, polyScans, fallbackScans, visited, tableSectors, movedScenes;
+
+static Level level;
+static std::vector<line_t> lineStore;
+static std::vector<linecheck_t> checkStore;
+static std::vector<sector_t> sectorStore;
+static std::vector<std::vector<line_t *>> listStore;
+
+static void Install()
+{
+	const size_t n = level.boxes.size();
+	lineStore.assign(n, line_t{nullptr});
+	checkStore.assign(n, linecheck_t{});
+	for (size_t i = 0; i < n; i++)
+	{
+		for (int side = 0; side < 4; side++)
+			checkStore[i].bbox[side] = level.boxes[i][side];
+		lineStore[i].polyobj = level.owned[i] ? &polyobject : nullptr;
+	}
+	lines = lineStore.data();
+	linechecks = checkStore.data();
+	numlines = n;
+	sideOf = level.sides;
+	heightOf = level.heights;
+
+	listStore.assign(level.members.size(), {});
+	sectorStore.assign(level.members.size(), sector_t{0, nullptr});
+	for (size_t s = 0; s < level.members.size(); s++)
+	{
+		// Room for four more pointers than the sector has lines, which a scan must never read as lines.
+		listStore[s].assign(level.members[s].size() + 4, &lines[0]);
+		for (size_t i = 0; i < level.members[s].size(); i++)
+			listStore[s][i] = &lines[level.members[s][i]];
+		sectorStore[s].linecount = level.members[s].size();
+		sectorStore[s].lines = (level.members[s].empty() && level.nullEmpty[s]) ? nullptr : listStore[s].data();
+	}
+	sectors = sectorStore.data();
+	numsectors = sectorStore.size();
+}
+
+// The same answer and the same calls, with the same arguments, in the same order.
+static bool SameScan(const Impl &impl, const sector_t *sec, const Query &q, bool lowest)
+{
+	const mobj_t mobj{q.radius};
+	const pslope_t slope{0};
+
+	eventLog.clear();
+	const fixed_t want = ReferenceSectorSlopeLineHeight(&mobj, sec, q.x, q.y, &slope, lowest);
+	const std::vector<Event> wantLog = eventLog;
+
+	eventLog.clear();
+	const fixed_t got = impl.scan(&mobj, sec, q.x, q.y, &slope, lowest);
+	const bool same = want == got && wantLog == eventLog;
+
+	if (!impl.control)
+	{
+		compared++;
+		for (const Event &event : eventLog)
+			visited += event.kind == 1;
+	}
+	return same;
+}
+
+static void Compare(Impl &impl, const sector_t *sec, const Query &q)
+{
+	for (bool lowest : {false, true})
+	{
+		const bool same = SameScan(impl, sec, q, lowest);
+		if (impl.control)
+		{
+			if (!same)
+				impl.caught++;
+		}
+		else if (!same)
+		{
+			std::printf("CHECK FAILED: %s differs from the frozen loop: sector with %zu lines, query (%d, %d, radius %d), lowest %d\n",
+				impl.name, sec->linecount, q.x, q.y, q.radius, lowest);
+			std::abort();
+		}
+	}
+}
+
+// The table's own layout, which a scan relies on: aligned arrays, the live bounds in list order, and padding no box overlaps.
+static void CheckTable()
+{
+	assert(sectorlineboxes);
+	for (size_t s = 0; s < numsectors; s++)
+	{
+		const sectorlinebox_t &entry = sectorlineboxes[s];
+		bool fixedLines = sectors[s].linecount > 0;
+		for (size_t i = 0; i < sectors[s].linecount; i++)
+			fixedLines = fixedLines && !sectors[s].lines[i]->polyobj;
+		if (!fixedLines)
+		{
+			assert(!entry.box);
+			continue;
+		}
+		tableSectors++;
+		assert(entry.box && entry.lines == sectors[s].lines && entry.count == sectors[s].linecount);
+		assert(reinterpret_cast<uintptr_t>(entry.box) % 16 == 0);
+		const size_t stride = (entry.count + 3) / 4 * 4;
+		for (size_t i = 0; i < stride; i++)
+		{
+			if (i < entry.count)
+			{
+				const fixed_t *linebox = P_LineBox(sectors[s].lines[i]);
+				for (int side = 0; side < 4; side++)
+					assert(entry.box[side * stride + i] == linebox[side]);
+			}
+			else
+			{
+				assert(entry.box[BOXTOP * stride + i] == INT32_MIN && entry.box[BOXBOTTOM * stride + i] == INT32_MAX);
+				assert(entry.box[BOXLEFT * stride + i] == INT32_MAX && entry.box[BOXRIGHT * stride + i] == INT32_MIN);
+			}
+		}
+	}
+}
+
+// Run every implementation on the level and queries: with the table as built, then (as the game can) with the polyobject's
+// lines moved, with a sector's list replaced by another with the same lines, with a sector that isn't the level's, and with
+// no table at all. The polyobject's lines are moved by the same amount for each implementation and put back.
+static void RunLevel(const std::vector<Query> &queries, bool move)
+{
+	for (Impl &impl : impls)
+	{
+		Install();
+		impl.build();
+		if (!impl.control && &impl == &impls[0])
+			CheckTable();
+
+		for (size_t s = 0; s < numsectors; s++)
+		{
+			for (const Query &q : queries)
+				Compare(impl, &sectors[s], q);
+			if (sectorlineboxes[s].box)
+				usedTable++;
+		}
+
+		if (move)
+		{
+			// Only polyobject lines move after the level is loaded.
+			movedScenes++;
+			std::vector<linecheck_t> saved = checkStore;
+			for (size_t i = 0; i < numlines; i++)
+			{
+				if (!lines[i].polyobj)
+					continue;
+				const fixed_t dx = static_cast<fixed_t>(7 * (i % 5)) - 9, dy = 13 - static_cast<fixed_t>(3 * (i % 7));
+				checkStore[i].bbox[BOXLEFT] += dx;
+				checkStore[i].bbox[BOXRIGHT] += dx;
+				checkStore[i].bbox[BOXTOP] += dy;
+				checkStore[i].bbox[BOXBOTTOM] += dy;
+			}
+			for (size_t s = 0; s < numsectors; s++)
+			{
+				for (const Query &q : queries)
+					Compare(impl, &sectors[s], q);
+				if (!sectorlineboxes[s].box && sectors[s].linecount)
+					polyScans++;
+			}
+			checkStore = saved;
+		}
+
+		// A list that isn't the one the entry was built from, though it has as many lines.
+		for (size_t s = 0; s < numsectors; s++)
+		{
+			if (!sectors[s].lines)
+				continue;
+			// The same lines in the other order, which the table's boxes no longer match.
+			std::vector<line_t *> copy(sectors[s].lines, sectors[s].lines + sectors[s].linecount + 4);
+			std::reverse(copy.begin(), copy.begin() + sectors[s].linecount);
+			line_t **original = sectors[s].lines;
+			sectors[s].lines = copy.data();
+			for (size_t k = 0; k < queries.size(); k += 4)
+				Compare(impl, &sectors[s], queries[k]);
+			sectors[s].lines = original;
+			fallbackScans++;
+		}
+
+		// A sector that isn't one of the level's, with the lines of one that is.
+		for (size_t s = 0; s < numsectors; s++)
+		{
+			sector_t outside = sectors[s];
+			for (size_t k = 1; k < queries.size(); k += 4)
+				Compare(impl, &outside, queries[k]);
+			fallbackScans++;
+		}
+
+		// No table: what a level the builder gave up on, or a build before the level exists, runs.
+		sectorlinebox_t *table = sectorlineboxes;
+		sectorlineboxes = nullptr;
+		for (size_t s = 0; s < numsectors; s++)
+			for (size_t k = 2; k < queries.size(); k += 4)
+				Compare(impl, &sectors[s], queries[k]);
+		sectorlineboxes = table;
+
+		FreeZone();
+	}
+}
+
+static std::mt19937 rng(0x5ec70125u);
+static size_t Roll(size_t low, size_t high) { return low + rng() % (high - low + 1); }
+static fixed_t RollFixed(fixed_t low, fixed_t high)
+{
+	return static_cast<fixed_t>(static_cast<int64_t>(low) + static_cast<int64_t>(rng() % (static_cast<uint64_t>(static_cast<int64_t>(high) - low) + 1)));
+}
+
+static void Randomize(size_t lineCount, fixed_t spread, bool inverted)
+{
+	level = {};
+	level.boxes.resize(lineCount);
+	level.owned.assign(lineCount, false);
+	level.sides.resize(lineCount);
+	level.heights.resize(lineCount);
+	for (size_t i = 0; i < lineCount; i++)
+	{
+		const fixed_t a = RollFixed(-spread, spread), b = RollFixed(-spread, spread);
+		const fixed_t c = RollFixed(-spread, spread), d = RollFixed(-spread, spread);
+		Box &box = level.boxes[i];
+		box[BOXLEFT] = inverted ? a : std::min(a, b);
+		box[BOXRIGHT] = inverted ? b : std::max(a, b);
+		box[BOXBOTTOM] = inverted ? c : std::min(c, d);
+		box[BOXTOP] = inverted ? d : std::max(c, d);
+		level.sides[i] = rng() % 4 ? -1 : static_cast<INT32>(rng() % 2);
+		level.heights[i] = static_cast<fixed_t>(rng());
+	}
+}
+
+static void AddSector(size_t count, bool nullEmpty = true)
+{
+	std::vector<size_t> members;
+	for (size_t i = 0; i < count; i++)
+		members.push_back(Roll(0, level.boxes.size() - 1));
+	level.members.push_back(members);
+	level.nullEmpty.push_back(nullEmpty);
+}
+
+static const size_t Counts[] = {0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 100};
+
+// Queries whose boxes touch each side of a line's box, one short of it, and one past it, for several sizes of box.
+static std::vector<Query> TouchingQueries(const Level &lv, size_t lineCount)
+{
+	std::vector<Query> queries;
+	for (size_t i = 0; i < std::min(lineCount, lv.boxes.size()); i++)
+	{
+		const Box &box = lv.boxes[i];
+		for (fixed_t r : {0, 1, 5, 100})
+			for (fixed_t d : {-1, 0, 1})
+			{
+				const fixed_t midx = box[BOXLEFT] / 2 + box[BOXRIGHT] / 2, midy = box[BOXBOTTOM] / 2 + box[BOXTOP] / 2;
+				queries.push_back({box[BOXLEFT] + d - r, midy, r}); // the box's right edge at the line's left edge + d
+				queries.push_back({box[BOXRIGHT] + d + r, midy, r}); // its left edge at the line's right edge + d
+				queries.push_back({midx, box[BOXBOTTOM] + d - r, r}); // its top edge at the line's bottom edge + d
+				queries.push_back({midx, box[BOXTOP] + d + r, r}); // its bottom edge at the line's top edge + d
+			}
+	}
+	return queries;
+}
+
+static void DirectedCases()
+{
+	for (size_t count : Counts)
+	{
+		// A grid of boxes with shared edges, so a query that touches one line touches its neighbors. Form 2 gives an empty
+		// sector a list pointer; the game's empty sector has none.
+		for (int form = 0; form < 3; form++)
+		{
+			Randomize(std::max<size_t>(count, 1), 50, false);
+			for (size_t i = 0; i < level.boxes.size(); i++)
+			{
+				const fixed_t gx = static_cast<fixed_t>(i % 10) * 10, gy = static_cast<fixed_t>(i / 10) * 10;
+				level.boxes[i] = {gy + 10, gy, gx, gx + 10};
+				level.sides[i] = form == 1 ? static_cast<INT32>(-1) : (i % 3 ? -1 : 0);
+			}
+			level.members.assign(1, {});
+			for (size_t i = 0; i < count; i++)
+				level.members[0].push_back(i);
+			level.nullEmpty.assign(1, form != 2);
+			std::vector<Query> queries = TouchingQueries(level, 5);
+			queries.push_back({0, 0, 0});
+			queries.push_back({45, 45, 1000});
+			for (int i = 0; i < 30; i++)
+				queries.push_back({RollFixed(-10, 110), RollFixed(-10, 110), RollFixed(0, 25)});
+			RunLevel(queries, false);
+		}
+	}
+	std::puts("Directed cases: every sector size from 0 to 100, with queries on, one short of, and past every edge.");
+}
+
+static void PolyobjectCases()
+{
+	for (size_t count : Counts)
+	{
+		if (count == 0)
+			continue;
+		for (size_t which = 0; which < std::min<size_t>(count, 4); which++)
+		{
+			Randomize(count + 3, 60, false);
+			level.members = {{}, {}, {}};
+			level.nullEmpty = {true, true, true};
+			for (size_t i = 0; i < count; i++)
+				level.members[0].push_back(i);
+			for (size_t i = 0; i < count; i++)
+				level.members[1].push_back(count - 1 - i); // another list, with the lines in the other order
+			level.members[2] = {count, count + 1, count + 2}; // a sector with no polyobject line
+			level.owned[which * (count / std::min<size_t>(count, 4))] = true;
+			std::vector<Query> queries = TouchingQueries(level, 10);
+			for (int i = 0; i < 40; i++)
+				queries.push_back({RollFixed(-80, 80), RollFixed(-80, 80), RollFixed(0, 30)});
+			RunLevel(queries, true);
+		}
+	}
+	std::puts("Polyobject cases: sectors with a polyobject line are scanned with live bounds after the lines move.");
+}
+
+static void RandomScenes()
+{
+	for (int scene = 0; scene < 700; scene++)
+	{
+		const size_t lineCount = Roll(1, 130);
+		const fixed_t spread = static_cast<fixed_t>(Roll(1, 4) == 1 ? 8 : Roll(20, 400));
+		Randomize(lineCount, spread, scene % 11 == 0);
+		for (size_t s = Roll(1, 4); s > 0; s--)
+			AddSector(Counts[Roll(0, std::size(Counts) - 1)], rng() % 2);
+		bool poly = false;
+		if (scene % 3 == 0)
+		{
+			for (size_t i = 0; i < lineCount; i++)
+				if (rng() % 20 == 0)
+					level.owned[i] = poly = true;
+		}
+		std::vector<Query> queries = TouchingQueries(level, 2);
+		for (int i = 0; i < 20; i++)
+			queries.push_back({RollFixed(-spread, spread), RollFixed(-spread, spread), RollFixed(0, spread / 2 + 1)});
+		RunLevel(queries, poly);
+	}
+	std::puts("Random scenes: 700 levels of 1 to 130 lines in up to four sectors of every size, a third with polyobject lines.");
+}
+
+static void ExtremeScenes()
+{
+	const fixed_t edges[] = {INT32_MIN, INT32_MIN + 1, -1, 0, 1, INT32_MAX - 1, INT32_MAX};
+	for (int scene = 0; scene < 500; scene++)
+	{
+		const size_t lineCount = Roll(1, 40);
+		Randomize(lineCount, 1, false);
+		for (size_t i = 0; i < lineCount; i++)
+		{
+			const fixed_t a = edges[Roll(0, std::size(edges) - 1)], b = edges[Roll(0, std::size(edges) - 1)];
+			const fixed_t c = edges[Roll(0, std::size(edges) - 1)], d = edges[Roll(0, std::size(edges) - 1)];
+			level.boxes[i] = {std::max(c, d), std::min(c, d), std::min(a, b), std::max(a, b)};
+		}
+		for (size_t s = Roll(1, 3); s > 0; s--)
+			AddSector(Counts[Roll(0, std::size(Counts) - 1)]);
+		std::vector<Query> queries = TouchingQueries(level, 1);
+		for (int i = 0; i < 24; i++)
+			queries.push_back({edges[Roll(0, std::size(edges) - 1)], edges[Roll(0, std::size(edges) - 1)], edges[Roll(0, std::size(edges) - 1)]});
+		RunLevel(queries, false);
+	}
+	std::puts("Extreme scenes: 500 levels whose lines and queries sit at the limits of fixed_t, with radii that wrap and boxes that invert.");
+}
+
+int main()
+{
+	DirectedCases();
+	PolyobjectCases();
+	RandomScenes();
+	ExtremeScenes();
+	std::printf("%zu comparisons, %zu HighestOnLine calls, %zu sectors with a table, %zu table scans, "
+		"%zu polyobject-sector scans after a move in %zu levels, %zu fallback scans.\n",
+		compared, visited, tableSectors, usedTable, polyScans, movedScenes, fallbackScans);
+	assert(compared > 0 && visited > 0 && tableSectors > 0 && usedTable > 0 && polyScans > 0 && fallbackScans > 0);
+	bool allCaught = true;
+	for (const Impl &impl : impls)
+	{
+		if (!impl.control)
+			continue;
+		std::printf("Control \"%s\": caught in %zu scans.\n", impl.name, impl.caught);
+#if !(defined(__SSE2__) || defined(_M_X64) || defined(_M_AMD64))
+		if (std::strstr(impl.name, "SSE2"))
+			continue; // There is no SSE2 path to break here.
+#endif
+		if (impl.caught == 0)
+		{
+			std::printf("CHECK FAILED: the comparison didn't catch \"%s\".\n", impl.name);
+			allCaught = false;
+		}
+	}
+	assert(allCaught);
+}

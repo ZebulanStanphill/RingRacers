@@ -134,6 +134,21 @@ typedef struct
 extern linecell_t *linecells;
 extern linegroup_t *linegroups;
 
+// [ZE]: The bounds of the lines in each sector's lines[] list, in the list's order, for P_SectorSlopeLineHeight. Built once
+// per level by P_BuildSectorLineBoxes, after the polyobjects exist, and only for a sector whose lines no polyobject owns,
+// whose bounds never change (nothing but a polyobject's own movement writes P_LineBox after the level is loaded); any
+// other sector has box == NULL and is scanned line by line with live bounds. box holds four arrays of stride entries,
+// 16-byte aligned, in the order top, bottom, left, right, with stride the line count rounded up to a multiple of four;
+// the entries past the count are a box nothing overlaps. lines and count are what the sector held when the entry was
+// built, and the entry is only used while the sector still does. sectorlineboxes is NULL when no table was built.
+typedef struct
+{
+	fixed_t *box;
+	line_t **lines;
+	size_t count;
+} sectorlinebox_t;
+extern sectorlinebox_t *sectorlineboxes;
+
 // [ZE]: Blockmap walks and all other linedef users read and write the same box.
 FUNCINLINE static ATTRINLINE fixed_t *P_LineBox(const line_t *ld)
 {
