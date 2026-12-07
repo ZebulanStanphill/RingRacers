@@ -1122,6 +1122,7 @@ static void HWR_RenderPlane(subsector_t *subsector, extrasubsector_t *xsub, bool
 	static UINT16 numAllocedPlaneVerts = 0;
 
 	INT32 shader = SHADER_DEFAULT;
+	FOutVector *batchverts = NULL; // [ZE]: where the vertices are written while batching
 
 	// no convex poly were generated for this subsector
 	if (!xsub->planepoly)
@@ -1286,8 +1287,20 @@ static void HWR_RenderPlane(subsector_t *subsector, extrasubsector_t *xsub, bool
 		}\
 }
 
-	for (i = 0, v3d = planeVerts; i < nrPlaneVerts; i++,v3d++,pv++)
-		SETUP3DVERT(v3d, pv->x, pv->y);
+	// [ZE]: While batching, write the vertices where HWR_ProcessPolygon would have copied them to (the batch's own
+	// array) instead of into planeVerts. Nothing between here and HWR_CommitBatchPolygon adds a polygon or touches the
+	// batch (tests/README.md, plane_batch_polygon checks that).
+	if (currently_batching)
+	{
+		batchverts = HWR_BeginBatchPolygon(nrPlaneVerts);
+		for (i = 0, v3d = batchverts; i < nrPlaneVerts; i++,v3d++,pv++)
+			SETUP3DVERT(v3d, pv->x, pv->y);
+	}
+	else
+	{
+		for (i = 0, v3d = planeVerts; i < nrPlaneVerts; i++,v3d++,pv++)
+			SETUP3DVERT(v3d, pv->x, pv->y);
+	}
 
 	if (!(PolyFlags & PF_Fog))
 		lightlevel = HWR_CalcSlopeLight(lightlevel, slope, gl_frontsector, (FOFsector != NULL) != isceiling); // [ZE]: a 3D floor's top is its control sector's ceiling
@@ -1327,7 +1340,11 @@ static void HWR_RenderPlane(subsector_t *subsector, extrasubsector_t *xsub, bool
 		VibeRant_SurfaceProbeSource(FOFsector ? "FOF plane" : isceiling ? "ceiling" : "floor",
 			FOFsector ? (INT32)(FOFsector-sectors) : subsector ? (INT32)(subsector-subsectors) : -1);
 #endif
-	HWR_ProcessPolygon(&Surf, planeVerts, nrPlaneVerts, PolyFlags, shader, false);
+	// [ZE]: The vertices are in the batch already when batching; upstream's call is for the other case.
+	if (batchverts)
+		HWR_CommitBatchPolygon(&Surf, nrPlaneVerts, PolyFlags, shader, false);
+	else
+		HWR_ProcessPolygon(&Surf, planeVerts, nrPlaneVerts, PolyFlags, shader, false);
 
 	// [ZE]: Skip the per-edge scan on the active driver when the subsector has no horizon lines.
 	if (subsector

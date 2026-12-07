@@ -1277,6 +1277,32 @@ def generate(engine, output):
     cache_code = cache_code.replace("grPatch = patch->hardware;", "grPatch = (GLPatch_t *)patch->hardware;")
     cache_code = cache_code.replace("patch_t *patch = W_CachePatchNum", "patch_t *patch = (patch_t *)W_CachePatchNum")
     render(templates / "shared_brightmap.cpp.in", {"BATCHING": batch_code, "CACHE": cache_code}, output / "shared_brightmap.cpp")
+    # A plane's vertices written straight into the batch, against the frozen HWR_ProcessPolygon. The production text of
+    # HWR_RenderPlane is checked for what it does between the two calls. Each negative control breaks one piece.
+    plane_text = Source(engine / "src/hardware/hw_main.c").function("HWR_RenderPlane").split("\n", 1)[1]
+    plane_mutations = {
+        "commit_forgets_vertices": (batch_code, "\tcollectVertexArraySize += iNumPts;\n}", "}"),
+        "reserve_grows_early": (batch_code,
+            "while (collectVertexArraySize + (int)iNumPts > collectVertexArrayAllocSize)",
+            "while (collectVertexArraySize + (int)iNumPts >= collectVertexArrayAllocSize)"),
+        "commit_ignores_texture": (batch_code, "collectPolygonArray[collectPolygonArraySize].texture = current_texture;",
+            "collectPolygonArray[collectPolygonArraySize].texture = NULL;"),
+        "begin_returns_the_start": (batch_code, "\treturn &collectVertexArray[collectVertexArraySize];",
+            "\treturn &collectVertexArray[0];"),
+        "plane_adds_a_polygon_between": (plane_text, "\t\tHWR_CommitBatchPolygon(&Surf",
+            "\t\tHWR_ProcessPolygon(&Surf, planeVerts, 3, 0, 0, false);\n\t\tHWR_CommitBatchPolygon(&Surf"),
+        "plane_touches_the_arrays_between": (plane_text, "\tHWR_Lighting(&Surf",
+            "\tcollectVertexArraySize = 0;\n\tHWR_Lighting(&Surf"),
+    }
+    for name, (text, old, new_text) in plane_mutations.items():
+        if text.count(old) != 1:
+            raise ValueError(f"Could not inject the plane batch polygon {name} negative control")
+    render(templates / "plane_batch_polygon.cpp.in", {"BATCHING": batch_code, "PLANE": plane_text}, output / "plane_batch_polygon.cpp")
+    for name, (text, old, new_text) in plane_mutations.items():
+        render(templates / "plane_batch_polygon.cpp.in", {
+            "BATCHING": batch_code.replace(old, new_text) if text is batch_code else batch_code,
+            "PLANE": plane_text.replace(old, new_text) if text is plane_text else plane_text,
+        }, output / f"plane_batch_polygon_{name}.cpp")
     # The cache functions that unlock their pixels, with a negative control for each way the unlocking can go wrong:
     # one that unlocks what the GPU already has (the call this change removes), and one that never unlocks.
     unlock_code = "\n".join(cache.function(n) for n in [

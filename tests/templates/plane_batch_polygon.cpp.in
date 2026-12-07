@@ -1,0 +1,236 @@
+// A plane's vertices written straight into the batch (HWR_BeginBatchPolygon and HWR_CommitBatchPolygon) against
+// HWR_ProcessPolygon and against a frozen copy of what HWR_ProcessPolygon did before the two were split out of it.
+// The arrays, their allocation sizes (so growth), and every entry must match bit for bit. The production
+// HWR_RenderPlane's text is also checked for what it does between the two calls.
+#include <cassert>
+#include <cstdio>
+#include <cstdlib>
+#include <cstdint>
+#include <cstring>
+#include <string>
+#include <vector>
+#include "hardware/hw_glob.h"
+#include "hardware/hw_driver.h"
+#include "hardware/hw_batching.h"
+#include "r_data.h"
+#include "r_state.h"
+#include "p_setup.h"
+#include "z_zone.h"
+#undef min
+#undef max
+#define CHECK(condition) do { if (!(condition)) { std::fprintf(stderr, "CHECK FAILED: %s (plane_batch_polygon.cpp.in line %d)\n", #condition, __LINE__); std::exit(1); } } while (0)
+
+hwdriver_s hwdriver{};
+consvar_t cv_glshaders{};
+boolean gl_shadersavailable = true;
+int ps_hw_numpolys, ps_hw_numverts, ps_hw_numcalls, ps_hw_numshaders, ps_hw_numtextures, ps_hw_numpolyflags, ps_hw_numcolors;
+precise_t ps_hw_batchsorttime, ps_hw_batchdrawtime;
+precise_t I_GetPreciseTime() { return 0; }
+void I_Error(const char *, ...) { std::abort(); }
+@@BATCHING@@
+
+static const char *const render_plane_text = R"RRSRC(@@PLANE@@)RRSRC";
+
+// ---- What HWR_ProcessPolygon's batching branch did before it was split (frozen, on arrays of its own) ----
+static PolygonArrayEntry *ref_polys; static int ref_poly_count, ref_poly_alloc;
+static FOutVector *ref_verts; static int ref_vert_count, ref_vert_alloc;
+static GLMipmap_t *ref_texture, *ref_brightmap;
+static void ref_start(int polyalloc, int vertalloc) {
+    std::free(ref_polys); std::free(ref_verts);
+    ref_poly_alloc = polyalloc; ref_vert_alloc = vertalloc; ref_poly_count = ref_vert_count = 0;
+    ref_polys = (PolygonArrayEntry *)std::malloc(ref_poly_alloc * sizeof(PolygonArrayEntry));
+    ref_verts = (FOutVector *)std::malloc(ref_vert_alloc * sizeof(FOutVector));
+}
+static void ref_process(FSurfaceInfo *pSurf, FOutVector *pOutVerts, FUINT iNumPts, FBITFIELD PolyFlags, int shader, boolean horizonSpecial) {
+    if (!pSurf) std::abort();
+    if (ref_poly_count == ref_poly_alloc)
+    {
+        PolygonArrayEntry *new_array;
+        ref_poly_alloc *= 2;
+        new_array = (PolygonArrayEntry *)std::malloc(ref_poly_alloc * sizeof(PolygonArrayEntry));
+        std::memcpy(new_array, ref_polys, ref_poly_count * sizeof(PolygonArrayEntry));
+        std::free(ref_polys);
+        ref_polys = new_array;
+    }
+    while (ref_vert_count + (int)iNumPts > ref_vert_alloc)
+    {
+        FOutVector *new_array;
+        ref_vert_alloc *= 2;
+        new_array = (FOutVector *)std::malloc(ref_vert_alloc * sizeof(FOutVector));
+        std::memcpy(new_array, ref_verts, ref_vert_count * sizeof(FOutVector));
+        std::free(ref_verts);
+        ref_verts = new_array;
+    }
+    ref_polys[ref_poly_count].surf = *pSurf;
+    ref_polys[ref_poly_count].vertsIndex = ref_vert_count;
+    ref_polys[ref_poly_count].numVerts = iNumPts;
+    ref_polys[ref_poly_count].polyFlags = PolyFlags;
+    ref_polys[ref_poly_count].brightmap = ref_brightmap;
+    ref_polys[ref_poly_count].texture = ref_texture;
+    ref_polys[ref_poly_count].shader = shader;
+    ref_polys[ref_poly_count].horizonSpecial = horizonSpecial;
+    ref_poly_count++;
+    std::memcpy(&ref_verts[ref_vert_count], pOutVerts, iNumPts * sizeof(FOutVector));
+    ref_vert_count += iNumPts;
+}
+
+// ---- The production batch, started fresh with small arrays so that both of them grow ----
+static void production_start(int polyalloc, int vertalloc) {
+    std::free(finalVertexArray); std::free(finalVertexIndexArray); std::free(polygonArray); std::free(collectPolygonArray);
+    std::free(unsortedVertexArray); std::free(collectVertexArray);
+    finalVertexArray = nullptr; finalVertexIndexArray = nullptr; polygonArray = nullptr; collectPolygonArray = nullptr;
+    unsortedVertexArray = nullptr; collectVertexArray = nullptr;
+    currently_batching = false;
+    collectPolygonArraySize = collectVertexArraySize = 0;
+    collectPolygonArrayAllocSize = polyalloc; collectVertexArrayAllocSize = vertalloc;
+    HWR_StartBatching();
+}
+
+// ---- A polygon to add ----
+struct Poly { FSurfaceInfo surf; std::vector<FOutVector> verts; FBITFIELD flags; int shader; boolean horizon; GLMipmap_t *texture; };
+static uint32_t state = 12345;
+static uint32_t next() { state = state * 1664525u + 1013904223u; return state >> 8; }
+static float real() { return (float)((int)(next() & 0xFFFF) - 32768) / 64.0f; }
+static GLMipmap_t tex_a, tex_b, tex_m;
+static std::vector<Poly> make_polys(unsigned count) {
+    static const unsigned sizes[] = {3, 4, 5, 6, 3, 17, 40, 3, 9};
+    std::vector<Poly> polys;
+    for (unsigned i = 0; i < count; i++) {
+        Poly p{};
+        std::memset(&p.surf, 0, sizeof p.surf);
+        p.surf.PolyFlags = next(); p.surf.PolyColor.rgba = next(); p.surf.TintColor.rgba = next(); p.surf.FadeColor.rgba = next();
+        p.surf.LightInfo.light_level = next() & 255; p.surf.LightInfo.fade_start = next() & 255;
+        p.surf.LightInfo.fade_end = next() & 255; p.surf.LightInfo.directional = (boolean)(next() & 1);
+        p.surf.LightTableId = next();
+        p.verts.resize(sizes[next() % (sizeof sizes / sizeof *sizes)]);
+        for (auto &v : p.verts) { v.x = real(); v.y = real(); v.z = real(); v.s = real(); v.t = real(); }
+        p.flags = next(); p.shader = (int)(next() % 11) - 2; p.horizon = (boolean)(next() & 1);
+        const unsigned pick = next() % 4;
+        p.texture = pick == 0 ? nullptr : pick == 1 ? &tex_a : pick == 2 ? &tex_b : &tex_m;
+        polys.push_back(p);
+    }
+    return polys;
+}
+static void select_texture(GLMipmap_t *texture) {
+    HWR_SetCurrentTexture(texture);
+    if (!texture) ref_texture = ref_brightmap = nullptr;
+    else if (texture->flags & TF_BRIGHTMAP) ref_brightmap = texture;
+    else { ref_texture = texture; ref_brightmap = nullptr; }
+}
+
+enum class How { Process, Direct };
+static void add_polygon(const Poly &p, How how, bool mirrored_reference) {
+    FSurfaceInfo surf = p.surf;
+    std::vector<FOutVector> verts = p.verts;
+    select_texture(p.texture);
+    if (mirrored_reference) ref_process(&surf, verts.data(), (FUINT)verts.size(), p.flags, p.shader, p.horizon);
+    if (how == How::Process) {
+        HWR_ProcessPolygon(&surf, verts.data(), (FUINT)verts.size(), p.flags, p.shader, p.horizon);
+    } else {
+        // What HWR_RenderPlane does: the caller writes each vertex's fields at the pointer it was given.
+        FOutVector *out = HWR_BeginBatchPolygon((FUINT)verts.size());
+        for (size_t i = 0; i < verts.size(); i++) {
+            out[i].x = verts[i].x; out[i].y = verts[i].y; out[i].z = verts[i].z; out[i].s = verts[i].s; out[i].t = verts[i].t;
+        }
+        HWR_CommitBatchPolygon(&surf, (FUINT)verts.size(), p.flags, p.shader, p.horizon);
+    }
+}
+
+static void same_as_reference() {
+    CHECK(collectPolygonArraySize == ref_poly_count);
+    CHECK(collectVertexArraySize == ref_vert_count);
+    CHECK(collectPolygonArrayAllocSize == ref_poly_alloc);
+    CHECK(collectVertexArrayAllocSize == ref_vert_alloc);
+    for (int i = 0; i < ref_poly_count; i++) {
+        const PolygonArrayEntry &a = collectPolygonArray[i], &b = ref_polys[i];
+        CHECK(!std::memcmp(&a.surf, &b.surf, sizeof a.surf));
+        CHECK(a.vertsIndex == b.vertsIndex && a.numVerts == b.numVerts && a.polyFlags == b.polyFlags);
+        CHECK(a.texture == b.texture && a.brightmap == b.brightmap);
+        CHECK(a.shader == b.shader && a.horizonSpecial == b.horizonSpecial);
+    }
+    for (int i = 0; i < ref_vert_count; i++)
+        CHECK(!std::memcmp(&collectVertexArray[i], &ref_verts[i], sizeof(FOutVector)));
+}
+
+static void run(How how, int polyalloc, int vertalloc, const std::vector<Poly> &polys) {
+    ref_start(polyalloc, vertalloc);
+    production_start(polyalloc, vertalloc);
+    for (const Poly &p : polys) add_polygon(p, how, true);
+    same_as_reference();
+}
+
+// What HWR_RenderPlane's text does between the two calls: it must not add a polygon, start or render a batch, or touch
+// the collect arrays, since any of those can move or take the room it was given.
+static void check_plane_text() {
+    const std::string text = render_plane_text;
+    const size_t begin = text.find("HWR_BeginBatchPolygon(");
+    const size_t commit = text.find("HWR_CommitBatchPolygon(");
+    CHECK(begin != std::string::npos && commit != std::string::npos && begin < commit);
+    CHECK(text.find("HWR_BeginBatchPolygon(", begin + 1) == std::string::npos);
+    CHECK(text.find("HWR_CommitBatchPolygon(", commit + 1) == std::string::npos);
+    const std::string between = text.substr(begin, commit - begin);
+    for (const char *forbidden : {"HWR_ProcessPolygon", "HWR_StartBatching", "HWR_RenderBatches", "HWR_BeginBatchPolygon(",
+            "collectVertexArray", "collectPolygonArray", "HWR_SetCurrentTexture", "HWR_RenderSkyClaim", "HWR_AddTransparentFloor",
+            "HWR_Add3DWater", "HWR_RenderPlane", "HWD."})
+        if (between.find(forbidden, 1) != std::string::npos) {
+            std::fprintf(stderr, "CHECK FAILED: HWR_RenderPlane calls %s between Begin and Commit (plane_batch_polygon.cpp.in line %d)\n", forbidden, __LINE__);
+            std::exit(1);
+        }
+    // Only one path adds the polygon: upstream's call when not batching, the commit when batching.
+    CHECK(text.find("HWR_ProcessPolygon(&Surf, planeVerts") != std::string::npos);
+    CHECK(text.find("if (currently_batching)") != std::string::npos);
+    CHECK(text.find("else\n\t\tHWR_ProcessPolygon(&Surf, planeVerts") != std::string::npos);
+}
+
+int main() {
+    tex_a.downloaded = 1; tex_b.downloaded = 2; tex_m.downloaded = 3; tex_m.flags |= TF_BRIGHTMAP;
+    check_plane_text();
+
+    // The same polygons, three ways: the frozen copy (always), then HWR_ProcessPolygon and Begin/Commit each against it,
+    // from allocation sizes that make the polygon array and the vertex array grow several times, from sizes that
+    // never grow them, and from one where a single polygon outgrows the vertex array by more than one doubling.
+    const std::vector<Poly> many = make_polys(500);
+    for (How how : {How::Process, How::Direct}) {
+        run(how, 1, 3, many);
+        run(how, 2, 64, many);
+        run(how, 65536, 65536, many);
+    }
+    // One polygon needing three doublings of a two-vertex array (40 vertices into 2 -> 4 -> 8 -> 16 -> 32 -> 64).
+    std::vector<Poly> big = make_polys(1);
+    big[0].verts.resize(40);
+    for (auto &v : big[0].verts) { v.x = real(); v.y = real(); v.z = real(); v.s = real(); v.t = real(); }
+    for (How how : {How::Process, How::Direct}) run(how, 1, 2, big);
+
+    // Polygons that exactly fill the vertex array (3 + 5 = 8, then 8 more = 16) must not grow it.
+    std::vector<Poly> exact = make_polys(4);
+    const size_t exact_sizes[] = {3, 5, 8, 16};
+    for (size_t i = 0; i < 4; i++) exact[i].verts.resize(exact_sizes[i]);
+    for (How how : {How::Process, How::Direct}) run(how, 4, 8, exact);
+
+    // Direct writes and copied polygons mix freely in one batch, in any order.
+    ref_start(2, 5); production_start(2, 5);
+    for (size_t i = 0; i < many.size(); i++) add_polygon(many[i], next() & 1 ? How::Process : How::Direct, true);
+    same_as_reference();
+
+    // The batch then ends as it does after any other: render clears the counts that the next view starts from.
+    CHECK(currently_batching);
+
+    // A direct polygon whose vertices stay readable until the batch is rendered: the pointer from Begin is
+    // where the vertices are (not a copy).
+    production_start(1, 3);
+    FSurfaceInfo surf = many[0].surf;
+    FOutVector *where = HWR_BeginBatchPolygon(5);
+    CHECK(where == &collectVertexArray[0]);
+    HWR_CommitBatchPolygon(&surf, 5, 0, 0, false);
+    FOutVector *second = HWR_BeginBatchPolygon(2);
+    CHECK(second == &collectVertexArray[5]);
+    CHECK(collectVertexArraySize == 5);
+    HWR_CommitBatchPolygon(&surf, 2, 0, 0, false);
+    CHECK(collectVertexArraySize == 7 && collectPolygonArraySize == 2);
+    CHECK(collectPolygonArray[1].vertsIndex == 5 && collectPolygonArray[1].numVerts == 2);
+
+    std::free(finalVertexArray); std::free(finalVertexIndexArray); std::free(polygonArray); std::free(collectPolygonArray);
+    std::free(polygonIndexArray); std::free(unsortedVertexArray); std::free(collectVertexArray); std::free(polygonSortKeys);
+    std::free(polygonNames); std::free(ref_polys); std::free(ref_verts);
+    std::puts("plane batch polygon passed");
+}
