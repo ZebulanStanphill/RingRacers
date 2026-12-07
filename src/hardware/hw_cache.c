@@ -606,6 +606,49 @@ static GLMapTexture_t *gl_textures; // For all textures
 static GLMapTexture_t *gl_flats; // For all (texture) flats, as normal flats don't need to be cached
 boolean gl_maptexturesloaded = false;
 
+// [ZE]: BEGIN mapped patch lookup cache
+// [ZE]: A small table in front of the list of colormapped mipmaps that HWR_GetMappedPatchWith walks. It remembers
+// the mipmap last found or made for a (patch, colormap) pair, so a draw whose pair is in the table skips the walk,
+// which was two dependent loads (the mipmap, then its colormap's source) for each mipmap before the right one. With
+// 3D models off, racers of different colors draw the same sprite patch in turn, so the front of the list is nearly
+// always another racer's mipmap, and the walk went through up to 16 mipmaps in cold memory for each draw.
+// The table only ever holds a mipmap that is in its patch's list, with the colormap pointer its colormap's source
+// has, and the list holds one mipmap for a (patch, source) pair, so a hit is the mipmap the walk would have found.
+// A slot is cleared before anything it points to is freed (HWR_InvalidateMappedPatchCache, called by
+// HWR_FreeTextureColormaps, which frees the mipmaps of every list and runs before a patch's GLPatch_t is freed), and
+// the table is not read through any other pointer.
+#define HWR_MAPPED_PATCH_CACHE_BITS 9
+#define HWR_MAPPED_PATCH_CACHE_SIZE (1u << HWR_MAPPED_PATCH_CACHE_BITS) // 512 slots of 24 bytes: 12 KB
+typedef struct
+{
+	const GLPatch_t *patch;
+	const UINT8 *colormap;
+	GLMipmap_t *mipmap;
+} HWR_MappedPatchCacheSlot;
+static HWR_MappedPatchCacheSlot hwr_mapped_patch_cache[HWR_MAPPED_PATCH_CACHE_SIZE];
+static boolean hwr_mapped_patch_cache_dirty = false; // whether a slot may be filled, so clearing it can be skipped
+
+// Pointers are aligned, so their low bits say little: mix both, and take the top bits of the product.
+static inline UINT32 HWR_MappedPatchCacheIndex(const GLPatch_t *grPatch, const UINT8 *colormap)
+{
+	UINT64 h = ((UINT64)(uintptr_t)grPatch * 0x9E3779B97F4A7C15ULL)
+		^ ((UINT64)(uintptr_t)colormap * 0xBF58476D1CE4E5B9ULL);
+	h ^= h >> 30;
+	h *= 0x94D049BB133111EBULL;
+	return (UINT32)(h >> (64 - HWR_MAPPED_PATCH_CACHE_BITS));
+}
+
+// Empties the table. Freeing every patch's mipmaps calls this once for each patch, so it clears only after a slot was
+// filled.
+static void HWR_InvalidateMappedPatchCache(void)
+{
+	if (!hwr_mapped_patch_cache_dirty)
+		return;
+	memset(hwr_mapped_patch_cache, 0, sizeof hwr_mapped_patch_cache);
+	hwr_mapped_patch_cache_dirty = false;
+}
+// [ZE]: END mapped patch lookup cache
+
 void HWR_FreeTextureData(patch_t *patch)
 {
 	GLPatch_t *grPatch;
@@ -656,6 +699,9 @@ void HWR_FreeTextureColormaps(patch_t *patch)
 	pat = patch->hardware;
 	if (!pat)
 		return;
+
+	// [ZE]: The mipmaps below are freed, so the lookup table must not point to them (see HWR_InvalidateMappedPatchCache).
+	HWR_InvalidateMappedPatchCache();
 
 	// The mipmap must be valid, obviously
 	while (pat->mipmap)
@@ -1439,6 +1485,7 @@ static void HWR_GetMappedPatchWith(patch_t *patch, const UINT8 *colormap, boolea
 	GLPatch_t *grPatch;
 	GLMipmap_t *grMipmap, *newMipmap;
 	GLMipmap_t *previous; // [ZE]: the mipmap before grMipmap in the list
+	HWR_MappedPatchCacheSlot *slot; // [ZE]: where the lookup table keeps this patch and colormap
 
 	if (!patch->hardware)
 		Patch_CreateGL(patch);
@@ -1450,6 +1497,15 @@ static void HWR_GetMappedPatchWith(patch_t *patch, const UINT8 *colormap, boolea
 		// Load the default (green) color in hardware cache
 		HWR_GetPatch(patch);
 		return;
+	}
+
+	// [ZE]: The mipmap this patch and colormap had last time (see the lookup table's comment), without the walk below.
+	// Jump straight to the found-mipmap path inside this function so PGO keeps the code inline and hot.
+	slot = &hwr_mapped_patch_cache[HWR_MappedPatchCacheIndex(grPatch, colormap)];
+	if (slot->patch == grPatch && slot->colormap == colormap)
+	{
+		grMipmap = slot->mipmap;
+		goto found;
 	}
 
 	// search for the mipmap
@@ -1467,11 +1523,18 @@ static void HWR_GetMappedPatchWith(patch_t *patch, const UINT8 *colormap, boolea
 			// function only makes one after finding none), so the order only decides how soon each is found.
 			if (previous != grPatch->mipmap)
 			{
-				previous->nextcolormap = grMipmap->nextcolormap;
+				previous->nextcolormap = grMipmap->nextcolormap; // [ZE]: see above
 				grMipmap->nextcolormap = grPatch->mipmap->nextcolormap;
 				grPatch->mipmap->nextcolormap = grMipmap;
 			}
 
+			// [ZE]: The table gives the next draw with this patch and colormap this mipmap.
+			slot->patch = grPatch;
+			slot->colormap = colormap;
+			slot->mipmap = grMipmap;
+			hwr_mapped_patch_cache_dirty = true;
+
+		found: // [ZE]: shared found-mipmap path for table hits and list matches
 			// [ZE]: A colormap that cannot have changed needs no comparison (see HWR_ColormapGeneration).
 			if (HWR_ColormapUnchanged(grMipmap->colormap))
 				HWR_LoadPatchMipmap(patch, grMipmap);
@@ -1509,6 +1572,12 @@ static void HWR_GetMappedPatchWith(patch_t *patch, const UINT8 *colormap, boolea
 	newMipmap->colormap->source = colormap;
 	M_Memcpy(newMipmap->colormap->data, colormap, 256 * sizeof(UINT8));
 	newMipmap->colormap->generation = HWR_ColormapGeneration(colormap, immutable); // [ZE]: after the copy
+
+	// [ZE]: The new mipmap is now in the list, so the table may point to it.
+	slot->patch = grPatch;
+	slot->colormap = colormap;
+	slot->mipmap = newMipmap;
+	hwr_mapped_patch_cache_dirty = true;
 
 	HWR_LoadPatchMipmap(patch, newMipmap);
 }

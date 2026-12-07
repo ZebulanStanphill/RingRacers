@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <random>
 #include <set>
 #include <vector>
@@ -99,8 +100,45 @@ struct Subject {
     GLMipmap_t base{};
     GLPatch_t gl{};
     patch_t patch{};
-    Subject() { gl.mipmap = &base; patch.hardware = &gl; }
+    Subject();
+    ~Subject();
 };
+static std::map<const GLPatch_t *, Subject *> subjects; // every patch that exists, by its GLPatch_t
+Subject::Subject() { gl.mipmap = &base; patch.hardware = &gl; subjects[&gl] = this; }
+Subject::~Subject() { subjects.erase(&gl); }
+// A patch freed and made again at the same address, as the zone does with a GLPatch_t after HWR_FreeTexture.
+static void remake(Subject &s) {
+    CHECK(!s.base.nextcolormap);
+    s.base = GLMipmap_t{}; s.gl = GLPatch_t{}; s.gl.mipmap = &s.base;
+}
+// What the lookup table holds must be in the list it was made from, with the colormap pointer its source has, in the
+// slot its pair hashes to. It never holds a mipmap that was freed, and this only compares pointers to those of the
+// lists that exist, so it cannot read a freed one.
+static void auditTable() {
+    size_t filled = 0;
+    for (const HWR_MappedPatchCacheSlot &slot : hwr_mapped_patch_cache) {
+        if (!slot.patch && !slot.colormap && !slot.mipmap) continue;
+        ++filled;
+        CHECK(slot.patch && slot.colormap && slot.mipmap);
+        CHECK(&hwr_mapped_patch_cache[HWR_MappedPatchCacheIndex(slot.patch, slot.colormap)] == &slot);
+        const auto owner = subjects.find(slot.patch);
+        CHECK(owner != subjects.end());
+        bool found = false;
+        size_t count = 0;
+        for (const GLMipmap_t *mip = owner->second->base.nextcolormap; mip; mip = mip->nextcolormap) {
+            CHECK(++count < 4096);
+            if (mip != slot.mipmap) continue;
+            found = true;
+            CHECK(mip->colormap && mip->colormap->source == slot.colormap);
+        }
+        CHECK(found);
+    }
+    CHECK(filled == 0 || hwr_mapped_patch_cache_dirty);
+}
+static bool inChain(const Subject &s, const GLMipmap_t *wanted) {
+    for (const GLMipmap_t *mip = s.base.nextcolormap; mip; mip = mip->nextcolormap) if (mip == wanted) return true;
+    return false;
+}
 static void chain(const Subject &s, std::vector<const UINT8 *> &sources) {
     size_t count = 0;
     for (const GLMipmap_t *mip = s.base.nextcolormap; mip; mip = mip->nextcolormap) {
@@ -117,15 +155,25 @@ static void drawBoth(Subject &now, Subject &then, const UINT8 *colormap, bool im
     unsigned u = uploads, p = updates, m = makes;
     std::vector<const UINT8 *> before;
     chain(now, before);
+    const HWR_MappedPatchCacheSlot &slot = hwr_mapped_patch_cache[HWR_MappedPatchCacheIndex(&now.gl, colormap)];
+    const bool tableHit = slot.patch == &now.gl && slot.colormap == colormap;
+    const GLMipmap_t *const tableMipmap = slot.mipmap;
     bound = nullptr;
     if (immutable) HWR_GetMappedPatchImmutable(&now.patch, colormap); else HWR_GetMappedPatch(&now.patch, colormap);
     CHECK(bound && gpu.at(bound) == expected);
     const unsigned nowUploads = uploads - u, nowUpdates = updates - p, nowMakes = makes - m;
-    // The mipmap the draw used is the first of the list, unless it was just made (it goes to the end).
+    // The mipmap the draw used is in the patch's list, and is what the table has for the pair now. A pair the table
+    // had gets the mipmap the table had; one it didn't is found by the walk, which moves it to the front of the list,
+    // or is made, which puts it at the end.
     std::vector<const UINT8 *> after;
     chain(now, after);
     CHECK(after.size() == before.size() || after.size() == before.size() + 1);
-    if (after.size() == before.size()) CHECK(now.base.nextcolormap == bound);
+    CHECK(inChain(now, bound));
+    if (tableHit) CHECK(bound == tableMipmap && after.size() == before.size());
+    else if (after.size() == before.size()) CHECK(now.base.nextcolormap == bound);
+    else { const GLMipmap_t *last = now.base.nextcolormap; while (last->nextcolormap) last = last->nextcolormap; CHECK(last == bound); }
+    CHECK(slot.patch == &now.gl && slot.colormap == colormap && slot.mipmap == bound);
+    auditTable();
     u = uploads; p = updates; m = makes;
     bound = nullptr;
     BaselineGetMappedPatch(&then.patch, colormap);
@@ -141,6 +189,7 @@ static void drawBoth(Subject &now, Subject &then, const UINT8 *colormap, bool im
 static void freeAll(Subject &s) {
     HWR_FreeTextureColormaps(&s.patch);
     CHECK(!s.base.nextcolormap);
+    auditTable(); // no slot may point to the mipmaps just freed
 }
 
 static UINT8 *cached(INT32 skin, unsigned color) { return R_GetTranslationColormap(skin, static_cast<skincolornum_t>(color), GTC_CACHE); }
@@ -284,7 +333,7 @@ int main() {
         freeAll(now); freeAll(then);
     }
 
-    // The list moves what was drawn to the front, keeps every other mipmap once, and is freed whole.
+    // The list keeps every mipmap once, and is freed whole. (What a walk moves to the front is checked in drawBoth.)
     {
         std::puts("list order and cleanup");
         Subject now, then;
@@ -295,7 +344,6 @@ int main() {
         for (unsigned step = 0; step < 300; ++step) {
             const unsigned c = rng() % 6;
             drawBoth(now, then, buffers[c]);
-            CHECK(now.base.nextcolormap->colormap->source == buffers[c]);
         }
         unsigned length = 0;
         for (GLMipmap_t *mip = now.base.nextcolormap; mip; mip = mip->nextcolormap) ++length;
@@ -304,6 +352,114 @@ int main() {
         freeAll(now);
         CHECK(deleted == deletedBefore + 6 && freed >= freedBefore + 6 && live.size() <= liveBefore - 6);
         freeAll(then);
+    }
+
+    // Colormaps whose pairs with one patch hash to one slot of the lookup table: each draw replaces the slot, the next
+    // one with another colormap walks the list, and a pair is never given the mipmap of another.
+    {
+        std::puts("colormaps in one slot");
+        static UINT8 pool[4096][256];
+        for (unsigned c = 0; c < 4096; ++c) for (unsigned i = 0; i < 256; ++i) pool[c][i] = static_cast<UINT8>(c * 7 + i * (c | 1));
+        Subject now, then;
+        std::map<UINT32, std::vector<unsigned>> bySlot;
+        for (unsigned c = 0; c < 4096; ++c) bySlot[HWR_MappedPatchCacheIndex(&now.gl, pool[c])].push_back(c);
+        std::vector<unsigned> same; // the colormaps of one slot
+        for (const auto &entry : bySlot) if (entry.second.size() > same.size()) same = entry.second;
+        CHECK(same.size() >= 8); // 4096 pairs in 512 slots
+        same.resize(8);
+        std::minstd_rand rng(11);
+        for (unsigned step = 0; step < 600; ++step) {
+            const unsigned c = same[rng() % same.size()];
+            if (step % 50 == 49) pool[c][rng() % 256] ^= static_cast<UINT8>(1 + rng() % 255); // changed behind its pointer
+            drawBoth(now, then, pool[c]);
+            drawBoth(now, then, pool[c]); // and again, which the slot has
+        }
+        unsigned length = 0;
+        for (GLMipmap_t *mip = now.base.nextcolormap; mip; mip = mip->nextcolormap) ++length;
+        CHECK(length == same.size());
+        freeAll(now); freeAll(then);
+    }
+
+    // One colormap drawn on patches whose pairs hash to one slot: a hit needs the same patch, as well as the colormap.
+    {
+        std::puts("patches in one slot");
+        static UINT8 shared[256];
+        for (unsigned i = 0; i < 256; ++i) shared[i] = static_cast<UINT8>(i * 9 + 4);
+        std::vector<std::unique_ptr<Subject>> nows, thens;
+        std::map<UINT32, std::vector<unsigned>> bySlot;
+        for (unsigned i = 0; i < 700; ++i) {
+            nows.push_back(std::make_unique<Subject>());
+            thens.push_back(std::make_unique<Subject>());
+            bySlot[HWR_MappedPatchCacheIndex(&nows.back()->gl, shared)].push_back(i);
+        }
+        std::vector<unsigned> same;
+        for (const auto &entry : bySlot) if (entry.second.size() > same.size()) same = entry.second;
+        CHECK(same.size() >= 2); // 700 patches in 512 slots
+        std::minstd_rand rng(12);
+        for (unsigned step = 0; step < 200; ++step) {
+            const unsigned i = same[rng() % same.size()];
+            drawBoth(*nows[i], *thens[i], shared);
+            drawBoth(*nows[i], *thens[i], shared);
+        }
+        for (size_t i = 0; i < nows.size(); ++i) { freeAll(*nows[i]); freeAll(*thens[i]); }
+    }
+
+    // Sixteen racers of other colors on one patch, and more: many colormaps at once, drawn in turn and at random, with
+    // the table full of other pairs' slots.
+    {
+        std::puts("many colormaps on one patch");
+        static UINT8 colors[40][256];
+        for (unsigned c = 0; c < 40; ++c) for (unsigned i = 0; i < 256; ++i) colors[c][i] = static_cast<UINT8>(c * 31 + i * 5);
+        Subject now[4], then[4];
+        std::minstd_rand rng(13);
+        for (unsigned round = 0; round < 30; ++round) {
+            for (unsigned c = 0; c < 40; ++c) for (unsigned k = 0; k < 4; ++k) drawBoth(now[k], then[k], colors[(c + k * 7) % 40]);
+        }
+        for (unsigned step = 0; step < 3000; ++step) {
+            const unsigned k = rng() % 4, c = rng() % 40;
+            if (rng() % 40 == 0) colors[c][rng() % 256] ^= static_cast<UINT8>(1 + rng() % 255);
+            drawBoth(now[k], then[k], colors[c]);
+        }
+        for (unsigned k = 0; k < 4; ++k) {
+            unsigned length = 0;
+            for (GLMipmap_t *mip = now[k].base.nextcolormap; mip; mip = mip->nextcolormap) ++length;
+            CHECK(length == 40);
+            freeAll(now[k]); freeAll(then[k]);
+        }
+    }
+
+    // A patch freed and made again at the same address, drawn with the colormaps it was drawn with before: the table
+    // must not give it the mipmaps that were freed with the old one, and freeing one patch's mipmaps clears the
+    // table once, not once for every patch of a level.
+    {
+        std::puts("patch made again at the same address");
+        static UINT8 a[256], b[256];
+        for (unsigned i = 0; i < 256; ++i) { a[i] = static_cast<UINT8>(i * 3 + 1); b[i] = static_cast<UINT8>(i * 5 + 2); }
+        Subject now[3], then[3];
+        for (unsigned k = 0; k < 3; ++k) { drawBoth(now[k], then[k], a); drawBoth(now[k], then[k], b); }
+        CHECK(hwr_mapped_patch_cache_dirty);
+        freeAll(now[0]); freeAll(then[0]);
+        // Every patch's slots went, not just this patch's: the other two draw again, found by the walk.
+        CHECK(!hwr_mapped_patch_cache_dirty);
+        for (const auto &slot : hwr_mapped_patch_cache) CHECK(!slot.patch && !slot.colormap && !slot.mipmap);
+        remake(now[0]); remake(then[0]);
+        const unsigned madeBefore = makes;
+        drawBoth(now[0], then[0], a);
+        drawBoth(now[0], then[0], b);
+        CHECK(makes == madeBefore + 4); // each implementation made both again
+        for (unsigned k = 1; k < 3; ++k) { drawBoth(now[k], then[k], a); drawBoth(now[k], then[k], b); }
+        // The level's textures are freed patch after patch, with nothing drawn between: the table is cleared by the
+        // first, and the rest find it clean.
+        freeAll(now[1]);
+        CHECK(!hwr_mapped_patch_cache_dirty);
+        freeAll(now[2]); freeAll(now[0]);
+        CHECK(!hwr_mapped_patch_cache_dirty);
+        for (unsigned k = 0; k < 3; ++k) freeAll(then[k]);
+        for (unsigned k = 0; k < 3; ++k) { remake(now[k]); remake(then[k]); }
+        // And with the old pointers' bytes changed meanwhile.
+        for (auto &byte : a) byte ^= 0x5a;
+        for (unsigned k = 0; k < 3; ++k) { drawBoth(now[k], then[k], a); drawBoth(now[k], then[k], b); }
+        for (unsigned k = 0; k < 3; ++k) { freeAll(now[k]); freeAll(then[k]); }
     }
 
     // Random sequences: draws with every kind of colormap, bytes changed behind pointers, colors modified, levels

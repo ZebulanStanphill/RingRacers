@@ -1213,15 +1213,23 @@ Use the CTest filter under Running to select the cases below by name.
   after a flush at the address of an earlier one is not taken for it; that a scratch buffer, a translation colormap
   made without the cache, the console's 16th map, and the bytes just before the console's block are compared on
   every draw and every change to them is found; that the console's string colormaps and an immutable colormap are
-  never compared; and that the list moves the drawn mipmap to the front, keeps every mipmap once, and is freed whole.
+  never compared; and that the list keeps every mipmap once, is freed whole, and moves a mipmap the lookup table
+  missed to the front. The table in front of the list (512 slots of a patch, a colormap, and a mipmap) is audited
+  after every draw and free: each slot holds a mipmap that is in its patch's list, under the colormap pointer its copy
+  has, in the slot its pair hashes to, and a draw whose pair the table has gets that mipmap and no other. Hand-made
+  cases draw eight colormaps whose pairs with one patch share a slot, one colormap on patches that share a slot, forty
+  colormaps on four patches, and patches freed and made again at the same address, after which the table is clear
+  (once for a whole run of frees, which is checked through its flag).
   Eight seeds of 4,000 random steps each (draws with every kind of colormap, bytes changed behind pointers, colors
   modified, levels ended with and without freeing the textures) compare every draw with the frozen copy: the same
   texture bytes (always the colormap's bytes at that moment), the same uploads, updates, and mipmaps made, and the
-  same set of colormaps in the list. Twelve negative controls (`colormap_cache_*_control`, copies of the production
+  same set of colormaps in the list. Twenty negative controls (`colormap_cache_*_control`, copies of the production
   text with one piece broken: a generation that doesn't rise when a color is rebuilt or the cache flushed, a
   generation for a colormap that has none, a string colormap range that is too wide or starts early, a comparison
   that is always or wrongly skipped, a copy stamped with the current generation after it changed, was made, or was
-  found equal, and a list that drops or keeps a mipmap) must each fail a check. The zone, the GPU, and the
+  found equal, a list that drops or keeps a mipmap, and a table that isn't cleared when mipmaps are freed (three ways),
+  matches a slot by its patch or its colormap only, skips the comparison on a hit, or stores the wrong mipmap (found or
+  made)) must each fail a check. The zone, the GPU, and the
   column drawer are stubs, and a patch's pixels stand for the colormap's bytes.
 - **Texture cache unlocking:** `cache_unlock` executes the production `HWR_GetTexture`, `HWR_GetLevelFlat`,
   `HWR_GetRawFlat`, `HWR_GetPatch`, `HWR_GetSpriteBrightmap`, `HWR_UpdatePatchMipmap`, `HWR_UnlockCachedPatch`,
