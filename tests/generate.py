@@ -1428,7 +1428,8 @@ def generate(engine, output):
                      ("collectPolygonArray", "PolygonArrayEntry"), ("collectVertexArray", "FOutVector"),
                      ("polygonArray", "PolygonArrayEntry"), ("polygonIndexArray", "UINT32"),
                      ("unsortedVertexArray", "FOutVector"), ("polygonSortKeys", "PolygonSortKey"),
-                     ("polygonNames", "PolygonTextureNames"), ("new_index_array", "unsigned int")]:
+                     ("polygonNames", "PolygonTextureNames"), ("batchRolePairs", "BatchRolePair"),
+                     ("new_index_array", "unsigned int")]:
         batch_code = batch_code.replace(lhs + " = malloc(", lhs + " = (" + typ + " *)malloc(")
     group_sort = batching.section("// [ZE]: Each group keeps its first polygon",
                                   "// [ZE]: Fills the sort key")
@@ -1956,6 +1957,40 @@ def generate(engine, output):
         "BATCHING": batch_code,
         "BASELINE": baseline_code,
     }, output / "batch_pass.cpp")
+    # The pairs that HWR_BatchRolesConflict walks, each control breaking one piece of them. batch_pass must fail on every
+    # one, since each leaves a flag or a hand-off decision different from the baseline's walk of the whole polygon array.
+    # pairs_never_reset caps writes at batchRolePairsAllocSize so the control triggers a logic mismatch instead of UB.
+    role_record = (
+        "\t\t\tbatchRolePairs[batchRolePairsSize].texture = lastTexture;\n"
+        "\t\t\tbatchRolePairs[batchRolePairsSize].brightmap = lastBrightmap;\n"
+        "\t\t\tbatchRolePairsSize++;\n"
+    )
+    role_grow = (
+        "\t\tfree(batchRolePairs);\n"
+        "\t\tbatchRolePairs = (BatchRolePair *)malloc(polygonArrayAllocSize * sizeof(BatchRolePair));\n"
+    )
+    role_mutations = {
+        "pairs_never_reset": [
+            ("\tbatchRolePairsSize = 0;\n", ""),
+            (role_grow, "\t\tbatchRolePairs = (BatchRolePair *)realloc(batchRolePairs, polygonArrayAllocSize * sizeof(BatchRolePair));\n"),
+            (role_record, "\t\t\tif (batchRolePairsSize < batchRolePairsAllocSize)\n\t\t\t{\n" + role_record + "\t\t\t}\n"),
+        ],
+        "last_pair_dropped": [("\treturn needsUpload;\n}", "\tif (batchRolePairsSize)\n\t\tbatchRolePairsSize--;\n\treturn needsUpload;\n}")],
+        "texture_role_unchecked": [("if ((pair->texture && (pair->texture->flags & TF_BRIGHTMAP))\n", "if ((false)\n")],
+        "brightmap_role_unchecked": [("\t\t\t|| (pair->brightmap && !(pair->brightmap->flags & TF_BRIGHTMAP)))", "\t\t\t|| false)")],
+        "texture_role_not_cleared": [("\t\t\tpair->texture->flags &= ~TF_BRIGHTMAP;\n", "\t\t\t(void)pair;\n")],
+        "brightmap_role_not_set": [("\t\t\tpair->brightmap->flags |= TF_BRIGHTMAP;\n", "\t\t\t(void)pair;\n")],
+    }
+    for name, repls in role_mutations.items():
+        mutated = batch_code
+        for old, new_text in repls:
+            if mutated.count(old) != 1:
+                raise ValueError(f"Could not inject the batch role pair {name} negative control")
+            mutated = mutated.replace(old, new_text)
+        render(templates / "batch_pass.cpp.in", {
+            "BATCHING": mutated,
+            "BASELINE": baseline_code,
+        }, output / f"batch_pass_{name}.cpp")
 
     postimg_mobj = Source(engine / "src/p_mobj.c")
     render(templates / "postimg_selection.cpp.in", {

@@ -69,6 +69,20 @@ typedef struct
 static PolygonTextureNames *polygonNames = NULL;
 static int polygonNamesAllocSize = 0;
 
+#ifdef HAVE_VIBERANT
+// [ZE]: The (texture, brightmap) pairs HWR_PrepareBatchNames finds, in order, one for each change of pair between
+// polygons that have a texture (PF_NoTexture polygons skipped). HWR_BatchRolesConflict walks these, a few
+// dozen to a few hundred, instead of the whole of polygonArray.
+typedef struct
+{
+	GLMipmap_t *texture;
+	GLMipmap_t *brightmap;
+} BatchRolePair;
+static BatchRolePair *batchRolePairs = NULL;
+static int batchRolePairsSize = 0;
+static int batchRolePairsAllocSize = 0;
+#endif
+
 // [ZE]: What the sort and the draw loop ask of the world, captured with the pass so that nothing they read can
 // change under the driver thread.
 static boolean batchShaders = false;
@@ -576,6 +590,16 @@ static boolean HWR_PrepareBatchNames(void)
 		polygonNames = malloc(polygonArrayAllocSize * sizeof(PolygonTextureNames));
 		polygonNamesAllocSize = polygonArrayAllocSize;
 	}
+#ifdef HAVE_VIBERANT
+	// [ZE]: A pair is recorded for at most each polygon, so this is room enough.
+	if (batchRolePairsAllocSize < polygonArrayAllocSize)
+	{
+		free(batchRolePairs);
+		batchRolePairs = malloc(polygonArrayAllocSize * sizeof(BatchRolePair));
+		batchRolePairsAllocSize = polygonArrayAllocSize;
+	}
+	batchRolePairsSize = 0;
+#endif
 	for (i = 0; i < polygonArraySize; i++)
 	{
 		const PolygonArrayEntry *poly = &polygonArray[i];
@@ -593,6 +617,11 @@ static boolean HWR_PrepareBatchNames(void)
 			lastBrightmap = poly->brightmap;
 			last.texture = poly->texture ? poly->texture->downloaded : 0;
 			last.brightmap = poly->brightmap ? poly->brightmap->downloaded : 0;
+#ifdef HAVE_VIBERANT
+			batchRolePairs[batchRolePairsSize].texture = lastTexture;
+			batchRolePairs[batchRolePairsSize].brightmap = lastBrightmap;
+			batchRolePairsSize++;
+#endif
 		}
 		*names = last;
 		if ((poly->texture && !names->texture) || (poly->brightmap && !names->brightmap))
@@ -610,37 +639,22 @@ static boolean HWR_PrepareBatchNames(void)
 // a conflict, which draws on the main thread, is not affected by what is written here.
 static boolean HWR_BatchRolesConflict(void)
 {
-	GLMipmap_t *lastTexture = NULL, *lastBrightmap = NULL;
-	boolean haveLast = false;
 	int i;
-	for (i = 0; i < polygonArraySize; i++)
+	// [ZE]: HWR_PrepareBatchNames recorded the pairs that this loop used to find in polygonArray: it skips PF_NoTexture
+	// polygons and starts a pair at each change of (texture, brightmap), as this did, so the pairs are the same, in order.
+	for (i = 0; i < batchRolePairsSize; i++)
 	{
-		const PolygonArrayEntry *poly = &polygonArray[i];
-		if (poly->polyFlags & PF_NoTexture)
-			continue;
-		if (haveLast && poly->texture == lastTexture && poly->brightmap == lastBrightmap)
-			continue;
-		haveLast = true;
-		lastTexture = poly->texture;
-		lastBrightmap = poly->brightmap;
-		if (poly->texture)
-			poly->texture->flags &= ~TF_BRIGHTMAP;
-		if (poly->brightmap)
-			poly->brightmap->flags |= TF_BRIGHTMAP;
+		const BatchRolePair *pair = &batchRolePairs[i];
+		if (pair->texture)
+			pair->texture->flags &= ~TF_BRIGHTMAP;
+		if (pair->brightmap)
+			pair->brightmap->flags |= TF_BRIGHTMAP;
 	}
-	haveLast = false;
-	for (i = 0; i < polygonArraySize; i++)
+	for (i = 0; i < batchRolePairsSize; i++)
 	{
-		const PolygonArrayEntry *poly = &polygonArray[i];
-		if (poly->polyFlags & PF_NoTexture)
-			continue;
-		if (haveLast && poly->texture == lastTexture && poly->brightmap == lastBrightmap)
-			continue;
-		haveLast = true;
-		lastTexture = poly->texture;
-		lastBrightmap = poly->brightmap;
-		if ((poly->texture && (poly->texture->flags & TF_BRIGHTMAP))
-			|| (poly->brightmap && !(poly->brightmap->flags & TF_BRIGHTMAP)))
+		const BatchRolePair *pair = &batchRolePairs[i];
+		if ((pair->texture && (pair->texture->flags & TF_BRIGHTMAP))
+			|| (pair->brightmap && !(pair->brightmap->flags & TF_BRIGHTMAP)))
 			return true;
 	}
 	return false;
