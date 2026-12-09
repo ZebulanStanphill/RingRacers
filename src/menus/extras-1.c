@@ -18,6 +18,7 @@
 #include "../k_credits.h"
 #include "../m_pw.h"
 #include "../i_system.h"
+#include "../m_bench.h" // [ZE]: The replay benchmark
 
 static void M_Credits(INT32 choice)
 {
@@ -25,6 +26,14 @@ static void M_Credits(INT32 choice)
 	restoreMenu = currentMenu;
 	M_ClearMenus(true);
 	F_StartCredits();
+}
+
+// [ZE]: Asks before running the bot races and the replays in the bench folder, so that a controller is all it takes
+static void M_Benchmark(INT32 choice)
+{
+	(void)choice;
+	restoreMenu = currentMenu;
+	M_StartMessage("Benchmark", M_BenchMenuQuestion(), M_BenchMenuConfirm, MM_YESNO, "Run!", "Cancel");
 }
 
 const char *manual_url = "https://kartkrew.org/rr-manual";
@@ -85,6 +94,11 @@ menuitem_t EXTRAS_Main[] =
 
 	{IT_STRING | IT_CALL, "Credits", "It's important to know who makes the video games you play.",
 		NULL, {.routine = M_Credits}, 0, 0},
+
+	// [ZE]: Hidden (not counted in numitems) in a release of the fork unless the bench folder has replays, so other
+	// players see no change.
+	{IT_STRING | IT_CALL, "Benchmark", "Run bot races and replays from the bench folder, and save the results.",
+		NULL, {.routine = M_Benchmark}, 0, 0},
 };
 
 // the extras menu essentially reuses the options menu stuff
@@ -162,6 +176,13 @@ void M_InitExtras(INT32 choice)
 	{
 		EXTRAS_Main[extras_stereo].status = IT_STRING | IT_TRANSTEXT;
 		EXTRAS_Main[extras_stereo].text = EXTRAS_Main[extras_stereo].tooltip = "???";
+	}
+
+	// [ZE]: Benchmark, last, when there are replays in the bench folder to run, or this build isn't a release of the fork
+	EXTRAS_MainDef.numitems = M_BenchMenuVisible() ? extras_benchmark + 1 : extras_benchmark;
+	if (EXTRAS_MainDef.lastOn >= EXTRAS_MainDef.numitems)
+	{
+		EXTRAS_MainDef.lastOn = extras_credits;
 	}
 
 	if (choice == -1)

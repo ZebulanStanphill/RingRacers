@@ -50,6 +50,7 @@
 #include "p_saveg.h" // savebuffer_t
 #include "g_party.h"
 #include "k_director.h" // K_DirectorIsEnabled
+#include "m_bench.h" // [ZE]: The replay benchmark
 #include "core/json.hpp"
 
 // SRB2Kart
@@ -4059,6 +4060,7 @@ void G_DoneLevelLoad(void)
 	CONS_Printf(M_GetText("Loaded level in %f sec\n"), (double)(I_GetTime() - demostarttime) / TICRATE);
 	framecount = 0;
 	demostarttime = I_GetTime();
+	M_BenchOnLevelReady(); // [ZE]: The replay benchmark starts measuring here too
 }
 
 /*
@@ -4086,11 +4088,26 @@ static void WriteDemoChecksum(void)
 }
 #endif
 
+// [ZE]: Whether the replay that is playing has read all of its tics, rather than being stopped part of the way
+static boolean G_DemoAtEnd(void)
+{
+	return demobuf.buffer && demobuf.p && demobuf.p < demobuf.end && *demobuf.p == DEMOMARKER;
+}
+
 // Stops timing a demo.
 static void G_StopTimingDemo(void)
 {
 	INT32 demotime;
 	double f1, f2;
+
+	// [ZE]: The replay benchmark records the step, and goes on to the next one or finishes, in place of the rest of this
+	// (which would also put V-Sync back and return to the title screen). Upstream's stops with no tics run.
+	if (M_BenchIsActive())
+	{
+		M_BenchOnDemoFinished(G_DemoAtEnd());
+		return;
+	}
+
 	demotime = I_GetTime() - demostarttime;
 	if (!demotime)
 		return;
@@ -4151,6 +4168,10 @@ static void G_StopTimingDemo(void)
 // called from stopdemo command, map command, and g_checkdemoStatus.
 void G_StopDemo(void)
 {
+	// [ZE]: A replay stopped by anything but the replay benchmark itself ends the benchmark, which puts back what it changed.
+	if (M_BenchIsActive() && !M_BenchIsTransitioning())
+		M_BenchAbort();
+
 	Z_Free(demobuf.buffer);
 	demobuf.buffer = NULL;
 	demo.playback = false;
@@ -4190,6 +4211,13 @@ boolean G_CheckDemoStatus(void)
 
 	if (demo.playback)
 	{
+		// [ZE]: The replay benchmark plays replays in real time too: it takes each one's end instead of the tally.
+		if (M_BenchIsActive())
+		{
+			M_BenchOnDemoFinished(G_DemoAtEnd());
+			return true;
+		}
+
 		if (demo.quitafterplaying)
 			I_Quit();
 

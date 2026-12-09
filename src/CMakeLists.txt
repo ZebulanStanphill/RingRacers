@@ -50,6 +50,10 @@ set(SRB2_MAIN_SOURCES
 	m_fixed.c
 	m_memcpy.c
 	m_misc.cpp
+	# [ZE]: The replay benchmark: the bench console command, the Extras menu's Benchmark entry, and its measurements.
+	m_bench.cpp
+	m_bench.h
+	m_bench_core.hpp
 	m_perfstats.c
 	m_pw.cpp
 	m_pw_hash.c

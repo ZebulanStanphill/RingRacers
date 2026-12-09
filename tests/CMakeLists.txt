@@ -518,6 +518,23 @@ add_test(NAME fork_version COMMAND fork_version)
 set_tests_properties(fork_version PROPERTIES TIMEOUT 60
     ENVIRONMENT "UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1")
 
+# The replay benchmark's planning, averages, and results text (src/m_bench_core.hpp) include nothing of the engine.
+add_executable(bench_core bench-core.cpp)
+target_compile_features(bench_core PRIVATE cxx_std_17)
+target_include_directories(bench_core PRIVATE "${RR_SOURCE_DIR}/src")
+target_compile_options(bench_core PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+if(RR_SANITIZERS)
+    target_compile_options(bench_core PRIVATE -fsanitize=address,undefined
+        -fno-sanitize-recover=all -fno-omit-frame-pointer)
+    target_link_options(bench_core PRIVATE -fsanitize=address,undefined)
+endif()
+add_test(NAME bench_core COMMAND bench_core)
+set_tests_properties(bench_core PROPERTIES TIMEOUT 60
+    ENVIRONMENT "UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1")
+add_test(NAME bench_compare
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_bench_compare.py")
+set_tests_properties(bench_compare PROPERTIES TIMEOUT 60 ENVIRONMENT "RR_SOURCE_DIR=${RR_SOURCE_DIR}")
+
 # The layout of mobj_t, precipmobj_t, and degenmobj_t (src/p_mobj.h), from the engine's own headers. No engine code is linked.
 add_executable(mobj_layout mobj-layout.cpp)
 target_compile_features(mobj_layout PRIVATE cxx_std_17)

@@ -257,4 +257,5 @@ def main():
             parts = ", ".join(f"{c2} {100.0 * k / count:.0f}%" for c2, k in callers[fname].most_common(4))
             print(f"   {100.0 * count / n:5.1f}%  {fname}  <-  {parts}")
 
-main()
+if __name__ == "__main__":
+    main()

@@ -64,6 +64,7 @@
 #include "doomstat.h"
 #include "deh_tables.h"
 #include "m_perfstats.h"
+#include "m_bench.h" // [ZE]: The replay benchmark
 #include "k_specialstage.h"
 #include "k_race.h"
 #include "g_party.h"
@@ -521,6 +522,9 @@ void D_RegisterClientCommands(void)
 
 	COM_AddCommand("playdemo", Command_Playdemo_f);
 	COM_AddCommand("timedemo", Command_Timedemo_f);
+	// [ZE]: Plays the replays in the bench folder and writes how long the game took.
+	COM_AddCommand("bench", M_BenchCommand);
+	COM_AddCommand("benchstop", M_BenchStopCommand);
 	COM_AddCommand("stopdemo", Command_Stopdemo_f);
 	COM_AddCommand("playintro", Command_Playintro_f);
 

@@ -93,6 +93,7 @@
 #include "keys.h"
 #include "g_input.h" // tutorial mode control scheming
 #include "m_perfstats.h"
+#include "m_bench.h" // [ZE]: The replay benchmark
 #include "core/memory.h"
 
 #include "monocypher/monocypher.h"
@@ -1204,6 +1205,9 @@ static bool D_Display(bool world)
 			demostarttime = I_GetTime();
 		}
 
+		// [ZE]: The replay benchmark doesn't count the wipe either, whether it plays in real time or not.
+		M_BenchOnLevelReady();
+
 		wipetypepost = -1;
 	}
 	else
@@ -1361,9 +1365,10 @@ void D_SRB2Loop(void)
 
 		bool ranwipe = false;
 		bool world = false;
-// [UWP]: Track whether this loop drew a frame and whether it skipped one, for the schedule and the performance summary.
-#ifdef _UWP
+// [ZE]: Track whether this loop drew a frame, for the replay benchmark and the Xbox performance summary.
 		bool displayed = false;
+// [UWP]: Track whether it skipped one, for the schedule.
+#ifdef _UWP
 		bool skippedframe = false;
 #endif
 
@@ -1522,10 +1527,8 @@ void D_SRB2Loop(void)
 			}
 
 			ranwipe = D_Display(world);
-// [UWP]: Note that this loop drew a frame, for the performance summary.
-#ifdef _UWP
+// [ZE]: Note that this loop drew a frame, for the replay benchmark and the Xbox performance summary.
 			displayed = true;
-#endif
 		}
 // [UWP]: Note when a frame was skipped to catch up, so the schedule does not sleep after it.
 #ifdef _UWP
@@ -1695,6 +1698,9 @@ void D_SRB2Loop(void)
 #ifdef _UWP
 		PS_UWPAddLoop(worktime, displayed);
 #endif
+		// [ZE]: Add this loop to the replay benchmark, when one is running.
+		if (M_BenchIsActive())
+			M_BenchAddFrame(displayed);
 	}
 }
 

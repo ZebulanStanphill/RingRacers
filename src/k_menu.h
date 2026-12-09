@@ -1259,6 +1259,7 @@ typedef enum
 	extras_stereo,
 	extras_password,
 	extras_credits,
+	extras_benchmark, // [ZE]: Only listed in a release of the fork when the game folder has a bench folder with replays (M_InitExtras)
 } extras_e;
 
 void M_InitExtras(INT32 choice); // init for the struct

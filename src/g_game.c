@@ -52,6 +52,7 @@
 #include "v_video.h"
 #include "lua_hook.h"
 #include "m_cond.h" // condition sets
+#include "m_bench.h" // [ZE]: The benchmark's fixed seed for a bot race
 #include "r_fps.h" // frame interpolation/uncapped
 #include "lua_hud.h"
 
@@ -5660,8 +5661,13 @@ void G_InitNew(UINT8 pencoremode, INT32 map, boolean resetplayer, boolean skippr
 		}
 		else
 		{
-			// Use a more "Random" random seed
-			P_ClearRandom(M_RandomizedSeed());
+			// [ZE]: A bot race of the benchmark starts from its own fixed seed, which M_BenchPrepareRace sets (and says so).
+			// Nothing is changed outside a benchmark, where it returns false at once.
+			if (!M_BenchPrepareRace())
+			{
+				// Use a more "Random" random seed
+				P_ClearRandom(M_RandomizedSeed());
+			}
 		}
 	}
 

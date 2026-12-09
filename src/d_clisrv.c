@@ -51,6 +51,7 @@
 #include "lua_hook.h"
 #include "md5.h"
 #include "m_perfstats.h"
+#include "m_bench.h" // [ZE]: The replay benchmark
 #include "monocypher/monocypher.h"
 #include "stun.h"
 
@@ -7027,6 +7028,9 @@ boolean TryRunTics(tic_t realtics)
 #ifdef _UWP
 			PS_UWPAddTic();
 #endif
+			// [ZE]: Add the tic to the replay benchmark, when one is running.
+			if (M_BenchIsActive())
+				M_BenchAddTic();
 
 			// Leave a certain amount of tics present in the net buffer as long as we've ran at least one tic this frame.
 			if (client && gamestate == GS_LEVEL && leveltime > 1 && neededtic <= gametic + cv_netticbuffer.value)
@@ -7476,6 +7480,8 @@ void NetUpdate(void)
 
 	nowtime = I_GetTime();
 	realtics = nowtime - gametime;
+	// [ZE]: A benchmark's bot race counts its tics by frames, not by how late they are (see M_BenchNetTics).
+	realtics = M_BenchNetTics(realtics);
 
 	if (!demo.playback && g_fast_forward > 0)
 	{

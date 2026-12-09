@@ -1346,6 +1346,26 @@ untouched padding.
   when nothing matches, and never mistakes a call stack line for a sample. Three mutants (the stack lines counted,
   the phase filter ignored, the split phases left out of the in-level list) each fail it. It doesn't read a real
   profile, run the sampler (Windows only), or check Xbox timing.
+- **Benchmark:** `bench_core` (`tests/bench-core.cpp`) compiles the production `src/m_bench_core.hpp`, which
+  includes nothing of the engine: the order replays run in (by name ignoring case, then exact name, only `.lmp` files),
+  the steps of a run (replays and bot races, models on, off, or both, map by map, and one step each without a models
+  setting), the bench command's arguments (the suites `bots`, `replays`, and a bare file, the options in any order and
+  case, `tics=` and `seed=` limits and bad values, `-quit`, and each mistake's message) and the plan they give, the
+  averages of a step (a 1,000-per-second timer with hand-worked sums, a microsecond timer, frames that didn't draw the
+  3D view, no hardware counters, and a step that measured nothing, which must give zeros and never a division by
+  zero), the FNV-1a checksum (the known start value, order, length, and every byte mattering), the Extras menu's
+  question, and the CSV and table text (the header and rows have the same columns, a name with a comma or quote stays
+  in its column, a bot race's seed and checksum). Mutants (a division without the zero check, a sort that ignores
+  case, a plan without models-on steps, a checksum that skips the top byte) each fail it. `bench_compare`
+  (`tests/test_bench_compare.py`) runs `uwp/tools/bench-compare.py` on made-up result files whose header is read from
+  the production source, so a column renamed in one and not the other fails: it checks the match by name, kind, mode,
+  and models, the latest row winning, exact base, test, and change values (including a zero base and the bots' time),
+  `SAME` and `DIFFER!` checksums and `n/a` for a file without them, steps in one file only, a replay and a bot race
+  of one name being two steps, a quoted name, and with `--profiles`, the functions that changed most in each phase
+  across two builds whose addresses differ, with models on and off apart, `--top`, and a map of `-`. It doesn't
+  play a replay or race: `m_bench.cpp`'s hooks (the commands, the Extras entry, starting each step, the fixed seed and
+  the bot-driven local kart, putting settings back) need the game, and were run on Linux with the real game data
+  (docs/benchmark.md): the same bot race twice gave the same checksum, and not on Xbox.
 - **Sight line lists:** `sight_lines` compiles the production `P_BuildSightLines`, `P_CrossSubsector`, and the line
   function and helpers it calls, and compares them with a frozen copy of the earlier walk over `seg_t`
   (`fixtures/sight-lines-baseline.c`). Each of the 100,000 random levels has 20 to 139 lines (shared by segs on

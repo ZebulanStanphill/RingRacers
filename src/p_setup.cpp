@@ -110,6 +110,7 @@
 #include "k_pwrlv.h"
 #include "k_waypoint.h"
 #include "k_bot.h"
+#include "m_bench.h" // [ZE]: The benchmark hands a bot race's local kart to the bots
 #include "k_grandprix.h"
 #include "k_boss.h"
 #include "k_terrain.h" // TRF_TRIPWIRE
@@ -9439,6 +9440,9 @@ void P_PostLoadLevel(void)
 	}
 	else
 	{
+		// [ZE]: A bot race of the benchmark has the local player's kart driven by the bots' logic too (nothing outside one).
+		M_BenchPrepareBots();
+
 		// We're in a Match Race, use simplistic randomized bots.
 		K_UpdateMatchRaceBots();
 	}
