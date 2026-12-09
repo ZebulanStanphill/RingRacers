@@ -30,6 +30,7 @@
 #include <system_error>
 #include <thread>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -55,7 +56,7 @@ namespace
 constexpr const char* kProfilePath = "E:\\ringracers\\uwp-profile.txt";
 constexpr auto kWriteInterval = std::chrono::seconds(20);
 constexpr LONGLONG kSampleInterval = -200000; // 20 ms, in 100 ns units (negative for relative to now)
-constexpr const char* kPhaseNames[NUMUWPPROFPHASES] = {"other", "game logic", "3D view", "2D", "display", "startup",
+constexpr const char* kPhaseNames[NUMUWPPROFPHASES] = {"other", "game logic", "3D view", "3D view (models off)", "2D", "display", "startup",
 	"level paused or loading", "title and menus", "intermission", "voting", "podium", "cutscenes", "elsewhere", "driver thread"};
 // What was drawing: rendermode's render_soft, render_opengl, and anything else (render_none)
 enum Renderer
@@ -66,6 +67,17 @@ enum Renderer
 	NUMRENDERERS
 };
 constexpr const char* kRendererNames[NUMRENDERERS] = {"Software", "VibeRant D3D", "No renderer"};
+
+// The name a phase is written under. With VibeRant D3D, UWPPROF_3D is the 3D view with models on, so it says so beside
+// UWPPROF_3D_NOMODELS; Software has no such split and keeps "3D view" (older profiles said "3D view" for both)
+const char* PhaseNameFor(int renderer, int phase)
+{
+	if (renderer == RENDERER_VIBERANT && phase == UWPPROF_3D)
+	{
+		return "3D view (models on)";
+	}
+	return kPhaseNames[phase];
+}
 constexpr int kMaxFrames = 12; // of each call stack, innermost first
 constexpr size_t kMaxModules = 64; // to unwind through
 constexpr int kMaxProcessors = 64;
@@ -353,7 +365,7 @@ int UnwindStack(VirtualUnwindFn unwind, UnwindModules& modules, bool discover, u
 	return count;
 }
 
-void WriteProfile(const Profile& profile, double seconds)
+void WriteProfile(const Profile& profile, double seconds, const char* path = kProfilePath)
 {
 	struct Entry
 	{
@@ -362,7 +374,7 @@ void WriteProfile(const Profile& profile, double seconds)
 		uint32_t count;
 	};
 
-	FILE* file = fopen(kProfilePath, "w");
+	FILE* file = fopen(path, "w");
 
 	if (!file)
 	{
@@ -465,7 +477,7 @@ void WriteProfile(const Profile& profile, double seconds)
 				samples += entry.count;
 			}
 
-			fprintf(file, "phase %s: %s: %llu samples\n", kRendererNames[renderer], kPhaseNames[phase], static_cast<unsigned long long>(samples));
+			fprintf(file, "phase %s: %s: %llu samples\n", kRendererNames[renderer], PhaseNameFor(renderer, phase), static_cast<unsigned long long>(samples));
 			for (const Entry& entry : entries[renderer][phase])
 			{
 				fprintf(file, "%zu %llx %u\n", entry.module, static_cast<unsigned long long>(entry.offset), entry.count);
@@ -489,7 +501,7 @@ void WriteProfile(const Profile& profile, double seconds)
 				continue;
 			}
 
-			fprintf(file, "stacks %s: %s: %zu\n", kRendererNames[renderer], kPhaseNames[phase], profile.stacks[renderer][phase].size());
+			fprintf(file, "stacks %s: %s: %zu\n", kRendererNames[renderer], PhaseNameFor(renderer, phase), profile.stacks[renderer][phase].size());
 			for (const auto& [stack, count] : profile.stacks[renderer][phase])
 			{
 				fprintf(file, "%u", count);
@@ -518,7 +530,8 @@ void DiscoverModule(UnwindModules &modules, uintptr_t unknown)
 		modules.add(reinterpret_cast<uintptr_t>(info.AllocationBase));
 }
 
-void SampleDriverThread(const Sampler &sampler, Profile &profile, UnwindModules &modules)
+// bench, if not null, is a second profile that gets the same sample
+void SampleDriverThread(const Sampler &sampler, Profile &profile, Profile *bench, UnwindModules &modules)
 {
 	CONTEXT context = {};
 	context.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
@@ -542,14 +555,31 @@ void SampleDriverThread(const Sampler &sampler, Profile &profile, UnwindModules 
 	if (frames)
 		profile.stacks[RENDERER_VIBERANT][UWPPROF_DRIVERTHREAD][stack]++;
 	profile.driversamples++;
+	if (bench)
+	{
+		bench->counts[RENDERER_VIBERANT][UWPPROF_DRIVERTHREAD][frames ? stack[0] : context.Rip]++;
+		if (frames)
+			bench->stacks[RENDERER_VIBERANT][UWPPROF_DRIVERTHREAD][stack]++;
+		bench->driversamples++;
+	}
 	DiscoverModule(modules, unknown);
 }
+
+// The benchmark's own profile (m_bench.cpp asks for it through I_UWPBenchProfileStart and I_UWPBenchProfileFinish). Only
+// the sampler thread touches the profile itself; these are how the benchmark talks to that thread. The mutex is held
+// for a few assignments, and never while the main thread is suspended, which could stall the game behind a lock it holds.
+std::mutex g_benchMutex;
+bool g_benchReset = false; // start over with an empty profile
+bool g_benchActive = false; // add in-level samples to it
+std::string g_benchWritePath; // write it there, once, and then stop adding
 
 void SampleMainThread(Sampler sampler)
 {
 	using Clock = std::chrono::steady_clock;
 
 	Profile profile;
+	Profile benchProfile;
+	Clock::time_point benchstart = Clock::now();
 	UnwindModules modules;
 	const Clock::time_point start = Clock::now();
 	Clock::time_point lastwrite = start;
@@ -614,6 +644,21 @@ void SampleMainThread(Sampler sampler)
 		g_pausenanoseconds += std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - pausestart).count();
 		g_pausesamples++;
 
+		// What the benchmark wants of this sample, decided after the main thread is running again
+		bool benchmirror = false;
+		std::string benchwritepath;
+		{
+			std::lock_guard<std::mutex> lock(g_benchMutex);
+			if (g_benchReset)
+			{
+				benchProfile = Profile();
+				benchstart = Clock::now();
+				g_benchReset = false;
+			}
+			benchmirror = g_benchActive;
+			benchwritepath.swap(g_benchWritePath);
+		}
+
 		if (!gotcontext)
 		{
 			profile.failedsamples++;
@@ -637,6 +682,15 @@ void SampleMainThread(Sampler sampler)
 				profile.stacks[renderer][phase][stack]++;
 			}
 			profile.levelsamples++;
+			if (benchmirror)
+			{
+				benchProfile.counts[renderer][phase][frames ? stack[0] : context.Rip]++;
+				if (frames)
+				{
+					benchProfile.stacks[renderer][phase][stack]++;
+				}
+				benchProfile.levelsamples++;
+			}
 		}
 		else
 		{
@@ -652,7 +706,14 @@ void SampleMainThread(Sampler sampler)
 
 		DiscoverModule(modules, unknown);
 		if (gotcontext && inlevel && !startup)
-			SampleDriverThread(sampler, profile, modules);
+			SampleDriverThread(sampler, profile, benchmirror ? &benchProfile : nullptr, modules);
+
+		// The benchmark finished: write what it took, without waiting for the next periodic write
+		if (!benchwritepath.empty())
+		{
+			WriteProfile(benchProfile, std::max(std::chrono::duration<double>(Clock::now() - benchstart).count(), 0.001),
+				benchwritepath.c_str());
+		}
 
 		// Written when there are new samples, or failures, so those show up too
 		const Clock::time_point now = Clock::now();
@@ -668,6 +729,21 @@ void SampleMainThread(Sampler sampler)
 }
 
 } // namespace
+
+void I_UWPBenchProfileStart(void)
+{
+	std::lock_guard<std::mutex> lock(g_benchMutex);
+	g_benchReset = true;
+	g_benchActive = true;
+	g_benchWritePath.clear();
+}
+
+void I_UWPBenchProfileFinish(const char *path)
+{
+	std::lock_guard<std::mutex> lock(g_benchMutex);
+	g_benchActive = false;
+	g_benchWritePath = path ? path : "";
+}
 
 void I_UWPProfileDriverThread(boolean active)
 {

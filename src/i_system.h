@@ -341,6 +341,12 @@ void I_UWPStartProfiler(void);
 // [UWP]: Registers or unregisters the calling driver thread for in-level samples.
 void I_UWPProfileDriverThread(boolean active);
 
+// [UWP]: Starts a second profile of in-level samples (and driver thread samples) for a benchmark run, discarding any
+// earlier one, and writes it to path when I_UWPBenchProfileFinish is called (sdl/i_uwpprofile.cpp). Callable from any
+// thread; the profiler thread does the writing within about 20 ms.
+void I_UWPBenchProfileStart(void);
+void I_UWPBenchProfileFinish(const char *path);
+
 // [UWP]: How many samples the profiler took, and how long they paused the main thread, since the last call
 void I_UWPTakeProfilerStats(INT32 *samples, double *pausedms);
 
@@ -395,6 +401,7 @@ typedef enum
 	UWPPROF_OTHER,
 	UWPPROF_LOGIC, // game tics, and building bots' ticcmds
 	UWPPROF_3D, // rendering the 3D view
+	UWPPROF_3D_NOMODELS, // [UWP]: rendering the 3D view with 3D models off
 	UWPPROF_2D, // the rest of D_Display: the HUD, menus, wipes, and passing the software screen to the GPU
 	UWPPROF_DISPLAY, // I_FinishUpdate: drawing the 2D layer, scaling it to the screen, and presenting
 	UWPPROF_STARTUP, // D_SRB2Main, which the profiler sets itself while i_uwpprofstartup is true

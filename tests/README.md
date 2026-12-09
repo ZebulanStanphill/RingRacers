@@ -1337,6 +1337,15 @@ untouched padding.
   also feeds that check made-up databases: it must accept one with the resource script, and reject five (no flag, all
   but one file, in the `arguments` form, too few files, no file of the game target). Only the Xbox build gets the flag: MSVC, which builds the official
   game, wraps signed overflow anyway, and other builds are not claimed to.
+- **Profile tools:** `uwp_profile_tools` (`tests/test_uwp_profile_tools.py`) runs `uwp/tools/profile-report.py` and
+  `annotate-function.py` on made-up profiles, linker maps, and (for the disassembly) a stand-in `objdump`. It checks
+  that a profile with VibeRant D3D's 3D view split by whether models were drawn reports "3D view (models on)" and
+  "3D view (models off)" as separate in-level phases, with exact sample counts and shares, and their own functions;
+  that earlier profiles with one "3D view" (VibeRant D3D or Software) report as before; and that `--phase` counts only
+  the samples of phases whose name contains the text (case-insensitive, before or after the other arguments), none
+  when nothing matches, and never mistakes a call stack line for a sample. Three mutants (the stack lines counted,
+  the phase filter ignored, the split phases left out of the in-level list) each fail it. It doesn't read a real
+  profile, run the sampler (Windows only), or check Xbox timing.
 - **Sight line lists:** `sight_lines` compiles the production `P_BuildSightLines`, `P_CrossSubsector`, and the line
   function and helpers it calls, and compares them with a frozen copy of the earlier walk over `seg_t`
   (`fixtures/sight-lines-baseline.c`). Each of the 100,000 random levels has 20 to 139 lines (shared by segs on

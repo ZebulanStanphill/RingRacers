@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Shows a function's disassembly with how many profile samples landed on each instruction, to see what in it is slow.
 
-usage: annotate-function.py uwp-profile.txt ring-racers-ze.map ring-racers-ze.exe FUNCTION [min_samples]
+usage: annotate-function.py uwp-profile.txt ring-racers-ze.map ring-racers-ze.exe FUNCTION [min_samples] [--phase TEXT]
+
+--phase TEXT counts only samples in phases whose name contains TEXT (case-insensitive), like "models off" for
+"VibeRant D3D: 3D view (models off)", or "game logic".
 
 ring-racers-ze.exe is in the .msix of the same build's ring-racers-ze-uwp artifact (a zip). FUNCTION is a symbol name
 from the map, or a regular expression. Needs a program named objdump on PATH
@@ -12,8 +15,16 @@ import bisect, collections, re, subprocess, sys
 # The game's module name, which builds before ring-racers-ze called ringracers-uwp
 GAME_MODULES = ("ring-racers-ze.exe", "ringracers-uwp.exe")
 
-profile, mapfile, exe, func = sys.argv[1:5]
-minsamples = int(sys.argv[5]) if len(sys.argv) > 5 else 1
+args = sys.argv[1:]
+phasefilter = None
+if "--phase" in args:
+    i = args.index("--phase")
+    if i + 1 >= len(args):
+        sys.exit("--phase needs text to look for in phase names")
+    phasefilter = args[i + 1].lower()
+    del args[i:i + 2]
+profile, mapfile, exe, func = args[:4]
+minsamples = int(args[4]) if len(args) > 4 else 1
 
 base = None
 syms = []
@@ -56,15 +67,19 @@ for line in open(profile, errors="replace"):
     if m:
         phase = m[1]
         continue
+    if line.startswith("frames:"):
+        break  # what follows is call stacks, whose lines can look like "module offset samples" lines
     m = re.match(r"(\d+) ([0-9a-f]+) (\d+)$", line.strip())
-    if m and modules.get(int(m[1]), "").lower().endswith(GAME_MODULES):
+    if m and modules.get(int(m[1]), "").lower().endswith(GAME_MODULES) and (
+            phasefilter is None or phasefilter in (phase or "").lower()):
         off = int(m[2], 16)
         if start <= off < end:
             counts[off] += int(m[3])
             phasecounts[phase][off] += int(m[3])
 
 total = sum(counts.values())
-print(f"{name}: rva {start:x}-{end:x} ({end - start} bytes), {total} samples; by phase: " +
+print(f"{name}: rva {start:x}-{end:x} ({end - start} bytes), {total} samples" +
+      (f" in phases containing \"{phasefilter}\"" if phasefilter is not None else "") + "; by phase: " +
       ", ".join(f"{p} {sum(c.values())}" for p, c in phasecounts.items()))
 dis = subprocess.run(["objdump", "-d", "--no-show-raw-insn", f"--start-address={base + start:#x}", f"--stop-address={base + end:#x}", exe],
                      capture_output=True, text=True).stdout

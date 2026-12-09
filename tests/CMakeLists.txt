@@ -319,6 +319,9 @@ target_compile_options(transparency_both PRIVATE -Wno-missing-field-initializers
 add_test(NAME source_extraction
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_source.py")
 set_tests_properties(source_extraction PROPERTIES TIMEOUT 10)
+add_test(NAME uwp_profile_tools
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_uwp_profile_tools.py")
+set_tests_properties(uwp_profile_tools PROPERTIES TIMEOUT 60 ENVIRONMENT "RR_SOURCE_DIR=${RR_SOURCE_DIR}")
 
 include("${RR_SOURCE_DIR}/src/hardware/r_viberant/custom_shaders.cmake")
 regression(custom_shader_pk3 custom_pk3 HWRENDER _UWP)

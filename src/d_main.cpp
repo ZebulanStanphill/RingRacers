@@ -956,7 +956,12 @@ static bool D_Display(bool world)
 				ps_rendercalltime = I_GetPreciseTime();
 // [UWP]: Time the 3D rendering phase for the performance summary.
 #ifdef _UWP
-				UWPProfPhase uwpprofphase3d(UWPPROF_3D);
+				// [UWP]: Split VibeRant 3D view samples by 3D models on vs off so mixed sessions stay comparable.
+				UWPProfPhase uwpprofphase3d(
+#ifdef HWRENDER
+					(rendermode == render_opengl && !cv_glmodels.value) ? UWPPROF_3D_NOMODELS :
+#endif
+					UWPPROF_3D);
 #endif
 
 				if (rendermode == render_soft)
