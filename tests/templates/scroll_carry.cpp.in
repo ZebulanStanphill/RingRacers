@@ -10,6 +10,8 @@
 #include <string>
 #include <vector>
 
+#include "m_prefetch.h"
+
 using fixed_t = std::int32_t;
 using INT16 = std::int16_t;
 using INT32 = std::int32_t;
@@ -63,6 +65,17 @@ struct msecnode_t
 	msecnode_t *m_thinglist_next = nullptr;
 	int index = 0; // for the report of list order only
 };
+
+// T_Scroll is extracted alone; keep its hint helper identical to p_spec.c.
+// [ZE]: Hint only (m_prefetch.h): start loading the next touching-list node and its thing's flags/eflags cache line.
+static inline void P_PrefetchScrollNode(const msecnode_t *next)
+{
+	if (!next)
+		return;
+	M_Prefetch(next);
+	if (next->m_thing)
+		M_Prefetch(&next->m_thing->flags);
+}
 
 struct line_t
 {
@@ -651,6 +664,10 @@ struct Control
 
 int main()
 {
+	// Exercise both guards with real prefetch hints under the sanitizers.
+	P_PrefetchScrollNode(nullptr);
+	msecnode_t emptyNode;
+	P_PrefetchScrollNode(&emptyNode);
 	Directed();
 
 	Control controls[] = {

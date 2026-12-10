@@ -27,6 +27,8 @@
 #include "r_data.h"
 #include "r_fps.h"
 #include "r_textures.h"
+// [ZE]: Cache hints for the conveyor touching-list walks.
+#include "m_prefetch.h"
 #include "m_random.h"
 #include "p_mobj.h"
 #include "i_system.h"
@@ -8152,6 +8154,16 @@ static void P_DoScrollMove(mobj_t *thing, fixed_t dx, fixed_t dy, INT32 exclusiv
 		thing->eflags |= MFE_PUSHED;
 }
 
+// [ZE]: Hint only (m_prefetch.h): start loading the next touching-list node and its thing's flags/eflags cache line.
+static inline void P_PrefetchScrollNode(const msecnode_t *next)
+{
+	if (!next)
+		return;
+	M_Prefetch(next);
+	if (next->m_thing)
+		M_Prefetch(&next->m_thing->flags);
+}
+
 /** Processes an active scroller.
   * This function, with the help of r_plane.c and r_bsp.c, supports generalized
   * scrolling floors and walls, with optional mobj-carrying properties, e.g.
@@ -8270,6 +8282,8 @@ void T_Scroll(scroll_t *s)
 
 					for (node = psec->touching_thinglist; node; node = node->m_thinglist_next)
 					{
+						// [ZE]: Overlap the next node and flags line with this thing's work.
+						P_PrefetchScrollNode(node->m_thinglist_next);
 						thing = node->m_thing;
 
 						if (thing->eflags & MFE_PUSHED) // Already pushed this tic by an exclusive pusher.
@@ -8297,6 +8311,8 @@ void T_Scroll(scroll_t *s)
 			{
 				for (node = sec->touching_thinglist; node; node = node->m_thinglist_next)
 				{
+					// [ZE]: Overlap the next node and flags line with this thing's work.
+					P_PrefetchScrollNode(node->m_thinglist_next);
 					thing = node->m_thing;
 
 					if (thing->eflags & MFE_PUSHED)
@@ -8358,6 +8374,8 @@ void T_Scroll(scroll_t *s)
 
 					for (node = psec->touching_thinglist; node; node = node->m_thinglist_next)
 					{
+						// [ZE]: Overlap the next node and flags line with this thing's work.
+						P_PrefetchScrollNode(node->m_thinglist_next);
 						thing = node->m_thing;
 
 						if (thing->eflags & MFE_PUSHED)
@@ -8384,6 +8402,8 @@ void T_Scroll(scroll_t *s)
 			{
 				for (node = sec->touching_thinglist; node; node = node->m_thinglist_next)
 				{
+					// [ZE]: Overlap the next node and flags line with this thing's work.
+					P_PrefetchScrollNode(node->m_thinglist_next);
 					thing = node->m_thing;
 
 					if (thing->eflags & MFE_PUSHED)
