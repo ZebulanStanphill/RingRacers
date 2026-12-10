@@ -25,6 +25,9 @@
 #include "p_polyobj.h"
 #include "p_slopes.h"
 #include "z_zone.h"
+#ifdef _MSC_VER
+#include <intrin.h> // [ZE]: _BitScanForward for P_FirstSetLane
+#endif
 
 //
 // P_ClosestPointOnLine
@@ -1520,28 +1523,54 @@ static void P_BlockLinesBatchResolve(blocklinesbatch_t *batch)
 // bbox's right and top above, and left and bottom below, its own; the lanes past the end of a cell's list can't.
 #if (defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)) && !defined(RR_BLOCKLINES_SCALAR)
 #include <emmintrin.h>
-FUNCINLINE static ATTRINLINE unsigned P_LineGroupOverlap(const linegroup_t *group, const fixed_t *bbox)
+// [ZE]: Broadcast the query bounds once per cell, before testing any four-line groups.
+typedef struct { __m128i top, bottom, left, right; } linegroupbox_t;
+FUNCINLINE static ATTRINLINE linegroupbox_t P_LineGroupBoxInit(const fixed_t *bbox)
+{
+	linegroupbox_t box;
+	box.top = _mm_set1_epi32(bbox[BOXTOP]);
+	box.bottom = _mm_set1_epi32(bbox[BOXBOTTOM]);
+	box.left = _mm_set1_epi32(bbox[BOXLEFT]);
+	box.right = _mm_set1_epi32(bbox[BOXRIGHT]);
+	return box;
+}
+
+// [ZE]: Each lane uses the cell's already-broadcast query bounds.
+FUNCINLINE static ATTRINLINE unsigned P_LineGroupOverlap(const linegroup_t *group, const linegroupbox_t *box)
 {
 	const __m128i top = _mm_loadu_si128((const __m128i *)group->box[BOXTOP]);
 	const __m128i bottom = _mm_loadu_si128((const __m128i *)group->box[BOXBOTTOM]);
 	const __m128i left = _mm_loadu_si128((const __m128i *)group->box[BOXLEFT]);
 	const __m128i right = _mm_loadu_si128((const __m128i *)group->box[BOXRIGHT]);
 	const __m128i overlap = _mm_and_si128(
-		_mm_and_si128(_mm_cmpgt_epi32(_mm_set1_epi32(bbox[BOXRIGHT]), left), _mm_cmpgt_epi32(right, _mm_set1_epi32(bbox[BOXLEFT]))),
-		_mm_and_si128(_mm_cmpgt_epi32(_mm_set1_epi32(bbox[BOXTOP]), bottom), _mm_cmpgt_epi32(top, _mm_set1_epi32(bbox[BOXBOTTOM]))));
+		_mm_and_si128(_mm_cmpgt_epi32(box->right, left), _mm_cmpgt_epi32(right, box->left)),
+		_mm_and_si128(_mm_cmpgt_epi32(box->top, bottom), _mm_cmpgt_epi32(top, box->bottom)));
 
 	return (unsigned)_mm_movemask_ps(_mm_castsi128_ps(overlap));
 }
 #else
-FUNCINLINE static ATTRINLINE unsigned P_LineGroupOverlap(const linegroup_t *group, const fixed_t *bbox)
+// [ZE]: Scalar targets keep the same four query bounds once per cell.
+typedef struct { fixed_t top, bottom, left, right; } linegroupbox_t;
+FUNCINLINE static ATTRINLINE linegroupbox_t P_LineGroupBoxInit(const fixed_t *bbox)
+{
+	linegroupbox_t box;
+	box.top = bbox[BOXTOP];
+	box.bottom = bbox[BOXBOTTOM];
+	box.left = bbox[BOXLEFT];
+	box.right = bbox[BOXRIGHT];
+	return box;
+}
+
+// [ZE]: Use the same strict overlap test as the SIMD lanes.
+FUNCINLINE static ATTRINLINE unsigned P_LineGroupOverlap(const linegroup_t *group, const linegroupbox_t *box)
 {
 	unsigned mask = 0;
 	INT32 lane;
 
 	for (lane = 0; lane < 4; lane++)
 	{
-		if (bbox[BOXRIGHT] <= group->box[BOXLEFT][lane] || bbox[BOXLEFT] >= group->box[BOXRIGHT][lane]
-			|| bbox[BOXTOP] <= group->box[BOXBOTTOM][lane] || bbox[BOXBOTTOM] >= group->box[BOXTOP][lane])
+		if (box->right <= group->box[BOXLEFT][lane] || box->left >= group->box[BOXRIGHT][lane]
+			|| box->top <= group->box[BOXBOTTOM][lane] || box->bottom >= group->box[BOXTOP][lane])
 			continue;
 
 		mask |= 1u << lane;
@@ -1550,6 +1579,26 @@ FUNCINLINE static ATTRINLINE unsigned P_LineGroupOverlap(const linegroup_t *grou
 	return mask;
 }
 #endif
+
+// [ZE]: mask is nonzero and uses only lanes 0..3. Find its lowest set bit on every compiler.
+FUNCINLINE static ATTRINLINE unsigned P_FirstSetLane(unsigned mask)
+{
+#if defined(__GNUC__) || defined(__clang__)
+	return (unsigned)__builtin_ctz(mask);
+#elif defined(_MSC_VER)
+	unsigned long bit;
+	_BitScanForward(&bit, mask);
+	return (unsigned)bit;
+#else
+	unsigned lane = 0;
+	while (!(mask & 1u))
+	{
+		mask >>= 1;
+		lane++;
+	}
+	return lane;
+#endif
+}
 
 void P_BlockLinesBatchStart(blocklinesbatch_t *batch, const fixed_t *bbox, mobj_t *const *mover)
 {
@@ -1613,18 +1662,23 @@ boolean P_BlockLinesBatchCell(blocklinesbatch_t *batch, INT32 x, INT32 y, BlockI
 		return true;
 	}
 
-	for (i = 0; i < cell->numlines; i += 4)
-	{
-		unsigned mask = P_LineGroupOverlap(&linegroups[cell->firstgroup + i/4], bbox);
-		unsigned lane;
+	// [ZE]: The cell and group table are immutable for the level. A callback's changed box resolves the batch and
+	// exits below before another group is tested, so these bounds stay valid throughout this cell's SIMD walk.
+	const size_t cellnumlines = cell->numlines;
+	const linegroup_t *group = &linegroups[cell->firstgroup];
+	const linegroupbox_t groupbox = P_LineGroupBoxInit(bbox);
 
-		for (lane = 0; mask; lane++, mask >>= 1)
+	for (i = 0; i < cellnumlines; i += 4, group++)
+	{
+		unsigned mask = P_LineGroupOverlap(group, &groupbox);
+
+		// [ZE]: Clear the lowest set bit after selecting it: exactly the old ascending lane order, without empty lanes.
+		while (mask)
 		{
+			const unsigned lane = P_FirstSetLane(mask);
 			const size_t pos = i + lane;
 			size_t index;
-
-			if (!(mask & 1))
-				continue;
+			mask &= mask - 1;
 
 			// Only a line that overlaps the box is stamped or called here: the lines before it that don't are clear.
 			index = list[pos];
@@ -1650,7 +1704,7 @@ boolean P_BlockLinesBatchCell(blocklinesbatch_t *batch, INT32 x, INT32 y, BlockI
 		}
 	}
 
-	batch->counts[slot] = cell->numlines;
+	batch->counts[slot] = (INT32)cellnumlines; // [ZE]: Reuse the immutable count after all groups.
 	return true;
 }
 
