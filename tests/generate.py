@@ -1663,9 +1663,16 @@ def generate(engine, output):
     render(templates / "colormap_cache.cpp.in", {
         "DRAW": colormap_draw, "CACHE": colormap_cache, "REFERENCE": colormap_reference}, output / "colormap_cache.cpp")
     for name, (text, old, new) in colormap_mutations.items():
+        changed_cache = colormap_cache.replace(old, new) if text is colormap_cache else colormap_cache
+        if name == "table_hit_skips_comparison":
+            # This mutation removes the sole goto, so also remove its unused label: -Werror must test behavior.
+            label = "\t\tfound: // [ZE]: shared found-mipmap path for table hits and list matches\n"
+            if changed_cache.count(label) != 1:
+                raise ValueError("Could not remove the colormap table-hit control's orphaned label")
+            changed_cache = changed_cache.replace(label, "")
         render(templates / "colormap_cache.cpp.in", {
             "DRAW": colormap_draw.replace(old, new) if text is colormap_draw else colormap_draw,
-            "CACHE": colormap_cache.replace(old, new) if text is colormap_cache else colormap_cache,
+            "CACHE": changed_cache,
             "REFERENCE": colormap_reference}, output / f"colormap_cache_{name}.cpp")
     opengl = Source(engine / "src/hardware/r_opengl/r_opengl.c")
     # Normalize only the exported macro signatures so Source.function can parse them.
