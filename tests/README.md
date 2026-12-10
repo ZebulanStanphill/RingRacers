@@ -717,7 +717,8 @@ Use the CTest filter under Running to select the cases below by name.
 - **First-person view after the finish:** `first_person_angle` runs the extracted
   `P_FirstPersonFollowKart` and full `P_RunChaseCameras` loop. First-person
   views must follow a game-steered human kart every tic (finish or Lua), while
-  driving, replay, bot and missing-object views stay unchanged. Chase views run
+  driving, replay, bot (outside a benchmark), and missing-object views stay
+  unchanged, and a benchmark bot view follows the kart. Chase views run
   their existing path without calling Lua twice. Split views use their displayed
   players independently, including on a second tic. The same test covers the
   first-person view's pitch on slopes (`P_FirstPersonFollowSlope`,

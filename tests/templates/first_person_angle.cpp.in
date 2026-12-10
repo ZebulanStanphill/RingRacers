@@ -19,9 +19,10 @@ camera_t camera[MAXSPLITSCREENPLAYERS];
 player_t players[MAXPLAYERS];
 INT32 displayplayers[MAXSPLITSCREENPLAYERS];
 int r_splitscreen;
-static bool steered;
+static bool steered, benching;
 static int asked, forces, chases;
 static angle_t forced;
+boolean M_BenchIsActive(void) { return benching; }
 boolean K_PlayerUsesBotMovement(const player_t *player) { ++asked; return steered || player->exiting || player->bot; }
 void P_ForceLocalAngle(player_t *, angle_t angle) { ++forces; forced = angle; }
 boolean P_MoveChaseCamera(player_t *, camera_t *, boolean) { ++chases; return true; }
@@ -348,6 +349,7 @@ int main()
 	for (bool chase : {false, true})
 	for (bool playback : {false, true})
 	for (bool bot : {false, true})
+	for (bool bench : {false, true})
 	for (bool exiting : {false, true})
 	for (bool lua : {false, true})
 	for (bool missing : {false, true})
@@ -362,18 +364,20 @@ int main()
 		r_splitscreen = 0;
 		demo.playback = playback;
 		steered = lua;
+		benching = bench;
 		asked = forces = chases = 0;
-		const bool eligible = !chase && !playback && !bot && !missing;
+		const bool eligible = !chase && !playback && (!bot || bench) && !missing;
 		for (int tic = 1; tic <= 2; ++tic)
 		{
 			mo.angle = tic * 0x12345678;
 			P_RunChaseCameras();
-			assert(forces == (eligible && (exiting || lua) ? tic : 0));
+			assert(forces == (eligible && (exiting || lua || bot) ? tic : 0));
 			assert(asked == (eligible ? tic : 0));
 			assert(chases == (chase ? tic : 0));
 			if (forces) assert(forced == mo.angle);
 		}
 	}
+	benching = false;
 	// Mixed split views must use the displayed player, not the view index.
 	demo.playback = false;
 	steered = true;
