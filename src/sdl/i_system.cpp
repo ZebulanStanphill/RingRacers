@@ -349,8 +349,9 @@ static void UWPDescribeDrive(char *out, size_t outsize)
 
 	// Whatever couldn't be opened was there, and Windows refused it or failed
 	if (error == ERROR_ACCESS_DENIED)
-		snprintf(out, outsize, "The USB drive is connected, but the game isn't allowed to read it. Give Xbox apps "
-			"access to the drive again; the README on GitHub says how.");
+		snprintf(out, outsize, "The USB drive is connected, but the game isn't allowed to read it. "
+			"Format the drive as NTFS (exFAT and FAT32 don't support Xbox app permissions) and give Xbox apps "
+			"access to it; the README on GitHub says how.");
 	else if (error != ERROR_SUCCESS)
 		snprintf(out, outsize, "The game couldn't read the USB drive (Windows error %lu).", error);
 

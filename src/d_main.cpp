@@ -2212,7 +2212,10 @@ void D_SRB2Main(void)
 		tmpfile = fopen(testfile, "w");
 		if (tmpfile == NULL)
 		{
-#if defined (_WIN32)
+#if defined (_UWP)
+			// [UWP]: Tell Xbox players about the NTFS USB drive and its permissions instead of Windows desktop folders.
+			I_Error("Couldn't write to the USB drive (E:\\ringracers\\ringracers).\nThe drive must be formatted as NTFS (not exFAT or FAT32) with Xbox app permissions; see the README on GitHub.");
+#elif defined (_WIN32)
 			I_Error("Couldn't write game config.\nMake sure the game is installed somewhere it has write permissions.\n\n(Don't use the Downloads folder, Program Files, or your desktop!\nIf unsure, we recommend making a subfolder in your Documents folder.)");
 #else
 			I_Error("Couldn't write game config.\nMake sure you've installed the game somewhere it has write permissions.");

@@ -95,7 +95,7 @@ You need:
 
 ### Prepare the USB drive
 
-1. Format the drive as NTFS, unless it already is. This erases the drive. On Windows, right-click it in File Explorer and choose **Format**. On Linux, use `mkfs.ntfs`. macOS needs third-party software to format or write to NTFS. exFAT and FAT32 drives haven't been tried; they have no file permissions, so step 4 doesn't apply to them.
+1. Format the drive as NTFS, unless it already is. This erases the drive. On Windows, right-click it in File Explorer and choose **Format**. On Linux, use `mkfs.ntfs`. macOS needs third-party software to format or write to NTFS. exFAT and FAT32 drives don't work: they have no Windows file permissions, so Xbox denies the game access to them.
 2. Create a folder named `ringracers` at the top of the drive.
 3. Extract `Dr.Robotnik.s-Ring-Racers-v2.4-Assets.zip` from the [official v2.4 release](https://github.com/KartKrewDev/RingRacers/releases/tag/v2.4) into that folder, so that you have `ringracers\bios.pk3` and `ringracers\data\`. Files from other versions of the game won't load.
 4. Give Xbox apps access to the drive.
@@ -131,7 +131,7 @@ Files copied onto the drive on Windows inherit these permissions. Files copied f
 When the game stops with an error and can't find its files on the drive, the message ends by saying what is wrong with the drive:
 
 - **No USB drive is connected.** Plug in the drive and start the game again.
-- **The game isn't allowed to read the drive.** The drive's permissions don't let the game in. Give Xbox apps access to the drive again.
+- **The game isn't allowed to read the drive.** Either the drive is formatted as exFAT or FAT32 (which don't have Windows file permissions and can't be used), or its NTFS permissions don't let the game in. Format it as NTFS if needed and give Xbox apps access to it again.
 - **There is no `ringracers` folder at the top of the drive.** The folder must not be inside another folder.
 - **The game's files aren't in the `ringracers` folder.** Extract the assets archive into it.
 
