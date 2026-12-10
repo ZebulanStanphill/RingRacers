@@ -7,6 +7,7 @@
 #include <random>
 #include <string>
 #include <vector>
+#include "m_prefetch.h"
 
 using fixed_t = std::int32_t;
 using INT32 = std::int32_t;
@@ -158,11 +159,20 @@ static BlockItReturn_t PIT_CheckThing(mobj_t *thing)
 }
 
 @@REFERENCE@@
+// Matches the hint helper beside the production walk, which the extractor copies alone.
+static inline void P_PrefetchBlockThing(const mobj_t *next)
+{
+	if (next)
+		M_Prefetch(next);
+}
+
 @@PRODUCTION@@
 @@NO_MOVER_TEST@@
 @@NO_REMOVED_NEXT@@
 @@NO_RELEASE_AT_END@@
 @@NO_RELEASE_ON_REMOVED_NEXT@@
+@@NO_MOVER_REFRESH@@
+@@ASSUME_HEAD_ALIVE@@
 
 struct Outcome
 {
@@ -293,11 +303,54 @@ static Scenario RandomScenario()
 	return s;
 }
 
-static const std::array<std::pair<const char *, Walk>, 4> controls{{
+static std::vector<Scenario> DirectedScenarios()
+{
+	Scenario s{};
+	s.things.resize(4);
+	for (mobj_t &t : s.things)
+		t.radius = 8;
+	s.next = {-1, 2, 3, -1};
+	s.script.assign(4, Nothing);
+	s.argument.assign(4, 0);
+	s.heads.fill(-1);
+	s.heads[0] = 1;
+	s.mover = 0;
+	s.cells = {{0, 0}};
+	std::vector<Scenario> scenes;
+	// This head is removed but otherwise in range: a walk must skip its call, rather than assume it is live.
+	Scenario head = s;
+	head.things[1].removed = true;
+	head.next[1] = -1;
+	scenes.push_back(head);
+	for (Action action : {ClearMover, RemoveMover, SwitchMover})
+	{
+		Scenario changed = s;
+		changed.script[1] = action;
+		changed.argument[1] = 3;
+		changed.things[2].x = 100;
+		scenes.push_back(changed);
+	}
+	Scenario replaced = s;
+	replaced.script[1] = SwitchMover;
+	replaced.argument[1] = 3;
+	replaced.things[3].removed = true;
+	scenes.push_back(replaced);
+	for (int mover : {-1, -2})
+	{
+		Scenario invalid = s;
+		invalid.mover = mover;
+		scenes.push_back(invalid);
+	}
+	return scenes;
+}
+
+static const std::array<std::pair<const char *, Walk>, 6> controls{{
 	{"missing g_tm.thing test", NoMoverTestWalk},
 	{"missing removed next thing test", NoRemovedNextWalk},
 	{"reference kept at the end of the chain", NoReleaseAtEndWalk},
 	{"reference kept when a removed next thing ends the walk", NoReleaseOnRemovedNextWalk},
+	{"mover validity not refreshed after a callback", NoMoverRefreshWalk},
+	{"cell head assumed alive", AssumeHeadAliveWalk},
 }};
 
 int main()
@@ -307,12 +360,15 @@ int main()
 	// a skipped thing before it changes nothing, so skipping around it can't be told apart. NULL can, by the read.
 	std::array<unsigned, controls.size()> detected{};
 	unsigned skipped = 0, total = 0, calledTotal = 0;
-	for (unsigned i = 0; i < Cases; ++i)
+	const auto directed = DirectedScenarios();
+	for (unsigned i = 0; i < directed.size() + Cases; ++i)
 	{
-		const Scenario s = RandomScenario();
+		const Scenario s = i < directed.size() ? directed[i] : RandomScenario();
 		const Outcome expected = Run(s, UpstreamWalk);
 		const Outcome actual = Run(s, P_BlockThingsIteratorCheck);
-		if (!(actual == expected))
+		// The removed-head case also checks the intended skipped call. Its temporary reference updates would
+		// be unobservable to game code, so outcome equality alone cannot catch an assumed-live head.
+		if (!(actual == expected) || (i == 0 && actual.entered != 0))
 		{
 			std::fprintf(stderr, "Scenario %u: the walk disagrees with frozen upstream (%zu vs %zu calls, returns equal=%d, "
 				"references equal=%d).\n", i, actual.calls.size(), expected.calls.size(),
@@ -325,7 +381,10 @@ int main()
 		skipped += expected.entered - actual.entered;
 		calledTotal += static_cast<unsigned>(actual.calls.size());
 		for (size_t c = 0; c < controls.size(); ++c)
-			detected[c] += !(Run(s, controls[c].second) == expected);
+		{
+			const Outcome control = Run(s, controls[c].second);
+			detected[c] += !(control == expected) || (i == 0 && control.entered != 0);
+		}
 	}
 	for (size_t c = 0; c < controls.size(); ++c)
 	{
@@ -337,6 +396,6 @@ int main()
 		std::printf("Control (%s): comparison failed on %u scenarios.\n", controls[c].first, detected[c]);
 	}
 	assert(skipped > 0 && calledTotal > 0);
-	std::printf("%u seeded scenarios. %u things visited by upstream, %u of them skipped by the walk, %u calls past "
-		"the opening tests, all identical in order, references, and results.\n", Cases, total, skipped, calledTotal);
+	std::printf("%u seeded scenarios and %zu directed scenarios. %u things visited by upstream, %u of them skipped by the walk, %u calls past "
+		"the opening tests, all identical in order, references, and results.\n", Cases, directed.size(), total, skipped, calledTotal);
 }

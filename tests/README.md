@@ -378,7 +378,11 @@ Use the CTest filter under Running to select the cases below by name.
   the same references at each, and the same final references, chains, and query. The
   `g_tm.thing` read throws when NULL, as it faults in the game. Generated negative controls detect a skip without
   the `g_tm.thing` test, one without the test of a removed next thing, and a walk that keeps its reference on an
-  exit from the skipped path or at the end of the chain. (A removed, non-NULL `g_tm.thing` can't have a control:
+  exit from the skipped path or at the end of the chain. Two more controls omit the post-callback mover validity
+  refresh or assume the cell head is alive (six controls in all). Seven directed scenarios cover removed heads,
+  callbacks that clear, remove, or replace the mover, and invalid movers on entry. The removed-head case also
+  requires that the opening-test call is skipped: calling it would have the same observable outcome, so that
+  control needs an entry-count check. (A removed, non-NULL `g_tm.thing` can't have a behavior-only control:
   the first call stops, so skipping before it is not observable.) `generate.py` also fails unless the
   extracted opening has exactly one stop and three continues.
 

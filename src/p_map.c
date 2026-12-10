@@ -17,6 +17,7 @@
 #include "doomdef.h"
 #include "g_game.h"
 #include "m_bbox.h"
+#include "m_prefetch.h" // [ZE]: Hint the next blockmap thing while checking the current one.
 #include "m_random.h"
 #include "p_local.h"
 #include "p_setup.h" // NiGHTS stuff
@@ -1783,8 +1784,10 @@ static BlockItReturn_t PIT_CheckThing(mobj_t *thing)
 // thing that PIT_CheckThing would return BMIT_CONTINUE for at its first tests. Why the result is upstream's:
 // 1. The skip test is those tests, read-only and in PIT_CheckThing's order: g_tm.thing is NULL or removed (then
 //    PIT_CheckThing returns BMIT_STOP, so we call it), the thing was removed, the thing is g_tm.thing, or the
-//    distance pre-filter. Each is read live for every thing. A skipped thing's call would have returned
-//    BMIT_CONTINUE and written nothing.
+//    distance pre-filter. Mover validity is checked on entry and refreshed after every callback, the only code
+//    that can change it. The cell head is unverified; both advances check the next thing for removal before using
+//    it, with no intervening mutator, so later things need no duplicate removal check. A skipped thing's call
+//    would have returned BMIT_CONTINUE and written nothing.
 // 2. Every thing that isn't skipped gets upstream's sequence: P_SetTarget on bnext (which also releases what the walk
 //    still holds from an earlier called thing), the call, and upstream's ABORT, STOP, and removed-bnext handling.
 //    So at every call and every return, each mobj's reference count is upstream's. They differ only while skipped
@@ -1792,11 +1795,22 @@ static BlockItReturn_t PIT_CheckThing(mobj_t *thing)
 //    builds write debug_time and may print, read only by P_RemoveThinkerDelayed's PARANOIA log), and a mobj is
 //    freed only by the thinker loop, a savegame load, or a level change, never inside a collision walk.
 // 3. Upstream tests bnext (the thing's bnext, held by the P_SetTarget) for removal after every BMIT_CONTINUE. A skipped
-//    thing's bnext can't change (nothing ran), so the same pointer gets the same test.
+//    thing's bnext can't change (nothing ran), so the same pointer gets the same test. A removed head still takes
+//    the skip path, a NULL or removed mover still takes the call, and a removed bnext still ends the walk before
+//    either advance. A skipped final thing still releases the held reference at the end. The hint below changes
+//    no program state; it overlaps the next thing's cache-line fetch with the current thing's distance check.
 // Assumes PIT_CheckThing's opening tests are as listed (tests/generate.py checks), and no other thread writes mobjs.
 // PARANOIA (debug) builds only: P_SetTarget2 also stamps debug_time on the things it moves the reference between, so a
 // skipped thing and its bnext keep an older stamp, and P_RemoveThinkerDelayed's PARANOIA log line can differ. Nothing
 // else reads debug_time; release builds don't have it.
+// [ZE]: Hint only (m_prefetch.h): load the next thing's cache line 0 (thinker.function, x, y, radius, and bnext).
+static inline void P_PrefetchBlockThing(const mobj_t *next)
+{
+	if (next)
+		M_Prefetch(next);
+}
+
+// [ZE]: Reuse only validity checks whose inputs cannot change without PIT_CheckThing running; see the proof above.
 static boolean P_BlockThingsIteratorCheck(INT32 x, INT32 y)
 {
 	mobj_t *mobj, *bnext = NULL;
@@ -1805,25 +1819,31 @@ static boolean P_BlockThingsIteratorCheck(INT32 x, INT32 y)
 		return true;
 
 	mobj = blocklinks[y*bmapwidth + x];
+	boolean mover_valid = (g_tm.thing != NULL && !P_MobjWasRemoved(g_tm.thing));
+	boolean mobj_alive = false;
 
 	while (mobj)
 	{
 		BlockItReturn_t ret;
 
-		if (g_tm.thing != NULL && !P_MobjWasRemoved(g_tm.thing)
-			&& (P_MobjWasRemoved(mobj) || mobj == g_tm.thing || P_ThingSurelyOutOfReach(mobj)))
+		if (mover_valid)
 		{
-			// Skipped: no call and no reference update, so bnext keeps what an earlier called thing set.
 			mobj_t *next = mobj->bnext;
+			P_PrefetchBlockThing(next);
 
-			if (next && P_MobjWasRemoved(next))
+			if ((!mobj_alive && P_MobjWasRemoved(mobj)) || mobj == g_tm.thing || P_ThingSurelyOutOfReach(mobj))
 			{
-				P_SetTarget(&bnext, NULL);
-				return true;
-			}
+				// [ZE]: Skipped: no call or reference update; both this advance and the called path verify the next thing.
+				if (next && P_MobjWasRemoved(next))
+				{
+					P_SetTarget(&bnext, NULL);
+					return true;
+				}
 
-			mobj = next;
-			continue;
+				mobj = next;
+				mobj_alive = true;
+				continue;
+			}
 		}
 
 		P_SetTarget(&bnext, mobj->bnext); // We want to note our reference to bnext here incase it is MF_NOTHINK and gets removed!
@@ -1842,7 +1862,10 @@ static boolean P_BlockThingsIteratorCheck(INT32 x, INT32 y)
 			return true; // success
 		}
 
+		// [ZE]: A callback can clear, remove, or replace the mover. Recheck it before another skip decision.
+		mover_valid = (g_tm.thing != NULL && !P_MobjWasRemoved(g_tm.thing));
 		mobj = bnext;
+		mobj_alive = true;
 	}
 
 	P_SetTarget(&bnext, NULL); // Release what an earlier called thing left held when only skipped things follow it.

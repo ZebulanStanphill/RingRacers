@@ -793,12 +793,15 @@ def generate(engine, output):
     if opening.count("return BMIT_STOP;") != 1 or opening.count("return BMIT_CONTINUE;") != 3:
         raise ValueError("PIT_CheckThing's opening tests are not the ones the thing walk's skip test mirrors")
     skip_mover = "g_tm.thing != NULL && !P_MobjWasRemoved(g_tm.thing)"
-    skip_removed_next = ("\t\t\tif (next && P_MobjWasRemoved(next))\n\t\t\t{\n\t\t\t\tP_SetTarget(&bnext, NULL);\n"
-                         "\t\t\t\treturn true;\n\t\t\t}\n\n")
+    mover_refresh = "\t\tmover_valid = (" + skip_mover + ");\n"
+    head_alive = "boolean mobj_alive = false;"
+    skip_removed_next = ("\t\t\t\tif (next && P_MobjWasRemoved(next))\n\t\t\t\t{\n\t\t\t\t\tP_SetTarget(&bnext, NULL);\n"
+                         "\t\t\t\t\treturn true;\n\t\t\t\t}\n\n")
     release_end = "\tP_SetTarget(&bnext, NULL); // Release what an earlier called thing left held when only skipped things follow it.\n"
-    release_skip = "\t\t\t\tP_SetTarget(&bnext, NULL);\n\t\t\t\treturn true;"
-    for part in (skip_mover, skip_removed_next, release_end, release_skip):
-        if thing_walk.count(part) != 1:
+    release_skip = "\t\t\t\t\tP_SetTarget(&bnext, NULL);\n\t\t\t\t\treturn true;"
+    for part, count in ((skip_mover, 2), (skip_removed_next, 1), (release_end, 1), (release_skip, 1),
+                        (mover_refresh, 1), (head_alive, 1)):
+        if thing_walk.count(part) != count:
             raise ValueError("Could not inject the thing walk negative controls: " + part)
     def thing_walk_control(name, old, new):
         return thing_walk.replace("P_BlockThingsIteratorCheck", name).replace(old, new)
@@ -811,7 +814,9 @@ def generate(engine, output):
         "NO_MOVER_TEST": thing_walk_control("NoMoverTestWalk", skip_mover, "true"),
         "NO_REMOVED_NEXT": thing_walk_control("NoRemovedNextWalk", skip_removed_next, ""),
         "NO_RELEASE_AT_END": thing_walk_control("NoReleaseAtEndWalk", release_end, ""),
-        "NO_RELEASE_ON_REMOVED_NEXT": thing_walk_control("NoReleaseOnRemovedNextWalk", release_skip, "\t\t\t\treturn true;"),
+        "NO_RELEASE_ON_REMOVED_NEXT": thing_walk_control("NoReleaseOnRemovedNextWalk", release_skip, "\t\t\t\t\treturn true;"),
+        "NO_MOVER_REFRESH": thing_walk_control("NoMoverRefreshWalk", mover_refresh, ""),
+        "ASSUME_HEAD_ALIVE": thing_walk_control("AssumeHeadAliveWalk", head_alive, "boolean mobj_alive = true;"),
     }, output / "thing_walk.cpp")
     spec_source = Source(engine / "src/p_spec.c")
     scroll = spec_source.function("T_Scroll")
