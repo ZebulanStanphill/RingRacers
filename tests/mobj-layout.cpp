@@ -129,6 +129,7 @@ static Layout real_layout()
 	l.size[#f] = SIZE_OF(mobj_t, f);
 	H(flags2) H(eflags) H(frozen) H(punt_ref) H(player) H(reappear) H(health) H(snext) H(sprev)
 	H(scale) H(old_scale) H(old_scale2) H(resetinterp)
+	H(hitlag) H(destscale) H(owner) H(target) H(tracer) H(hnext) H(hprev) H(itnext)
 #undef H
 	return l;
 }
@@ -176,6 +177,22 @@ static std::vector<std::string> hot_problems(const Layout &l)
 		out.push_back("x, y, z, and radius are not contiguous in the first cache line");
 	if (lines_touched(l, {"x", "y", "z", "radius"}) != 1)
 		out.push_back("x, y, z, and radius are on more than one cache line");
+	if (l.mobj.at("bnext") != end_of(l, "radius"))
+		out.push_back("bnext does not immediately follow radius");
+#ifndef PARANOIA
+	if (lines_touched(l, {"x", "y", "z", "radius", "bnext"}) != 1 || end_of(l, "bnext") > 64)
+		out.push_back("position, radius, and bnext do not fit in the first cache line");
+#endif
+	if (lines_touched(l, {"flags", "flags2", "eflags", "frozen", "punt_ref", "player", "reappear", "scale",
+	                      "resetinterp", "hitlag", "destscale", "owner", "target", "tracer", "hnext", "hprev", "itnext"}) > 3)
+		out.push_back("thinker entry checks touch more than three cache lines");
+	const char *previous = "resetinterp";
+	for (const char *field : {"hitlag", "destscale", "owner", "target", "tracer", "hnext", "hprev", "itnext"})
+	{
+		if (l.mobj.at(field) != end_of(l, previous))
+			out.push_back(std::string(field) + " does not immediately follow " + previous);
+		previous = field;
+	}
 	const size_t flags = l.mobj.at("flags");
 	for (const char *f : {"flags", "flags2", "eflags", "frozen", "punt_ref", "player", "reappear", "health", "snext",
 	                      "sprev", "scale", "old_scale", "old_scale2", "resetinterp"})
@@ -262,7 +279,7 @@ int main()
 	shared_bytes_round_trip();
 	sector_origin_round_trip();
 
-	// The placement of the hot fields is for 64-bit builds, where the structure is 776 bytes in Release and 784 with PARANOIA (at most the 784-byte pools in z_zone.cpp).
+	// The placement of the hot fields is for 64-bit builds, where the structure is 760 bytes in Release and 768 with PARANOIA (at most the 784-byte pools in z_zone.cpp).
 	if (sizeof(void *) != 8)
 	{
 		std::printf("mobj-layout: not a 64-bit build, hot field placement not checked\n");
@@ -340,8 +357,30 @@ int main()
 		expect_caught("resetinterp left behind", hot_problems(l));
 	}
 
+	{
+		Layout l = real;
+		l.mobj["bnext"] = 96;
+		expect_caught("bnext left on line 1", hot_problems(l));
+	}
+	for (const auto &[field, offset] : std::map<std::string, size_t>{{"owner", 752}, {"hitlag", 616}})
+	{
+		Layout l = real;
+		l.mobj[field] = offset;
+		expect_caught(field.c_str(), hot_problems(l));
+	}
+	for (const char *field : {"tracer", "destscale"})
+	{
+		Layout l = real;
+		l.mobj[field] += 64;
+		expect_caught(field, hot_problems(l));
+	}
+
 	std::printf("mobj-layout: mobj_t %zu bytes, precipmobj_t %zu bytes, flags at %zu; %zu cache lines for the interpolation fields\n",
 		sizeof(mobj_t), sizeof(precipmobj_t), offsetof(mobj_t, flags),
 		lines_touched(real, {"scale", "old_scale", "old_scale2", "resetinterp", "player"}));
+	for (const char *field : {"x", "y", "z", "radius", "bnext", "flags", "resetinterp", "hitlag", "destscale",
+	                          "owner", "target", "tracer", "hnext", "hprev", "itnext"})
+		std::printf("  %s: 0x%zx..0x%zx\n", field, real.mobj.at(field), end_of(real, field) - 1);
+	std::printf("  thinker_t: %zu bytes\n", sizeof(thinker_t));
 	return 0;
 }

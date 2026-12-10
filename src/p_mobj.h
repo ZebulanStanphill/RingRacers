@@ -292,6 +292,8 @@ struct mobj_t
 	// [ZE]: radius and height moved here from after ceilingdrop, so the blockmap walks' distance tests read radius from
 	// the same cache line as x and y. precipmobj_t moves them the same way; p_mobj.c checks the shared layout.
 	fixed_t radius;
+	// [ZE]: bnext moved from after info to fill the first cache line in Release builds.
+	mobj_t *bnext;
 	fixed_t height;
 
 	fixed_t old_x, old_y, old_z; // position interpolation
@@ -302,7 +304,7 @@ struct mobj_t
 
 	// Interaction info, by BLOCKMAP.
 	// Links in blocks (if needed).
-	mobj_t *bnext;
+	// [ZE]: bnext was here; it immediately follows radius now.
 	mobj_t **bprev; // killough 8/11/98: change to ptr-to-ptr
 
 	// More drawing info: to determine current sprite.
@@ -377,6 +379,16 @@ struct mobj_t
 	fixed_t old_scale2;
 	boolean resetinterp; // if true, some fields should not be interpolated (see R_InterpolateMobjState implementation)
 
+	// [ZE]: Pack P_MobjThinker entry checks onto lines 4, 5, and 6 in both Release and PARANOIA builds.
+	INT32 hitlag; // Sal-style hit lag, straight from Captain Fetch's jowls
+	fixed_t destscale;
+	mobj_t *owner;
+	mobj_t *target; // Thing being chased/attacked (or NULL), and originator for missiles.
+	mobj_t *tracer; // Thing being chased/attacked for tracers.
+	mobj_t *hnext;
+	mobj_t *hprev;
+	mobj_t *itnext;
+
 	mtag_t tid;
 	mobj_t *tid_next;
 	mobj_t **tid_prev; // killough 8/11/98: change to ptr-to-ptr
@@ -389,11 +401,11 @@ struct mobj_t
 	// [ZE]: snext and sprev were here; they follow eflags now.
 
 	// Additional pointers for NiGHTS hoops
-	mobj_t *hnext;
-	mobj_t *hprev;
+	// [ZE]: hnext was here; it now follows resetinterp with the thinker entry fields.
+	// [ZE]: hprev was here; it now follows resetinterp with the thinker entry fields.
 
 	// One last pointer for trackers lists
-	mobj_t *itnext;
+	// [ZE]: itnext was here; it now follows resetinterp with the thinker entry fields.
 
 	// [ZE]: health was here; it follows eflags now.
 
@@ -401,7 +413,7 @@ struct mobj_t
 	angle_t movedir; // dirtype_t 0-7; also used by Deton for up/down angle
 	INT32 movecount; // when 0, select a new dir
 
-	mobj_t *target; // Thing being chased/attacked (or NULL), and originator for missiles.
+	// [ZE]: target was here; it now follows resetinterp with the thinker entry fields.
 
 	INT32 reactiontime; // If not 0, don't attack yet.
 
@@ -413,7 +425,7 @@ struct mobj_t
 
 	mapthing_t *spawnpoint; // Used for CTF flags, objectplace, and a handful other applications.
 
-	mobj_t *tracer; // Thing being chased/attacked for tracers.
+	// [ZE]: tracer was here; it now follows resetinterp with the thinker entry fields.
 
 	fixed_t friction;
 	fixed_t movefactor;
@@ -426,7 +438,7 @@ struct mobj_t
 	UINT32 mobjnum; // A unique number for this mobj. Used for restoring pointers on save games.
 
 	// [ZE]: scale, old_scale, and old_scale2 were here; they follow eflags now.
-	fixed_t destscale;
+	// [ZE]: destscale was here; it now follows resetinterp with the thinker entry fields.
 	fixed_t scalespeed;
 
 	// Extra values are for internal use for whatever you want
@@ -456,7 +468,7 @@ struct mobj_t
 	terrain_t *terrain; // Terrain definition of the floor this object last hit. NULL when in the air.
 	mobj_t *terrainOverlay; // Overlay sprite object for terrain
 
-	INT32 hitlag; // Sal-style hit lag, straight from Captain Fetch's jowls
+	// [ZE]: hitlag was here; it now follows resetinterp with the thinker entry fields.
 	UINT8 waterskip; // Water skipping counter
 
 	INT32 dispoffset;
@@ -470,7 +482,7 @@ struct mobj_t
 
 	// [ZE]: frozen, reappear, and punt_ref were here; they follow eflags now.
 
-	mobj_t *owner;
+	// [ZE]: owner was here; it now follows resetinterp with the thinker entry fields.
 
 	INT32 po_movecount; // Polyobject carrying (NOT savegame, NOT Lua)
 
@@ -498,6 +510,8 @@ struct precipmobj_t
 	// For movement checking.
 	// [ZE]: Moved here from after ceilingdrop, as in mobj_t, so the shared fields keep the same offsets.
 	fixed_t radius; // Fixed at 2*FRACUNIT
+	// [ZE]: bnext moved from after info, matching mobj_t without alignment padding.
+	precipmobj_t *bnext;
 	fixed_t height; // Fixed at 4*FRACUNIT
 
 	fixed_t old_x, old_y, old_z; // position interpolation
@@ -508,7 +522,7 @@ struct precipmobj_t
 
 	// Links in blocks (if needed).
 	// The blockmap is only used by precip to render.
-	precipmobj_t *bnext;
+	// [ZE]: bnext was here; it immediately follows radius now, as in mobj_t.
 	precipmobj_t **bprev; // killough 8/11/98: change to ptr-to-ptr
 
 	// More drawing info: to determine current sprite.

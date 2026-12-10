@@ -132,6 +132,11 @@ P_SAMEOFFSET(degenmobj_t, z);
 #define P_HOTFIELD(f) _Static_assert(offsetof(mobj_t, f) >= offsetof(mobj_t, flags) && P_FIELDEND(f) <= offsetof(mobj_t, flags) + 72, #f " must stay within 72 bytes of flags")
 _Static_assert(sizeof(mobj_t) <= 784, "mobj_t must not outgrow the level pool's blocks (z_zone.cpp)");
 _Static_assert(P_FIELDEND(radius) - offsetof(mobj_t, x) == 16 && P_FIELDEND(radius) <= 64, "x, y, z, and radius must sit contiguously in the first cache line");
+// [ZE]: bnext follows radius without padding, completing line 0 in Release builds.
+_Static_assert(offsetof(mobj_t, bnext) == P_FIELDEND(radius), "bnext must immediately follow radius");
+#ifndef PARANOIA
+_Static_assert(P_FIELDEND(bnext) <= 64, "bnext must end in the first cache line in Release builds");
+#endif
 P_HOTFIELD(flags);
 P_HOTFIELD(flags2);
 P_HOTFIELD(eflags);
@@ -147,6 +152,17 @@ P_HOTFIELD(old_scale);
 P_HOTFIELD(old_scale2);
 P_HOTFIELD(resetinterp);
 #undef P_HOTFIELD
+// [ZE]: P_MobjThinker's entry fields must fit in the three cache lines starting at flags' line.
+#define P_THINKERFIELD(f) _Static_assert(offsetof(mobj_t, f) >= offsetof(mobj_t, flags) && P_FIELDEND(f) <= (offsetof(mobj_t, flags) / 64) * 64 + 192, #f " must stay in the three cache lines starting at flags")
+P_THINKERFIELD(hitlag);
+P_THINKERFIELD(destscale);
+P_THINKERFIELD(owner);
+P_THINKERFIELD(target);
+P_THINKERFIELD(tracer);
+P_THINKERFIELD(hnext);
+P_THINKERFIELD(hprev);
+P_THINKERFIELD(itnext);
+#undef P_THINKERFIELD
 #undef P_FIELDEND
 #endif
 
