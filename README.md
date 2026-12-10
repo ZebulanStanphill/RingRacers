@@ -115,12 +115,14 @@ The Xbox calls the drive `E:`, so the game looks for its files in `E:\ringracers
 2. In Xbox Device Portal, install the `.msix`. A console in Developer Mode doesn't need the certificate. Uninstall the game before installing a different build. Your config and saves are on the USB drive and stay. If you installed the earlier "Ring Racers" package, uninstall it too: this app is separate from it and doesn't update it.
 3. Start the game. You don't need to change the **App type** that Dev Home shows for it: on an Xbox One X, the game ran the same as an App and as a Game. If the game says at launch that it is running as an app, follow the steps it shows to change the type to Game. If you have changed the type, say so when you report a bug.
 
-### Why the drive needs permissions
+### Why the drive needs NTFS and permissions
 
-Give both Xbox apps and the account they run under access to the drive. Every Xbox app runs in a sandbox, and Windows checks both sets of permissions before letting it open a file.
+This is a UWP (AppContainer) restriction on Xbox, not a limit of the desktop builds. Every UWP app runs in a sandbox, and Windows checks two sets of NTFS file permissions before letting it open a file directly on `E:\`:
 
 - The command allows the app, through the group "ALL APPLICATION PACKAGES" (`S-1-15-2-1`). A drive formatted by Windows doesn't have this.
 - The user is allowed through "Authenticated Users" (`S-1-5-11`). A drive formatted by Windows already has this, so it needs nothing more. A drive formatted on a Mac or Linux PC may not have it, and the game couldn't open one until it was added. Prepare such a drive with Xbox Media Drive Helper, or format it again on Windows.
+
+Because exFAT and FAT32 don't store Windows permissions (ACLs), Windows denies direct Win32 file access to UWP apps on those drives, so NTFS is required. (UWP's brokered `KnownFolders.RemovableDevices` API works on exFAT and FAT32 only for file extensions fixed in the app manifest and doesn't expose normal file paths for C/C++ file I/O or arbitrary add-ons.)
 
 `(OI)(CI)` makes files added later get the same access. Xbox Media Drive Helper grants both groups, skips Authenticated Users where the drive already has it, and saves a journal that can undo them. The Xbox can't do this part for you. The only formatting it does is **Format storage device**, which turns a drive into storage for installed games. A drive used for media is left exactly as it is, permissions included.
 
