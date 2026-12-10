@@ -90,7 +90,7 @@ struct Run
 	// The current step
 	bool issued = false; // its replay was asked for, or its race was started
 	bool ready = false; // its level is loaded, and measuring has started
-	bool stepDone = false; // a bot race has run its tics, or ended; the next frame records it
+	bool stepDone = false; // the current step has ended; the next frame records it and moves on
 	bool startPending = false; // the next step starts at the next frame, from the title screen
 	precise_t issuedAt = 0;
 	precise_t startedAt = 0;
@@ -849,7 +849,8 @@ void M_BenchAddFrame(boolean displayed)
 
 	if (g_run.stepDone)
 	{
-		// A bot race has run its tics, or a replay reached intermission/tally: record it and go on from the title screen
+		// A bot race has run its tics, or a replay ended (at its end marker or intermission/tally): record it and go on
+		// from the title screen
 		const bool wasReplay = !CurrentIsBotRace();
 		RecordStep();
 		g_run.issued = false;
@@ -962,14 +963,17 @@ void M_BenchOnDemoFinished(boolean completed)
 		return;
 	}
 
+	if (g_run.stepDone)
+	{
+		return;
+	}
+
+	// Defer stopping the replay and starting the next step to M_BenchAddFrame: G_ConsiderEndingDemoRead calls this
+	// from inside P_Ticker, where G_StopDemo -> D_ClearState -> P_FreeLevelState frees PU_LEVEL before P_RunThinkers
+	// finishes the tic.
 	g_run.checksum = StateChecksum();
-	g_run.endedAt = 0;
-	RecordStep();
-	g_run.issued = false;
-	g_run.ready = false;
-	StopReplay();
-	g_run.index++;
-	StartNextStep();
+	g_run.endedAt = I_GetPreciseTime();
+	g_run.stepDone = true;
 }
 
 void M_BenchAbort(void)
