@@ -17,6 +17,7 @@
 ///        The frame buffer is a linear one, and we need only the base address.
 
 #include <algorithm>
+#include <stdint.h> // [ZE]: Fixed-width pointer hashing for cached translation colormaps.
 
 #include "doomdef.h"
 #include "doomstat.h"
@@ -172,11 +173,82 @@ static void R_ChangedTranslationColormaps(void)
 		r_translation_colormap_generation = 1;
 }
 
+// [ZE]: Pointer membership for the translation cache: 32 KB on x64, at most half full. Inserts follow the only
+// pointer assignment, and a flush clears both tables before PU_LEVEL storage is reused. Rebuilds change bytes in
+// place, not pointers. If a level uses more than 2048 maps, the original scan remains authoritative until a flush.
+#define TRANSLATION_CMAP_SET_SIZE 4096
+#define TRANSLATION_CMAP_SET_MASK (TRANSLATION_CMAP_SET_SIZE - 1)
+#define TRANSLATION_CMAP_SET_MAX (TRANSLATION_CMAP_SET_SIZE / 2)
+static const UINT8 *translation_colormap_set[TRANSLATION_CMAP_SET_SIZE];
+static size_t translation_colormap_set_count = 0;
+static boolean translation_colormap_set_overflow = false;
+
+static size_t R_TranslationColormapHash(const UINT8 *colormap)
+{
+	uint64_t h = (uint64_t)(uintptr_t)colormap;
+	h ^= h >> 30;
+	h *= 0xbf58476d1ce4e5b9ULL;
+	h ^= h >> 27;
+	h *= 0x94d049bb133111ebULL;
+	h ^= h >> 31;
+	return (size_t)h & TRANSLATION_CMAP_SET_MASK;
+}
+
+// [ZE]: Exact pointer equality resolves collisions; empty slots end probes, and no individual entry is deleted.
+static void R_TranslationColormapSetInsert(const UINT8 *colormap)
+{
+	size_t idx;
+
+	if (!colormap || translation_colormap_set_overflow)
+		return;
+	if (translation_colormap_set_count >= TRANSLATION_CMAP_SET_MAX)
+	{
+		translation_colormap_set_overflow = true;
+		return;
+	}
+
+	idx = R_TranslationColormapHash(colormap);
+	while (translation_colormap_set[idx])
+	{
+		if (translation_colormap_set[idx] == colormap)
+			return;
+		idx = (idx + 1) & TRANSLATION_CMAP_SET_MASK;
+	}
+	translation_colormap_set[idx] = colormap;
+	translation_colormap_set_count++;
+}
+
+// [ZE]: Discard membership together with the owning cache, including overflow mode; avoid clearing an unused table.
+static void R_TranslationColormapSetClear(void)
+{
+	if (translation_colormap_set_count > 0 || translation_colormap_set_overflow)
+		memset(translation_colormap_set, 0, sizeof(translation_colormap_set));
+	translation_colormap_set_count = 0;
+	translation_colormap_set_overflow = false;
+}
+
 // [ZE]: The current generation if colormap is in the translation colormap cache, or 0 if it is not.
 UINT32 R_TranslationColormapGeneration(const UINT8 *colormap)
 {
-	INT32 i, color;
+	// [ZE]: NULL denotes an empty cache slot, never a cached colormap.
+	if (!colormap)
+		return 0;
 
+	// [ZE]: A half-full set always has an empty slot; probes preserve membership under hash collisions.
+	if (!translation_colormap_set_overflow)
+	{
+		size_t idx = R_TranslationColormapHash(colormap);
+		while (translation_colormap_set[idx])
+		{
+			if (translation_colormap_set[idx] == colormap)
+				return r_translation_colormap_generation;
+			idx = (idx + 1) & TRANSLATION_CMAP_SET_MASK;
+		}
+		return 0;
+	}
+
+	// [ZE]: Above the set's entry limit, use the complete original scan until the cache is flushed.
+	INT32 i, color;
 	for (i = 0; i < (INT32)(sizeof(translationtablecache) / sizeof(translationtablecache[0])); i++)
 		if (translationtablecache[i])
 			for (color = 0; color < MAXSKINCOLORS; color++)
@@ -420,8 +492,12 @@ UINT8* R_GetTranslationColormap(INT32 skinnum, skincolornum_t color, UINT8 flags
 		K_GenerateKartColormap(ret, skinnum, color); //R_GenerateTranslationColormap(ret, skinnum, color); // SRB2kart
 
 		// Cache the colormap if desired
+		// [ZE]: Keep pointer membership in step with the cache's only colormap-pointer assignment.
 		if (flags & GTC_CACHE)
-			translationtablecache[skintableindex][color] = ret;
+		{
+			translationtablecache[skintableindex][color] = ret; // [ZE]: Index this pointer immediately below.
+			R_TranslationColormapSetInsert(ret);
+		}
 	}
 
 	return ret;
@@ -444,6 +520,7 @@ void R_FlushTranslationColormapCache(void)
 	for (i = 0; i < (INT32)(sizeof(translationtablecache) / sizeof(translationtablecache[0])); i++)
 		if (translationtablecache[i])
 			memset(translationtablecache[i], 0, MAXSKINCOLORS * sizeof(UINT8**));
+	R_TranslationColormapSetClear(); // [ZE]: Clear membership before freed addresses can name other data.
 }
 
 UINT16 R_GetColorByName(const char *name)

@@ -6,6 +6,7 @@
 #include <array>
 #include <cassert>
 #include <cstdio>
+#include <stdint.h>
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -34,16 +35,21 @@ static std::set<void *> live;
 static unsigned freed;
 static void *zoneAlloc(size_t size) { void *p = std::calloc(1, size); CHECK(p); live.insert(p); return p; }
 static void zoneFree(void *p) { if (!p) return; CHECK(live.erase(p) == 1); ++freed; std::free(p); }
-// Translation colormaps are PU_LEVEL: 16 slots that the level's end frees, and the next allocation takes the first
-// free slot, so a colormap made after a flush often has the address of one made before it.
-static std::array<std::array<UINT8, 256>, 16> slots;
-static std::array<bool, 16> slotUsed{};
+// Translation colormaps are PU_LEVEL: stable slots that can be reused after a level ends. The larger pool lets
+// the hash test select colliding addresses and exceed the set's 2048-entry limit through the real cache allocator.
+static std::array<std::array<UINT8, 256>, 65536> slots;
+static std::array<bool, slots.size()> slotUsed{};
+static size_t forcedSlot = slots.size();
 static UINT8 *slotAlloc() {
+    if (forcedSlot != slots.size()) {
+        const size_t i = forcedSlot; forcedSlot = slots.size();
+        CHECK(!slotUsed[i]); slotUsed[i] = true; return slots[i].data();
+    }
     for (size_t i = 0; i < slots.size(); ++i) if (!slotUsed[i]) { slotUsed[i] = true; return slots[i].data(); }
     CHECK(false);
     return nullptr;
 }
-static void freeLevel() { slotUsed.fill(false); }
+static void freeLevel() { slotUsed.fill(false); forcedSlot = slots.size(); }
 static void *tableAlloc(size_t size, INT32 tag) {
     if (tag == PU_LEVEL) return slotAlloc();
     return zoneAlloc(size);
@@ -195,7 +201,119 @@ static void freeAll(Subject &s) {
 static UINT8 *cached(INT32 skin, unsigned color) { return R_GetTranslationColormap(skin, static_cast<skincolornum_t>(color), GTC_CACHE); }
 static void modifyColor(unsigned color, bool changeBytes) { skincolor_modified[color] = true; if (changeBytes) ++ramp[color]; }
 
+// Independent membership reference: only non-NULL pointers in the owning cache have a generation.
+static UINT32 linearGeneration(const UINT8 *colormap) {
+    if (!colormap) return 0;
+    for (const auto *row : translationtablecache)
+        if (row) for (unsigned color = 0; color < MAXSKINCOLORS; ++color)
+            if (row[color] == colormap) return r_translation_colormap_generation;
+    return 0;
+}
+static void checkGeneration(const UINT8 *colormap) {
+    CHECK(R_TranslationColormapGeneration(colormap) == linearGeneration(colormap));
+}
+
+static void testTranslationGenerations() {
+    std::puts("translation generation membership, rebuilds, and reused addresses");
+    UINT8 scratch[256]{};
+    checkGeneration(nullptr);
+    checkGeneration(scratch);
+    UINT8 *first = cached(TC_DEFAULT, 5);
+    checkGeneration(first);
+    checkGeneration(nullptr); // allocated rows have many empty NULL slots
+    UINT8 *uncached = R_GetTranslationColormap(TC_DEFAULT, static_cast<skincolornum_t>(5), 0);
+    checkGeneration(uncached);
+    CHECK(R_TranslationColormapGeneration(uncached) == 0);
+    zoneFree(uncached);
+    const UINT32 before = r_translation_colormap_generation;
+    modifyColor(5, true);
+    CHECK(cached(TC_DEFAULT, 5) == first);
+    CHECK(r_translation_colormap_generation != before);
+    checkGeneration(first);
+    checkGeneration(scratch);
+    R_FlushTranslationColormapCache();
+    checkGeneration(first);
+    CHECK(R_TranslationColormapGeneration(first) == 0);
+    checkGeneration(nullptr);
+    freeLevel();
+    UINT8 *reused = slotAlloc(); // same address, now storage not owned by the translation cache
+    CHECK(reused == first);
+    std::memset(reused, 0x5a, 256);
+    checkGeneration(reused);
+    CHECK(R_TranslationColormapGeneration(reused) == 0);
+    freeLevel();
+    CHECK(cached(TC_DEFAULT, 5) == reused);
+    checkGeneration(reused);
+    CHECK(R_TranslationColormapGeneration(reused) == r_translation_colormap_generation);
+    R_FlushTranslationColormapCache(); freeLevel();
+
+    std::puts("translation generation collision chain");
+    std::vector<std::vector<size_t>> byHash(TRANSLATION_CMAP_SET_SIZE);
+    for (size_t i = 0; i < slots.size(); ++i) byHash[R_TranslationColormapHash(slots[i].data())].push_back(i);
+    const auto same = std::max_element(byHash.begin(), byHash.end(), [](const auto &a, const auto &b) {
+        return a.size() < b.size();
+    });
+    CHECK(same->size() >= 16); // 65536 candidate addresses in 4096 buckets guarantee this
+    std::vector<UINT8 *> colliding;
+    for (unsigned i = 0; i < 15; ++i) {
+        forcedSlot = (*same)[i];
+        UINT8 *map = cached(0, i);
+        CHECK(map == slots[(*same)[i]].data());
+        colliding.push_back(map);
+        checkGeneration(map);
+    }
+    for (const UINT8 *map : colliding) checkGeneration(map);
+    // This pointer hashes to the same initial slot but was never inserted: probe all the way to an empty slot.
+    checkGeneration(slots[(*same)[15]].data());
+    CHECK(R_TranslationColormapGeneration(slots[(*same)[15]].data()) == 0);
+    const size_t count = translation_colormap_set_count;
+    R_TranslationColormapSetInsert(colliding.front());
+    R_TranslationColormapSetInsert(nullptr);
+    CHECK(translation_colormap_set_count == count && !translation_colormap_set_overflow);
+    R_FlushTranslationColormapCache();
+    for (const UINT8 *map : colliding) checkGeneration(map);
+    freeLevel();
+
+    std::puts("translation generation overflow fallback and recovery");
+    constexpr size_t Total = TRANSLATION_CMAP_SET_MAX + 17;
+    static_assert(static_cast<size_t>(MAXSKINS) * MAXSKINCOLORS > Total, "enough distinct cache keys for overflow");
+    std::vector<UINT8 *> many;
+    for (size_t i = 0; i < Total; ++i) {
+        UINT8 *map = cached(static_cast<INT32>(i / MAXSKINCOLORS), static_cast<unsigned>(i % MAXSKINCOLORS));
+        many.push_back(map);
+        checkGeneration(map);
+        if (many.size() == TRANSLATION_CMAP_SET_MAX) {
+            CHECK(!translation_colormap_set_overflow && translation_colormap_set_count == TRANSLATION_CMAP_SET_MAX);
+            for (const UINT8 *hit : many) checkGeneration(hit);
+            checkGeneration(scratch);
+            checkGeneration(nullptr);
+        }
+    }
+    CHECK(translation_colormap_set_overflow);
+    for (const UINT8 *map : many) checkGeneration(map);
+    checkGeneration(nullptr); // the fallback must never match empty slots, either
+    checkGeneration(scratch);
+    uncached = R_GetTranslationColormap(0, static_cast<skincolornum_t>(0), 0);
+    checkGeneration(uncached);
+    zoneFree(uncached);
+    modifyColor(0, true);
+    CHECK(cached(0, 0) == many[0]);
+    for (const UINT8 *map : many) checkGeneration(map);
+    R_FlushTranslationColormapCache();
+    for (const UINT8 *map : many) checkGeneration(map);
+    CHECK(!translation_colormap_set_overflow && translation_colormap_set_count == 0);
+    freeLevel();
+    UINT8 *recovery = cached(0, 0);
+    CHECK(recovery == many[0]);
+    checkGeneration(recovery);
+    checkGeneration(many[1]);
+    checkGeneration(nullptr);
+    CHECK(!translation_colormap_set_overflow && translation_colormap_set_count == 1);
+    R_FlushTranslationColormapCache(); freeLevel();
+}
+
 int main() {
+    testTranslationGenerations();
     hwdriver.pfnSetTexture = upload;
     hwdriver.pfnUpdateTexture = update;
     hwdriver.pfnDeleteTexture = deleteTexture;

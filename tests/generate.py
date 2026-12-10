@@ -1655,6 +1655,13 @@ def generate(engine, output):
             "= patch->hardware;", "= (GLPatch_t *)patch->hardware;")])
     mapped_stamp = "grMipmap->colormap->generation = HWR_ColormapGeneration(colormap, immutable);"
     colormap_mutations = {
+        "cmap_set_not_inserted": (colormap_draw, "\t\t\tR_TranslationColormapSetInsert(ret);\n", ""),
+        "cmap_set_not_cleared": (colormap_draw,
+            "\tR_TranslationColormapSetClear(); // [ZE]: Clear membership before freed addresses can name other data.\n", ""),
+        "cmap_set_no_overflow_fallback": (colormap_draw,
+            "\t// [ZE]: Above the set's entry limit, use the complete original scan until the cache is flushed.\n",
+            "\tif (translation_colormap_set_overflow)\n\t\treturn 0;\n"),
+        "cmap_set_null_matches": (colormap_draw, "\tif (!colormap)\n\t\treturn 0;\n", ""),
         "no_bump_on_rebuild": (colormap_draw,
             "\t\t\tR_ChangedTranslationColormaps(); // [ZE]: before the bytes change, see r_translation_colormap_generation\n", ""),
         "no_bump_on_flush": (colormap_draw,
