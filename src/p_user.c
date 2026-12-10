@@ -72,6 +72,7 @@
 #include "k_credits.h"
 #include "k_hud.h" // K_AddMessage
 #include "m_easing.h"
+#include "m_bench.h" // [ZE]: Let the camera follow the local kart during benchmark bot races.
 #include "acs/interface.h"
 #include "byteptr.h"
 
@@ -3262,7 +3263,7 @@ void P_ResetCamera(player_t *player, camera_t *thiscam)
 void P_FirstPersonFollowKart(player_t *player, camera_t *thiscam)
 {
 	if (player->mo && !demo.playback && !thiscam->chase
-		&& !player->bot && K_PlayerUsesBotMovement(player))
+		&& (!player->bot || M_BenchIsActive()) && K_PlayerUsesBotMovement(player))
 		P_ForceLocalAngle(player, player->mo->angle);
 }
 
@@ -3486,7 +3487,8 @@ boolean P_MoveChaseCamera(player_t *player, camera_t *thiscam, boolean resetcall
 		// Players-turned-bots outside of end of race contexts (Lua)
 		// don't update their local camera angle, so it should be updated
 		// somewhere - I choose here because it makes the most sense.
-		if (K_PlayerUsesBotMovement(player) && !player->bot)
+		// [ZE]: Also update localangle for the local player's bot-driven kart during benchmark bot races.
+		if (K_PlayerUsesBotMovement(player) && (!player->bot || M_BenchIsActive()))
 			P_ForceLocalAngle(player, mo->angle);
 
 		focusangle = localangle[num];

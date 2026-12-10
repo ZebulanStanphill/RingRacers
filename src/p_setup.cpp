@@ -8521,7 +8521,8 @@ static void P_InitGametype(void)
 
 	// Start recording replay in multiplayer with a temp filename
 	//@TODO I'd like to fix dedis crashing when recording replays for the future too...
-	if (gamestate == GS_LEVEL && !demo.playback && multiplayer && !dedicated)
+	// [ZE]: Don't auto-record throwaway replays during benchmark bot races (also avoids orphaning demobuf when a replay step follows).
+	if (gamestate == GS_LEVEL && !demo.playback && multiplayer && !dedicated && !M_BenchIsActive())
 	{
 		char buf[MAX_WADPATH];
 		char ver[128];

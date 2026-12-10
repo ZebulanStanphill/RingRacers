@@ -524,14 +524,21 @@ void StartNextStep()
 		{
 			StartBotRace(step, mapnum);
 		}
-		else if (step.playback == bench::Playback::Timedemo)
-		{
-			// Turns V-Sync off, and draws every tic once without waiting
-			G_TimeDemo(step.replay.c_str());
-		}
 		else
 		{
-			G_DeferedPlayDemo(step.replay.c_str());
+			if (demo.recording)
+			{
+				G_ResetDemoRecording();
+			}
+			if (step.playback == bench::Playback::Timedemo)
+			{
+				// Turns V-Sync off, and draws every tic once without waiting
+				G_TimeDemo(step.replay.c_str());
+			}
+			else
+			{
+				G_DeferedPlayDemo(step.replay.c_str());
+			}
 		}
 		return;
 	}
@@ -561,6 +568,10 @@ void StopReplay()
 void LeaveRace()
 {
 	g_run.transitioning = true;
+	if (demo.recording)
+	{
+		G_ResetDemoRecording();
+	}
 	D_StartTitle();
 	g_run.transitioning = false;
 }

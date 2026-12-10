@@ -29,7 +29,7 @@ The default maps are `RR_JOYPOLIS` (many objects, a lot of logic) and `RR_METROP
 
 ## Replays
 
-Put `.lmp` replays in `bench/` in the game folder (the folder with `ringconfig.cfg`; `E:\ringracers\` on Xbox).
+Put `.lmp` replays in `bench/` in the game folder (the folder with `ringconfig.cfg`; `E:\ringracers\ringracers\` on Xbox).
 `bench` runs every `.lmp` file there by name, ignoring case. A replay that needs add-ons is played with them added,
 as `playdemo -addfiles` does, and one that can't be played (missing, corrupt, from an incompatible version) is
 skipped with a warning, and the run goes on. Staff ghosts, which are inside `staffghosts.pk3`, can be extracted

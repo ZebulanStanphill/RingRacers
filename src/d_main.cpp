@@ -1693,14 +1693,13 @@ void D_SRB2Loop(void)
 		finishprecise = I_GetPreciseTime();
 		deltasecs = (double)((INT64)(finishprecise - enterprecise)) / I_GetPrecisePrecision();
 		deltatics = deltasecs * NEWTICRATE;
+		// [ZE]: Add this loop to the benchmark before PS_UWPAddLoop zeroes ps_rendercalltime.
+		if (M_BenchIsActive())
+			M_BenchAddFrame(displayed);
 // [UWP]: Add this loop's work time to the performance summary.
-
 #ifdef _UWP
 		PS_UWPAddLoop(worktime, displayed);
 #endif
-		// [ZE]: Add this loop to the replay benchmark, when one is running.
-		if (M_BenchIsActive())
-			M_BenchAddFrame(displayed);
 	}
 }
 
