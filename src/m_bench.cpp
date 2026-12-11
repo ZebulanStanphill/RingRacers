@@ -106,6 +106,17 @@ std::string HomePath(const std::string& relative)
 	return std::string(srb2home) + PATHSEP + relative;
 }
 
+// Start each run without results or a profile left over from an earlier run.
+void ClearBenchFile(const std::string& path)
+{
+	std::error_code ec;
+	fs::remove(fs::path(path), ec);
+	if (ec && FIL_FileExists(path.c_str()))
+	{
+		CONS_Alert(CONS_WARNING, "BENCH: could not clear %s: %s\n", path.c_str(), ec.message().c_str());
+	}
+}
+
 std::string Now()
 {
 	char buffer[32];
@@ -698,6 +709,13 @@ void Start(const bench::Request& request)
 		return;
 	}
 	g_run.active = true;
+
+	ClearBenchFile(HomePath("bench-results.csv"));
+	ClearBenchFile(HomePath("bench-results.txt"));
+#ifdef _UWP
+	// [UWP]: Clear the sampler's last benchmark profile before the new run starts.
+	ClearBenchFile(HomePath("bench-profile.txt"));
+#endif
 
 	CONS_Printf("Benchmark: %u steps, %s, saving to '%s' and '%s'\n", static_cast<unsigned>(g_run.steps.size()),
 		bench::PlaybackName(request.playback), HomePath("bench-results.csv").c_str(), HomePath("bench-results.txt").c_str());

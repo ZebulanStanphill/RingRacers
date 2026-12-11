@@ -8,6 +8,7 @@ Game logic results are unchanged. Optimizations do the same work in less time, p
 
 ## Platform and build
 
+- **Fresh benchmark output** *(untested on Xbox)*. On every platform, each benchmark clears the previous CSV and table when it starts, and on Xbox also clears its previous sampling profile. Completed steps still append to the current run, and a stopped or failed run cannot leave old output looking current.
 - **Benchmark defaults** *(untested on Xbox)*. On every platform, `bench` and the Extras menu run only replays when `bench/` has any, falling back to the two built-in bot races otherwise. `bench all` explicitly runs both, and bare `tics=` or `seed=` options select bot races.
 
 - **UWP library and launcher.** `SRB2_CONFIG_UWP` and the `ninja-x64_windows_uwp_vcpkg-release` preset build a static game library without a Git revision suffix in its executable name. The launcher starts it through `SDL_WinRTRunApp`, caches the CoreWindow on the UI thread, and reports the process memory budget; the launcher builds on [worleydl's port](https://github.com/worleydl/ringracers-uwp), rebased onto v2.4.

@@ -72,14 +72,16 @@ run; they can't reach a race or a replay, but the menu and the console would sto
 
 In the game folder:
 
-- `bench-results.csv`: a row for each step finished, added to the end of the file (it gets a header line if it is new).
-  A file with another header line (a build with other columns) is left alone, and the run says so.
-- `bench-results.txt`: the table of the last run, replaced each run.
+- `bench-results.csv`: a fresh file for each run, with a header and one appended row for each step finished.
+- `bench-results.txt`: the table of the last run. The previous table is removed when a run starts.
 - `latest-log.txt`: a `BENCH:` line for each step with the numbers and the checksum, plus what happened (skipped steps,
   stops).
 - On Xbox, `bench-profile.txt`: the sampling profile of the whole run, in the format of `uwp-profile.txt` (see
   `uwp/tools/profile-report.py`), with samples while a level played only. VibeRant D3D's 3D view is split into
   "3D view (models on)" and "3D view (models off)".
+
+Each run also removes the previous `bench-profile.txt` on Xbox before it starts, so an interrupted run leaves no
+stale results or profile from an earlier run.
 
 A step is measured from when its level is ready (after the loading and the wipe) to when its replay ends or its race
 has run its tics. The columns of the CSV:
