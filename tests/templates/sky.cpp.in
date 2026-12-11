@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstring>
 #include <initializer_list>
+#include <vector>
 using INT32=int32_t;
 using fixed_t=int32_t;
 using boolean=bool;
@@ -25,12 +26,90 @@ void R_SetSkyScale() {}
 texture_t texture={512,224,TEXTURETYPE_SINGLEPATCH,nullptr};
 texture_t *textures[]={&texture};
 INT32 skytexture=0,skytexturemid,skytextureoffset;
-struct gl_sky_t { int width,height,rows,columns; };
+struct gl_sky_t { int width,height,rows,columns; void *data=nullptr,*loops=nullptr; boolean rebuild=false; };
 struct gl_skyvertex_t { float x,y,z,u,v; uint8_t r,g,b,a; };
 @@SETUP@@
 @@OFFSETS@@
 @@VERTEX@@
+@@REUSE@@
+using ReuseCheck=boolean (*)(const gl_sky_t *,const texture_t *,boolean,fixed_t,fixed_t,fixed_t,fixed_t);
+@@REUSE_CONTROLS@@
+static bool CheckReuse(ReuseCheck canReuse) {
+    int token=0;
+    const gl_sky_t base={512,224,4,64,&token,&token,false};
+    const texture_t tex={512,224,TEXTURETYPE_SINGLEPATCH,nullptr};
+    auto check=[&](const gl_sky_t &sky,const texture_t &t,bool valid=true,int off=8,int mid=9) {
+        return canReuse(&sky,&t,valid,8,9,off,mid);
+    };
+    if(!check(base,tex)) return false;
+    for(int field=0;field<7;++field) {
+        gl_sky_t changed=base;
+        if(field==0) changed.data=nullptr;
+        if(field==1) changed.loops=nullptr;
+        if(field==2) changed.rebuild=true;
+        if(field==3) changed.rows=3;
+        if(field==4) changed.columns=63;
+        if(field==5) ++changed.width;
+        if(field==6) ++changed.height;
+        if(check(changed,tex)) return false;
+    }
+    texture_t changed=tex;
+    ++changed.width;
+    if(check(base,changed)) return false;
+    changed=tex; ++changed.height;
+    if(check(base,changed)) return false;
+    return !check(base,tex,false) && !check(base,tex,true,7,9) && !check(base,tex,true,8,10);
+}
+static std::vector<gl_skyvertex_t> BuildFullDome(int width,int height,fixed_t offset,fixed_t mid) {
+    gl_sky_t sky={width,height,4,64};
+    skytextureoffset=offset;
+    skytexturemid=mid;
+    const size_t count=(size_t)(2*sky.rows*(sky.columns*2+2)+sky.columns*2);
+    std::vector<gl_skyvertex_t> out(count);
+    std::memset(out.data(),0,count*sizeof(gl_skyvertex_t));
+    gl_skyvertex_t *vertex_p=out.data();
+    for(signed char yflip=0;yflip<2;++yflip) {
+        for(int c=0;c<sky.columns;++c) {
+            HWR_SkyDomeVertex(&sky,vertex_p,1,c,yflip,0.0f,true);
+            vertex_p->r=vertex_p->g=vertex_p->b=vertex_p->a=255;
+            ++vertex_p;
+        }
+        const float delta=(yflip ? 5.0f : -5.0f)/128.0f;
+        for(int r=0;r<sky.rows;++r) {
+            for(int c=0;c<=sky.columns;++c) {
+                HWR_SkyDomeVertex(&sky,vertex_p++,r+(yflip ? 1 : 0),c,yflip,delta,false);
+                HWR_SkyDomeVertex(&sky,vertex_p++,r+(yflip ? 0 : 1),c,yflip,delta,false);
+            }
+        }
+    }
+    assert((size_t)(vertex_p-out.data())==count);
+    return out;
+}
 int main() {
+    assert(CheckReuse(HWR_CanReuseSkyDome));
+    for(ReuseCheck control:reuseControls) assert(!CheckReuse(control));
+    // Two distinct textures with matching dimensions and offsets build byte-identical dome vertex buffers.
+    {
+        int token=0;
+        const texture_t frameA={512,224,TEXTURETYPE_SINGLEPATCH,nullptr};
+        const texture_t frameB={512,224,TEXTURETYPE_SINGLEPATCH,nullptr};
+        const gl_sky_t domeA={frameA.width,frameA.height,4,64,&token,&token,false};
+        const fixed_t off=-16*FRACUNIT,mid=128*FRACUNIT;
+        assert(HWR_CanReuseSkyDome(&domeA,&frameB,true,off,mid,off,mid));
+        auto vertsA=BuildFullDome(frameA.width,frameA.height,off,mid);
+        auto vertsB=BuildFullDome(frameB.width,frameB.height,off,mid);
+        assert(vertsA.size()==vertsB.size());
+        assert(std::memcmp(vertsA.data(),vertsB.data(),vertsA.size()*sizeof(gl_skyvertex_t))==0);
+        // Changing any guarded input changes the dome geometry and fails reuse.
+        auto diffWidth=BuildFullDome(256,224,off,mid);
+        auto diffHeight=BuildFullDome(512,256,off,mid);
+        auto diffOffset=BuildFullDome(512,224,off+FRACUNIT,mid);
+        auto diffMid=BuildFullDome(512,224,off,mid+FRACUNIT);
+        assert(std::memcmp(vertsA.data(),diffWidth.data(),vertsA.size()*sizeof(gl_skyvertex_t))!=0);
+        assert(std::memcmp(vertsA.data(),diffHeight.data(),vertsA.size()*sizeof(gl_skyvertex_t))!=0);
+        assert(std::memcmp(vertsA.data(),diffOffset.data(),vertsA.size()*sizeof(gl_skyvertex_t))!=0);
+        assert(std::memcmp(vertsA.data(),diffMid.data(),vertsA.size()*sizeof(gl_skyvertex_t))!=0);
+    }
     texpatch_t origin={0,0};texture.patches=&origin;
     gl_sky_t sky={512,224,4,64};
     int cases=0;
@@ -69,5 +148,5 @@ int main() {
         assert(v.r==0xff && v.g==0xff && v.b==0xff && v.a==0xff);
         ++caps;
     }
-    printf("%d sky vertices honor Software patch offsets; Water Palace horizon row 128 passed; %d cap vertices have texture coordinates\n",cases,caps);
+    printf("Sky reuse guards and ten negative controls passed; %d sky vertices honor Software patch offsets; Water Palace horizon row 128 passed; %d cap vertices have texture coordinates\n",cases,caps);
 }

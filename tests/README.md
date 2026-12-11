@@ -2243,6 +2243,12 @@ in `generate.py`, and register its executable in `CMakeLists.txt`. Register extr
   when the Xbox chase camera dipped below sky floors. This test checks claim
   submission, not rendered pixels or Xbox output.
 
+- **Sky dome reuse:** `sky_offsets` also extracts `HWR_CanReuseSkyDome`, accepts identical dimensions and offsets,
+  and rejects missing vertices or loops, a pending rebuild, different rows or columns, different dimensions, invalid
+  saved offsets, and changed horizontal or vertical offsets. Ten copies each omit one guard, and each must fail
+  the same predicate checks. It also builds the full 1,168-vertex dome buffer across both hemispheres (caps and
+  strips) to verify byte-identical vertices for matching dimensions and offsets and distinct buffers when any
+  guarded input changes. Texture-only changes retain the already uploaded geometry in both hardware backends.
 - **Sky patch offsets:** Software's production `R_SetupSkyDraw` supplies the reference horizon and column offsets. Check the hardware offset helper and dome vertices for both hemispheres, signed offsets and odd/even texture heights; include Water Palace's actual `WPZSKY1` header (512×224, left 0, top 16), whose horizon is row 128. These tests verify alignment. They do not verify background visibility through water.
 
 - **Untextured step flat bleeding:** `flat_bleed` runs the production VibeRant decision,

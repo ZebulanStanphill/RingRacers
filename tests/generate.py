@@ -1944,10 +1944,24 @@ def generate(engine, output):
     }, output / "water_visibility.cpp")
 
 
+    reuse = hardware.function("HWR_CanReuseSkyDome")
+    reuse_checks = ["sky->data != NULL", "sky->loops != NULL", "!sky->rebuild", "sky->rows == 4",
+                    "sky->columns == 64", "sky->width == texture->width", "sky->height == texture->height",
+                    "offsets_valid &&", "built_offset == cur_offset", "built_mid == cur_mid"]
+    reuse_controls = []
+    for index, check in enumerate(reuse_checks):
+        if reuse.count(check) != 1:
+            raise ValueError("Could not inject a sky reuse negative control")
+        reuse_controls.append(reuse.replace("HWR_CanReuseSkyDome(", f"SkyReuseControl{index}(")
+                              .replace(check, "true &&" if check.endswith("&&") else "true")
+                              .replace("{\n", "{\n    (void)texture; (void)offsets_valid; (void)built_offset; (void)built_mid; (void)cur_offset; (void)cur_mid;\n", 1))
     render(templates / "sky.cpp.in", {
         "SETUP": Source(engine / "src/r_sky.c").function("R_SetupSkyDraw"),
         "OFFSETS": hardware.function("HWR_ApplySkyTextureOffsets"),
         "VERTEX": hardware.function("HWR_SkyDomeVertex"),
+        "REUSE": reuse,
+        "REUSE_CONTROLS": "\n".join(reuse_controls) + "\nstatic const ReuseCheck reuseControls[]={"
+            + ",".join(f"SkyReuseControl{i}" for i in range(len(reuse_controls))) + "};",
     }, output / "sky.cpp")
 
     bsp = Source(engine / "src/r_bsp.cpp")

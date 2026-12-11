@@ -7916,6 +7916,19 @@ static void HWR_ProjectBoundingBox(mobj_t *thing)
 // ==========================================================================
 
 static gl_sky_t gl_sky;
+// [ZE]: Inputs baked into the current dome's texture coordinates.
+static fixed_t gl_sky_offset = 0, gl_sky_mid = 0;
+static boolean gl_sky_offsets_valid = false;
+
+// [ZE]: A texture-only animation frame can reuse every vertex and the uploaded geometry.
+static boolean HWR_CanReuseSkyDome(const gl_sky_t *sky, const texture_t *texture,
+	boolean offsets_valid, fixed_t built_offset, fixed_t built_mid, fixed_t cur_offset, fixed_t cur_mid)
+{
+	return sky->data != NULL && sky->loops != NULL && !sky->rebuild
+		&& sky->rows == 4 && sky->columns == 64
+		&& sky->width == texture->width && sky->height == texture->height
+		&& offsets_valid && built_offset == cur_offset && built_mid == cur_mid;
+}
 
 // [ZE]: Convert sky patch header offsets to normalized texture coordinates so hardware follows the original alignment.
 // Software's R_SetupSkyDraw includes a single patch's header offsets.
@@ -7982,6 +7995,8 @@ static void HWR_SkyDomeVertex(gl_sky_t *sky, gl_skyvertex_t *vbo, int r, int c, 
 void HWR_ClearSkyDome(void)
 {
 	gl_sky_t *sky = &gl_sky;
+	// [ZE]: Clearing invalidates the texture-coordinate inputs with the geometry.
+	gl_sky_offsets_valid = false;
 
 	if (sky->loops)
 		free(sky->loops);
@@ -8075,6 +8090,11 @@ void HWR_BuildSkyDome(void)
 			}
 		}
 	}
+
+	// [ZE]: Record offsets only after all vertices have been built.
+	gl_sky_offset = skytextureoffset;
+	gl_sky_mid = skytexturemid;
+	gl_sky_offsets_valid = true;
 }
 
 static void HWR_DrawSkyBackground(player_t *player)
@@ -8116,8 +8136,15 @@ static void HWR_DrawSkyBackground(player_t *player)
 
 		if (gl_sky.texture != texturetranslation[skytexture])
 		{
-			HWR_ClearSkyDome();
-			HWR_BuildSkyDome();
+			// [ZE]: The new texture is already bound; identical geometry needs no allocation or driver upload.
+			if (HWR_CanReuseSkyDome(&gl_sky, textures[texturetranslation[skytexture]],
+				gl_sky_offsets_valid, gl_sky_offset, gl_sky_mid, skytextureoffset, skytexturemid))
+				gl_sky.texture = texturetranslation[skytexture];
+			else
+			{
+				HWR_ClearSkyDome();
+				HWR_BuildSkyDome();
+			}
 		}
 
 		HWD.pfnSetShader(SHADER_SKY); // sky shader
