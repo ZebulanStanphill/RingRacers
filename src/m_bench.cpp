@@ -106,6 +106,13 @@ struct Run
 	std::string date;
 } g_run;
 
+#ifdef _UWP
+// [UWP]: One-shot auto-benchmark request staged from <LocalState>\autobench.txt before entering the main loop.
+bool g_autoStartPending = false;
+bool g_autoStartFailedQuit = false;
+bench::Request g_autoStartRequest;
+#endif
+
 std::string HomePath(const std::string& relative)
 {
 	return std::string(srb2home) + PATHSEP + relative;
@@ -594,6 +601,10 @@ void StartNextStep()
 	FinishRun(false);
 	if (quit)
 	{
+#ifdef _UWP
+		// [UWP]: Wait for the sampler thread to finish writing bench-profile.txt before exiting.
+		I_UWPBenchProfileWait(5000);
+#endif
 		COM_ImmedExecute("quit");
 	}
 	else
@@ -679,7 +690,7 @@ bool CanStart()
 	return true;
 }
 
-void Start(const bench::Request& request)
+bool Start(const bench::Request& request)
 {
 	std::vector<std::string> replays;
 
@@ -695,7 +706,7 @@ void Start(const bench::Request& request)
 			if (replays.empty() && request.suite == bench::Suite::Replays)
 			{
 				CONS_Alert(CONS_ERROR, "No replays (.lmp files) in %s\n", HomePath(kFolder).c_str());
-				return;
+				return false;
 			}
 		}
 		else
@@ -705,7 +716,7 @@ void Start(const bench::Request& request)
 			if (replay.empty())
 			{
 				CONS_Alert(CONS_ERROR, "No replay '%s' in %s or its %s folder\n", request.target.c_str(), srb2home, kFolder);
-				return;
+				return false;
 			}
 			replays.push_back(replay);
 		}
@@ -719,7 +730,7 @@ void Start(const bench::Request& request)
 		if (mapnum == 0)
 		{
 			CONS_Alert(CONS_ERROR, "Could not find any map described as '%s'.\n", request.target.c_str());
-			return;
+			return false;
 		}
 	}
 
@@ -741,7 +752,7 @@ void Start(const bench::Request& request)
 	if (g_run.steps.empty())
 	{
 		CONS_Alert(CONS_ERROR, "Nothing to run.\n");
-		return;
+		return false;
 	}
 	g_run.active = true;
 
@@ -769,6 +780,7 @@ void Start(const bench::Request& request)
 	I_UWPBenchProfileStart();
 #endif
 	StartNextStep();
+	return true;
 }
 
 } // namespace
@@ -895,6 +907,29 @@ void M_BenchAddTic(void)
 
 void M_BenchAddFrame(boolean displayed)
 {
+#ifdef _UWP
+	// [UWP]: Fire any one-shot autobench.txt trigger on the first main-loop frame after startup finishes.
+	if (g_autoStartFailedQuit)
+	{
+		g_autoStartFailedQuit = false;
+		COM_ImmedExecute("quit");
+		return;
+	}
+	if (g_autoStartPending)
+	{
+		g_autoStartPending = false;
+		const bench::Request request = g_autoStartRequest;
+		if (!CanStart() || !Start(request))
+		{
+			if (request.quit)
+			{
+				I_OutputMsg("BENCH: autobench.txt could not start, quitting\n");
+				COM_ImmedExecute("quit");
+			}
+		}
+		return;
+	}
+#endif
 	if (!g_run.active)
 	{
 		return;
@@ -1046,6 +1081,50 @@ void M_BenchAbort(void)
 	// A run that is stopped doesn't quit the game, even if it was asked to when it finished
 	FinishRun(true);
 }
+
+#ifdef _UWP
+void M_BenchCheckAutoStart(void)
+{
+	const char* local = I_UWPLocalFolder();
+	if (!local || !*local)
+	{
+		return;
+	}
+
+	const std::string path = std::string(local) + PATHSEP + "autobench.txt";
+	FILE* file = std::fopen(path.c_str(), "rb");
+	if (!file)
+	{
+		return;
+	}
+
+	char buffer[4096];
+	const size_t read = std::fread(buffer, 1, sizeof buffer, file);
+	std::fclose(file);
+
+	// Delete immediately so a crash or failed start can never leave the console in a benchmark boot loop.
+	std::error_code ec;
+	fs::remove(fs::path(path), ec);
+	if (ec)
+	{
+		I_OutputMsg("BENCH: warning: could not remove %s: %s\n", path.c_str(), ec.message().c_str());
+	}
+
+	const std::string content(buffer, read);
+	bench::Request request;
+	const std::string error = bench::ParseAutoBench(content, request);
+	if (!error.empty())
+	{
+		I_OutputMsg("BENCH: autobench.txt: %s (quitting)\n", error.c_str());
+		g_autoStartFailedQuit = true;
+		return;
+	}
+
+	g_autoStartRequest = request;
+	g_autoStartPending = true;
+	I_OutputMsg("BENCH: autobench.txt queued%s\n", request.quit ? " (will quit when finished)" : " (noquit)");
+}
+#endif
 
 void M_BenchStopCommand(void)
 {

@@ -380,6 +380,106 @@ inline std::string ParseRequest(const std::vector<std::string>& args, Request& r
 	return "";
 }
 
+// Parses the contents of a one-shot autobench.txt trigger file into a benchmark Request.
+// Ignores an optional UTF-8 BOM, blank lines, and lines starting with '#'; splits the first active line on ASCII
+// whitespace, drops an optional leading "bench" keyword, and sets request.quit = true unless "noquit" is present.
+inline std::string ParseAutoBench(const std::string& content, Request& request)
+{
+	request = Request();
+
+	size_t pos = 0;
+	if (content.size() >= 3
+		&& static_cast<unsigned char>(content[0]) == 0xEF
+		&& static_cast<unsigned char>(content[1]) == 0xBB
+		&& static_cast<unsigned char>(content[2]) == 0xBF)
+	{
+		pos = 3;
+	}
+
+	auto isSpace = [](char c) -> bool
+	{
+		return c == ' ' || c == '\t' || c == '\r' || c == '\v' || c == '\f';
+	};
+
+	std::string activeLine;
+	while (pos < content.size())
+	{
+		const size_t nl = content.find('\n', pos);
+		const size_t end = nl == std::string::npos ? content.size() : nl;
+		size_t start = pos;
+		while (start < end && isSpace(content[start]))
+		{
+			start++;
+		}
+		size_t stop = end;
+		while (stop > start && isSpace(content[stop - 1]))
+		{
+			stop--;
+		}
+		if (start < stop && content[start] != '#')
+		{
+			activeLine = content.substr(start, stop - start);
+			break;
+		}
+		if (nl == std::string::npos)
+		{
+			break;
+		}
+		pos = nl + 1;
+	}
+
+	std::vector<std::string> tokens;
+	size_t i = 0;
+	while (i < activeLine.size())
+	{
+		while (i < activeLine.size() && isSpace(activeLine[i]))
+		{
+			i++;
+		}
+		const size_t start = i;
+		while (i < activeLine.size() && !isSpace(activeLine[i]))
+		{
+			i++;
+		}
+		if (i > start)
+		{
+			tokens.push_back(activeLine.substr(start, i - start));
+		}
+	}
+
+	if (!tokens.empty() && Lower(tokens[0]) == "bench")
+	{
+		tokens.erase(tokens.begin());
+	}
+
+	bool stay = false;
+	std::vector<std::string> filtered;
+	filtered.reserve(tokens.size());
+	for (const std::string& token : tokens)
+	{
+		if (Lower(token) == "noquit")
+		{
+			stay = true;
+		}
+		else
+		{
+			filtered.push_back(token);
+		}
+	}
+
+	const std::string error = ParseRequest(filtered, request);
+	if (!error.empty())
+	{
+		return error;
+	}
+	if (stay && request.quit)
+	{
+		return "cannot combine quit and noquit";
+	}
+	request.quit = !stay;
+	return "";
+}
+
 // The steps of a run: the bot races of the request (its map, or the default ones), and then the replays that were
 // found for it, as each part is asked for
 inline std::vector<Step> PlanRun(const Request& request, const std::vector<std::string>& replays, bool canToggleModels)

@@ -2113,6 +2113,10 @@ FUNCNORETURN void ATTRNORETURN I_Quit(void)
 #if defined(_UWP) && defined(SRB2_PGO_GENERATE)
 	I_UWPPgoDump();
 #endif
+// [UWP]: Flush pending profiles and stop the sampler thread before tearing down globals and logs.
+#ifdef _UWP
+	I_UWPStopProfiler();
+#endif
 	I_ShutdownSystem();
 	SDL_Quit();
 	/* if option -noendtxt is set, don't print the text */

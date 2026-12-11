@@ -748,12 +748,72 @@ static void TestTable()
 	}
 }
 
+static void TestAutoBench()
+{
+	// Empty, whitespace-only, or comment-only trigger files run the default suite and quit when finished.
+	for (const std::string& content : {std::string(""), std::string("  \t\r\n  \n"), std::string("# comment\n   # second\r\n")})
+	{
+		Request r;
+		CHECK_EQ(ParseAutoBench(content, r), std::string(""));
+		CHECK(r.suite == Suite::Default);
+		CHECK(r.target.empty());
+		CHECK(r.models == Models::Both);
+		CHECK(r.playback == Playback::Timedemo);
+		CHECK(r.quit);
+	}
+
+	// UTF-8 BOM, leading comments, CRLF, and an optional leading "bench" keyword
+	{
+		Request r;
+		const std::string text = "\xEF\xBB\xBF# header\r\n  BENCH bots RR_JOYPOLIS off tics=500 seed=1234abcd  \r\nignored second line\n";
+		CHECK_EQ(ParseAutoBench(text, r), std::string(""));
+		CHECK(r.suite == Suite::Bots);
+		CHECK_EQ(r.target, std::string("RR_JOYPOLIS"));
+		CHECK(r.models == Models::Off);
+		CHECK(r.playback == Playback::Timedemo);
+		CHECK_EQ(r.ticLimit, static_cast<uint32_t>(500));
+		CHECK_EQ(r.seed, static_cast<uint32_t>(0x1234abcd));
+		CHECK(r.quit);
+	}
+
+	// Explicit quit and -quit both succeed and keep quit=true
+	for (const std::string& text : {std::string("all quit"), std::string("replays -quit")})
+	{
+		Request r;
+		CHECK_EQ(ParseAutoBench(text, r), std::string(""));
+		CHECK(r.quit);
+	}
+
+	// noquit leaves the game open on the title screen after finishing
+	{
+		Request r;
+		CHECK_EQ(ParseAutoBench("bots noquit", r), std::string(""));
+		CHECK(r.suite == Suite::Bots);
+		CHECK(!r.quit);
+	}
+
+	// Combining quit and noquit is rejected
+	{
+		Request r;
+		CHECK(!ParseAutoBench("bots quit noquit", r).empty());
+	}
+
+	// Invalid bench arguments still fail with an error
+	{
+		Request r;
+		CHECK(!ParseAutoBench("bots tics=0", r).empty());
+		CHECK(!ParseAutoBench("replays tics=100", r).empty());
+		CHECK(!ParseAutoBench("--bogus", r).empty());
+	}
+}
+
 int main()
 {
 	TestReplayDiscovery();
 	TestStepPlanning();
 	TestBotPlanning();
 	TestRequest();
+	TestAutoBench();
 	TestChecksum();
 	TestConfirmText();
 	TestMetrics();

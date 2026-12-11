@@ -25,6 +25,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -596,9 +597,15 @@ void SampleDriverThread(const Sampler &sampler, Profile &profile, Profile *bench
 // the sampler thread touches the profile itself; these are how the benchmark talks to that thread. The mutex is held
 // for a few assignments, and never while the main thread is suspended, which could stall the game behind a lock it holds.
 std::mutex g_benchMutex;
+std::condition_variable g_benchWriteDone;
 bool g_benchReset = false; // start over with an empty profile
 bool g_benchActive = false; // add in-level samples to it
 std::string g_benchWritePath; // write it there, once, and then stop adding
+uint64_t g_benchWriteRequested = 0;
+uint64_t g_benchWriteCompleted = 0;
+std::atomic<bool> g_samplerRunning{false};
+std::atomic<bool> g_samplerStop{false};
+HANDLE g_profilerWakeEvent = nullptr;
 
 void SampleMainThread(Sampler sampler)
 {
@@ -622,16 +629,38 @@ void SampleMainThread(Sampler sampler)
 
 	for (;;)
 	{
+		if (g_samplerStop.load(std::memory_order_acquire))
+		{
+			break;
+		}
+
 		LARGE_INTEGER due;
 		due.QuadPart = kSampleInterval;
 
 		if (timer && SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE))
 		{
-			WaitForSingleObject(timer, INFINITE);
+			if (g_profilerWakeEvent)
+			{
+				HANDLE handles[2] = {timer, g_profilerWakeEvent};
+				WaitForMultipleObjectsEx(2, handles, FALSE, INFINITE, FALSE);
+			}
+			else
+			{
+				WaitForSingleObjectEx(timer, INFINITE, FALSE);
+			}
+		}
+		else if (g_profilerWakeEvent)
+		{
+			WaitForSingleObjectEx(g_profilerWakeEvent, 20, FALSE);
 		}
 		else
 		{
 			Sleep(20);
+		}
+
+		if (g_samplerStop.load(std::memory_order_acquire))
+		{
+			break;
 		}
 
 		I_UWPNoteThreadProcessor(UWPTHREAD_SAMPLER);
@@ -674,6 +703,7 @@ void SampleMainThread(Sampler sampler)
 		// What the benchmark wants of this sample, decided after the main thread is running again
 		bool benchmirror = false;
 		std::string benchwritepath;
+		uint64_t writeTicket = 0;
 		{
 			std::lock_guard<std::mutex> lock(g_benchMutex);
 			if (g_benchReset)
@@ -684,6 +714,7 @@ void SampleMainThread(Sampler sampler)
 			}
 			benchmirror = g_benchActive;
 			benchwritepath.swap(g_benchWritePath);
+			writeTicket = g_benchWriteRequested;
 		}
 
 		if (!gotcontext)
@@ -740,6 +771,11 @@ void SampleMainThread(Sampler sampler)
 		{
 			WriteProfile(benchProfile, std::max(std::chrono::duration<double>(Clock::now() - benchstart).count(), 0.001),
 				benchwritepath.c_str());
+			{
+				std::lock_guard<std::mutex> lock(g_benchMutex);
+				g_benchWriteCompleted = writeTicket;
+			}
+			g_benchWriteDone.notify_all();
 		}
 
 		// Written when there are new samples, or failures, so those show up too
@@ -753,6 +789,43 @@ void SampleMainThread(Sampler sampler)
 			lastwrite = now;
 		}
 	}
+
+	// [UWP]: Flush any pending benchmark profile and final session profile before stopping.
+	std::string finalBenchPath;
+	uint64_t finalTicket = 0;
+	{
+		std::lock_guard<std::mutex> lock(g_benchMutex);
+		finalBenchPath.swap(g_benchWritePath);
+		finalTicket = g_benchWriteRequested;
+	}
+	if (!finalBenchPath.empty())
+	{
+		WriteProfile(benchProfile, std::max(std::chrono::duration<double>(Clock::now() - benchstart).count(), 0.001),
+			finalBenchPath.c_str());
+		{
+			std::lock_guard<std::mutex> lock(g_benchMutex);
+			g_benchWriteCompleted = finalTicket;
+		}
+		g_benchWriteDone.notify_all();
+	}
+
+	const uint64_t interesting = profile.levelsamples + profile.startupsamples + profile.othersamples + profile.failedsamples
+		+ profile.driversamples;
+	if (interesting > written)
+	{
+		WriteProfile(profile, std::max(std::chrono::duration<double>(Clock::now() - start).count(), 0.001));
+	}
+
+	if (timer)
+	{
+		CloseHandle(timer);
+	}
+	CloseHandle(sampler.thread);
+	{
+		std::lock_guard<std::mutex> lock(g_benchMutex);
+		g_samplerRunning.store(false, std::memory_order_release);
+	}
+	g_benchWriteDone.notify_all();
 }
 
 } // namespace
@@ -767,9 +840,47 @@ void I_UWPBenchProfileStart(void)
 
 void I_UWPBenchProfileFinish(const char *path)
 {
-	std::lock_guard<std::mutex> lock(g_benchMutex);
-	g_benchActive = false;
-	g_benchWritePath = path ? path : "";
+	{
+		std::lock_guard<std::mutex> lock(g_benchMutex);
+		g_benchActive = false;
+		g_benchWritePath = path ? path : "";
+		if (!g_benchWritePath.empty())
+		{
+			g_benchWriteRequested++;
+		}
+	}
+	if (g_profilerWakeEvent)
+	{
+		SetEvent(g_profilerWakeEvent);
+	}
+}
+
+void I_UWPBenchProfileWait(UINT32 timeoutMs)
+{
+	if (!g_samplerRunning.load(std::memory_order_acquire))
+	{
+		return;
+	}
+	std::unique_lock<std::mutex> lock(g_benchMutex);
+	const uint64_t target = g_benchWriteRequested;
+	g_benchWriteDone.wait_for(lock, std::chrono::milliseconds(timeoutMs),
+		[target]() { return g_benchWriteCompleted >= target || !g_samplerRunning.load(std::memory_order_acquire); });
+}
+
+void I_UWPStopProfiler(void)
+{
+	if (!g_samplerRunning.load(std::memory_order_acquire))
+	{
+		return;
+	}
+	g_samplerStop.store(true, std::memory_order_release);
+	if (g_profilerWakeEvent)
+	{
+		SetEvent(g_profilerWakeEvent);
+	}
+	std::unique_lock<std::mutex> lock(g_benchMutex);
+	g_benchWriteDone.wait_for(lock, std::chrono::milliseconds(5000),
+		[]() { return !g_samplerRunning.load(std::memory_order_acquire); });
 }
 
 void I_UWPProfileDriverThread(boolean active)
@@ -831,12 +942,20 @@ void I_UWPStartProfiler(void)
 	const char* localLogs = I_UWPLogsFolder();
 	g_localLogsDir = localLogs ? localLogs : "";
 
+	g_samplerStop.store(false, std::memory_order_release);
+	if (!g_profilerWakeEvent)
+	{
+		g_profilerWakeEvent = CreateEventExW(nullptr, nullptr, 0, EVENT_ALL_ACCESS);
+	}
+	g_samplerRunning.store(true, std::memory_order_release);
+
 	try
 	{
 		std::thread(SampleMainThread, sampler).detach();
 	}
 	catch (const std::system_error& error)
 	{
+		g_samplerRunning.store(false, std::memory_order_release);
 		I_OutputMsg("UWP: can't profile: %s\n", error.what());
 		CloseHandle(sampler.thread);
 		return;

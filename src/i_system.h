@@ -335,17 +335,19 @@ void I_UWPLogMemoryLimit(void);
 void I_UWPRequireGameMode(void);
 
 // [UWP]: Starts sampling what the main thread is doing, for E:\ringracers\uwp-profile.txt (sdl/i_uwpprofile.cpp).
-// Call from the main thread.
+// Call from the main thread. I_UWPStopProfiler flushes pending profiles and stops the sampler cleanly before exit.
 void I_UWPStartProfiler(void);
+void I_UWPStopProfiler(void);
 
 // [UWP]: Registers or unregisters the calling driver thread for in-level samples.
 void I_UWPProfileDriverThread(boolean active);
 
 // [UWP]: Starts a second profile of in-level samples (and driver thread samples) for a benchmark run, discarding any
 // earlier one, and writes it to path when I_UWPBenchProfileFinish is called (sdl/i_uwpprofile.cpp). Callable from any
-// thread; the profiler thread does the writing within about 20 ms.
+// thread; I_UWPBenchProfileWait waits up to timeoutMs for the write to finish (used before exiting on `bench ... quit`).
 void I_UWPBenchProfileStart(void);
 void I_UWPBenchProfileFinish(const char *path);
+void I_UWPBenchProfileWait(UINT32 timeoutMs);
 
 // [UWP]: How many samples the profiler took, and how long they paused the main thread, since the last call
 void I_UWPTakeProfilerStats(INT32 *samples, double *pausedms);

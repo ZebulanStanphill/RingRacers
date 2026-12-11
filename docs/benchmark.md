@@ -75,6 +75,21 @@ development build) always shows it, since the bot races need no files.
 Run it from the title screen or a menu: not inside a level, and not in a netgame. Don't touch the controls during a
 run; they can't reach a race or a replay, but the menu and the console would stop it.
 
+### Hands-free runs on Xbox
+
+Because UWP apps on Xbox do not accept command-line arguments from Xbox Device Portal, placing a one-shot file named
+`autobench.txt` in `<LocalState>` (uploadable via Device Portal without touching the USB drive) starts a benchmark
+automatically on the next launch and exits cleanly when it finishes:
+
+- The game reads `<LocalState>\autobench.txt` once after startup finishes and deletes it immediately so a crash or
+  bad argument cannot boot-loop the console.
+- An empty file (or comments starting with `#` only) runs the default suite with `quit`.
+- Otherwise, the first non-empty, non-comment line is parsed as `bench` arguments (with an optional leading `bench`
+  word ignored) and `quit` enabled automatically unless `noquit` is passed—for example `bots`, `all`, `replays`, or
+  `bots RR_JOYPOLIS off tics=500`.
+- When a run finishes with `quit`, the game waits for the Xbox sampling profiler to finish writing `bench-profile.txt`
+  and flushes `uwp-profile.txt` and `latest-log.txt` (both USB and `<LocalState>\logs`) before exiting back to Dev Home.
+
 ## Results
 
 In the game folder:

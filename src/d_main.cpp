@@ -1342,6 +1342,8 @@ void D_SRB2Loop(void)
 	// Suspending the CoreWindow UI thread during D_SRB2Main can deadlock on the Windows loader lock if stack unwinding
 	// faults while a DLL is loading, leaving the console stuck on a black screen.
 	I_UWPStartProfiler();
+	// [UWP]: Queue a one-shot benchmark if <LocalState>\autobench.txt was placed before launch.
+	M_BenchCheckAutoStart();
 #endif
 
 	for (;;)
