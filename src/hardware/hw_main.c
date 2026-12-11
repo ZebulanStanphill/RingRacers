@@ -2816,7 +2816,8 @@ static void HWR_ProcessSeg(void) // Sort of like GLWall::Process in GZDoom
 
 
 	//Hurdler: 3d-floors test
-	if (gl_frontsector && gl_backsector && !Tag_Compare(&gl_frontsector->tags, &gl_backsector->tags) && (gl_backsector->ffloors || gl_frontsector->ffloors))
+	// [ZE]: The tag comparison is pure; avoid scanning tags when neither sector has FOFs.
+	if (gl_frontsector && gl_backsector && (gl_backsector->ffloors || gl_frontsector->ffloors) && !Tag_Compare(&gl_frontsector->tags, &gl_backsector->tags))
 	{
 		ffloor_t * rover;
 		fixed_t    highcut = 0, lowcut = 0;
@@ -2874,10 +2875,11 @@ static void HWR_ProcessSeg(void) // Sort of like GLWall::Process in GZDoom
 
 				texnum = R_GetTextureNum(basetexnum);
 
-				h  = P_GetFFloorTopZAt   (rover, v1x, v1y);
-				hS = P_GetFFloorTopZAt   (rover, v2x, v2y);
-				l  = P_GetFFloorBottomZAt(rover, v1x, v1y);
-				lS = P_GetFFloorBottomZAt(rover, v2x, v2y);
+				// [ZE]: SLOPEPARAMS above evaluates the identical slope-or-flat height expressions at these endpoints.
+				h  = high1;
+				hS = highslope1;
+				l  = low1;
+				lS = lowslope1;
 				// Adjust the heights so the FOF does not overlap with top and bottom textures.
 				if (h >= highcut && hS >= highcutslope)
 				{
@@ -3046,10 +3048,11 @@ static void HWR_ProcessSeg(void) // Sort of like GLWall::Process in GZDoom
 
 				texnum = R_GetTextureNum(basetexnum);
 
-				h  = P_GetFFloorTopZAt   (rover, v1x, v1y);
-				hS = P_GetFFloorTopZAt   (rover, v2x, v2y);
-				l  = P_GetFFloorBottomZAt(rover, v1x, v1y);
-				lS = P_GetFFloorBottomZAt(rover, v2x, v2y);
+				// [ZE]: SLOPEPARAMS above evaluates the identical slope-or-flat height expressions at these endpoints.
+				h  = high1;
+				hS = highslope1;
+				l  = low1;
+				lS = lowslope1;
 				// Adjust the heights so the FOF does not overlap with top and bottom textures.
 				if (h >= highcut && hS >= highcutslope)
 				{
