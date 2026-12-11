@@ -2256,6 +2256,7 @@ void D_SRB2Main(void)
 	CONS_Printf("Z_Init(): Init zone memory allocation daemon. \n");
 	Z_Init();
 #ifdef _UWP
+	// [UWP]: Check that Direct3D 12 hardware is available before continuing startup.
 	I_UWPRequireGameMode();
 #endif
 	CON_SetLoadingProgress(LOADED_ZINIT);
