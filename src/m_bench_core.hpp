@@ -189,6 +189,7 @@ inline std::vector<Step> PlanBotSteps(const std::vector<std::string>& maps, uint
 // Which steps the bench command runs
 enum class Suite
 {
+	Default, // replays when present, otherwise the default bot races
 	All, // the bot races, and then every replay of the bench folder
 	Bots,
 	Replays,
@@ -197,7 +198,7 @@ enum class Suite
 // What the arguments of the bench command ask for
 struct Request
 {
-	Suite suite = Suite::All;
+	Suite suite = Suite::Default;
 	std::string target; // a map (Suite::Bots) or a replay's name or path (Suite::Replays), or empty for the defaults
 	Models models = Models::Both;
 	Playback playback = Playback::Timedemo;
@@ -354,9 +355,14 @@ inline std::string ParseRequest(const std::vector<std::string>& args, Request& r
 	}
 
 	// A replay named without bots or replays is the replay alone
-	if (haveTarget && request.suite == Suite::All)
+	if (haveTarget && (request.suite == Suite::Default || request.suite == Suite::All))
 	{
 		request.suite = Suite::Replays;
+	}
+	// Bare bot options explicitly request bot races, even when replays are available.
+	if (haveBotOptions && request.suite == Suite::Default)
+	{
+		request.suite = Suite::Bots;
 	}
 	if (haveBotOptions && request.suite == Suite::Replays)
 	{
@@ -371,7 +377,8 @@ inline std::vector<Step> PlanRun(const Request& request, const std::vector<std::
 {
 	std::vector<Step> steps;
 
-	if (request.suite != Suite::Replays)
+	if (request.suite == Suite::Bots || request.suite == Suite::All
+		|| (request.suite == Suite::Default && replays.empty()))
 	{
 		const std::vector<std::string> maps = request.target.empty() ? DefaultMaps() : std::vector<std::string>{request.target};
 		steps = PlanBotSteps(maps, request.seed, request.ticLimit, request.models, request.playback, canToggleModels);
@@ -384,7 +391,7 @@ inline std::vector<Step> PlanRun(const Request& request, const std::vector<std::
 	return steps;
 }
 
-// The Extras menu's question: what a run with the defaults (every default bot race, and every replay found) would do
+// The Extras menu's question: replays when found, otherwise the default bot races
 inline std::string ConfirmText(size_t botRaces, size_t replays, bool canToggleModels)
 {
 	std::string text = "Run ";

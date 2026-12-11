@@ -252,9 +252,9 @@ static Request Parse(const std::vector<std::string>& args, std::string* error = 
 
 static void TestRequest()
 {
-	// No arguments: the defaults of the whole suite
+	// No arguments: prefer replays, with bot races as the fallback
 	Request request = Parse({});
-	CHECK(request.suite == Suite::All);
+	CHECK(request.suite == Suite::Default);
 	CHECK(request.target.empty());
 	CHECK(request.models == Models::Both);
 	CHECK(request.playback == Playback::Timedemo);
@@ -329,6 +329,9 @@ static void TestRequest()
 	Parse({"a.lmp", "seed=5"}, &error);
 	CHECK(error.find("bot races") != std::string::npos);
 	CHECK(Parse({"tics=1000000"}).ticLimit == kMaxTicLimit);
+	CHECK(Parse({"tics=100"}).suite == Suite::Bots);
+	CHECK(Parse({"seed=1"}).suite == Suite::Bots);
+	CHECK(Parse({"all", "tics=100", "seed=1"}).suite == Suite::All);
 
 	uint32_t value = 0;
 	CHECK(ParseHex("FfFfFfFf", value) && value == 0xFFFFFFFFu);
@@ -337,9 +340,25 @@ static void TestRequest()
 	CHECK(ParseCount("1", 5, value) && value == 1u);
 	CHECK(!ParseCount("6", 5, value));
 
-	// The plan: bot races, then replays, as each part is asked for
+	// Bare bot options select bots instead of being ignored when replays exist.
+	request = Parse({"tics=100", "seed=1234"});
+	CHECK(request.suite == Suite::Bots);
+	CHECK_EQ(request.ticLimit, static_cast<uint32_t>(100));
+	CHECK_EQ(request.seed, static_cast<uint32_t>(0x1234));
+	request = Parse({"all", "ghz.lmp"});
+	CHECK(request.suite == Suite::Replays); // preserve the existing all-with-target behavior
+
+	// The default plan plays only replays; all explicitly adds the bot races.
 	const std::vector<std::string> replays = {"bench/a.lmp", "bench/b.lmp"};
 	std::vector<Step> steps = PlanRun(Parse({}), replays, true);
+	CHECK_EQ(steps.size(), static_cast<size_t>(4));
+	for (size_t i = 0; i < steps.size() && i / 2 < replays.size(); i++)
+	{
+		CHECK(steps[i].kind == StepKind::Replay);
+		CHECK_EQ(steps[i].replay, replays[i / 2]);
+		CHECK_EQ(steps[i].models, i % 2 == 0 ? 1 : 0);
+	}
+	steps = PlanRun(Parse({"all"}), replays, true);
 	CHECK_EQ(steps.size(), static_cast<size_t>(4 + 4)); // 2 maps and 2 replays, models on and off
 	if (steps.size() == 8)
 	{
@@ -374,9 +393,28 @@ static void TestRequest()
 		CHECK(step.playback == Playback::Realtime);
 	}
 
-	// Without replays, the whole suite is the bot races; without a models setting, a step each
-	CHECK_EQ(PlanRun(Parse({}), {}, true).size(), static_cast<size_t>(4));
-	CHECK_EQ(PlanRun(Parse({}), replays, false).size(), static_cast<size_t>(2 + 2));
+	// Without replays, default and all fall back to bots; without models, a step each.
+	for (const Request& fallback : {Parse({}), Parse({"all"}), Parse({"bots"})})
+	{
+		steps = PlanRun(fallback, {}, true);
+		CHECK_EQ(steps.size(), static_cast<size_t>(4));
+		for (size_t i = 0; i < steps.size() && i / 2 < DefaultMaps().size(); i++)
+		{
+			CHECK(steps[i].kind == StepKind::BotRace);
+			CHECK_EQ(steps[i].map, DefaultMaps()[i / 2]);
+		}
+		CHECK_EQ(PlanRun(fallback, {}, false).size(), static_cast<size_t>(2));
+	}
+	CHECK_EQ(PlanRun(Parse({}), replays, false).size(), static_cast<size_t>(2));
+	CHECK_EQ(PlanRun(Parse({"all"}), replays, false).size(), static_cast<size_t>(4));
+	steps = PlanRun(Parse({"tics=100", "seed=1234"}), replays, false);
+	CHECK_EQ(steps.size(), static_cast<size_t>(2));
+	for (const Step& step : steps)
+	{
+		CHECK(step.kind == StepKind::BotRace);
+		CHECK_EQ(step.ticLimit, static_cast<uint32_t>(100));
+		CHECK_EQ(step.seed, static_cast<uint32_t>(0x1234));
+	}
 	CHECK(PlanRun(Parse({"replays"}), {}, true).empty());
 }
 
@@ -437,6 +475,8 @@ static void TestConfirmText()
 	CHECK_EQ(ConfirmText(2, 1, true), std::string("Run 2 bot races (+ 1 replay), models on & off, uncapped?"));
 	CHECK_EQ(ConfirmText(2, 0, true), std::string("Run 2 bot races, models on & off, uncapped?"));
 	CHECK_EQ(ConfirmText(1, 0, false), std::string("Run 1 bot race, uncapped?"));
+	CHECK_EQ(ConfirmText(0, 6, true), std::string("Run 6 replays, models on & off, uncapped?"));
+	CHECK_EQ(ConfirmText(0, 1, false), std::string("Run 1 replay, uncapped?"));
 	CHECK_EQ(ConfirmText(0, 2, true), std::string("Run 2 replays, models on & off, uncapped?"));
 }
 

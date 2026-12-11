@@ -1029,7 +1029,8 @@ const char* M_BenchMenuQuestion(void)
 {
 	static std::string question;
 
-	question = bench::ConfirmText(bench::DefaultMaps().size(), static_cast<size_t>(M_BenchCountReplays()), CanToggleModels());
+	const size_t replays = static_cast<size_t>(M_BenchCountReplays());
+	question = bench::ConfirmText(replays > 0 ? 0 : bench::DefaultMaps().size(), replays, CanToggleModels());
 	return question.c_str();
 }
 
@@ -1066,7 +1067,7 @@ void M_BenchCommand(void)
 	if (!error.empty())
 	{
 		CONS_Printf("bench: %s\n"
-			"bench [bots [map]|replays [file]|file.lmp] [on|off|both] [timedemo|realtime] [tics=N] [seed=HEX] [quit]\n",
+			"bench [all|bots [map]|replays [file]|file.lmp] [on|off|both] [timedemo|realtime] [tics=N] [seed=HEX] [quit]\n",
 			error.c_str());
 		return;
 	}

@@ -1411,7 +1411,8 @@ untouched padding.
 - **Benchmark:** `bench_core` (`tests/bench-core.cpp`) compiles the production `src/m_bench_core.hpp`, which
   includes nothing of the engine: the order replays run in (by name ignoring case, then exact name, only `.lmp` files),
   the steps of a run (replays and bot races, models on, off, or both, map by map, and one step each without a models
-  setting), the bench command's arguments (the suites `bots`, `replays`, and a bare file, the options in any order and
+  setting), the default replay-only plan with a bot-race fallback, the explicit combined `all` suite,
+  the bench command's arguments (the suites `bots`, `replays`, and a bare file, the options in any order and
   case, `tics=` and `seed=` limits and bad values, `-quit`, and each mistake's message) and the plan they give, the
   averages of a step (a 1,000-per-second timer with hand-worked sums, a microsecond timer, frames that didn't draw the
   3D view, no hardware counters, and a step that measured nothing, which must give zeros and never a division by

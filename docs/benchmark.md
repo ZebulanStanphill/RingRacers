@@ -39,13 +39,15 @@ from the benchmark.
 ## Running it
 
 ```
-bench [bots [map]|replays [file]|file.lmp] [on|off|both] [timedemo|realtime] [tics=N] [seed=HEX] [quit]
+bench [all|bots [map]|replays [file]|file.lmp] [on|off|both] [timedemo|realtime] [tics=N] [seed=HEX] [quit]
 benchstop
 ```
 
-- `bench` by itself: the bot races on the two default maps, and then every replay in `bench/`.
+- `bench` by itself: every replay in `bench/`, or the bot races on the two default maps if there are no replays.
+- `bench all`: the bot races on the two default maps, and then every replay in `bench/`.
 - `bench bots [map]`: only bot races, on the default maps or on `map` (any name the `map` command takes).
   `tics=N` (1 to 1,000,000) and `seed=HEX` (1 to 8 hexadecimal digits) are for bot races.
+  Either option without a suite keyword selects `bots`.
 - `bench replays [file]`: only replays, every one in `bench/`, or `file` by its name or its path from the game folder
   (`.lmp` is added if left off), looked for in the game folder and then in `bench/`. `bench file.lmp` still works.
 - `on`, `off`, `both` (the default): which settings of `gr_models` (3D models) to run each step with, `both` meaning
@@ -58,9 +60,9 @@ benchstop
   title screen. Either puts back what a run changes (`gr_models`, `vid_wait`, and for bot races `bots`, `gamespeed`,
   and `maxplayers`) and returns to the title screen.
 
-The Extras menu lists "Benchmark" (last) and asks before running everything with the defaults ("Run 2 bot races (+ 3
-replays), models on & off, uncapped?"), so a controller is all it takes on Xbox. A release of the fork shows it only
-when `bench/` has replays, so other players see no change; any other build (the Xbox app before a release, a
+The Extras menu lists "Benchmark" (last) and asks before running the defaults ("Run 3 replays, models on & off,
+uncapped?", or "Run 2 bot races, models on & off, uncapped?" without replays), so a controller is all it takes on Xbox.
+A release of the fork shows it only when `bench/` has replays, so other players see no change; any other build (the Xbox app before a release, a
 development build) always shows it, since the bot races need no files.
 
 Run it from the title screen or a menu: not inside a level, and not in a netgame. Don't touch the controls during a
