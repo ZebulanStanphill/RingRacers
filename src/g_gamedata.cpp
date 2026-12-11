@@ -8,6 +8,9 @@
 // See the 'LICENSE' file for more details.
 //-----------------------------------------------------------------------------
 
+// [ZE]: Include save_file.hpp before engine headers so Windows SDK headers precede doomtype.h's boolean macro.
+#include "save_file.hpp"
+
 #include "g_gamedata.h"
 
 #include <algorithm>
@@ -34,6 +37,98 @@ namespace fs = std::filesystem;
 #define GD_MINIMUM_SPRAYCANSV2 (2)
 #define GD_MINIMUM_TIMEATTACKV2 (2)
 #define GD_MINIMUM_TUTORIALLOCK (2)
+
+// [ZE]: Reading and writing the game data file, so that a power loss, a hard restart, or a pulled USB drive can't destroy
+// it (save_file.hpp). The file is the major version (little-endian), the minor version, the crash flag, and the game
+// data in UBJSON.
+static constexpr size_t kGamedataHeaderSize = 6;
+static constexpr const char *kGamedataWrongVersion = "Header is not Ring Racers v2.0 game data";
+
+namespace
+{
+struct GamedataFile
+{
+	uint8_t minorversion = 0;
+	uint8_t dirty = 0;
+	srb2::GamedataJson js;
+};
+} // namespace
+
+// Parses a whole game data file, so that a damaged one can be told apart before it is loaded or kept as the backup
+static bool G_ParseGamedataFile(const unsigned char *data, size_t size, GamedataFile &out, std::string &error)
+{
+	if (size < kGamedataHeaderSize)
+	{
+		error = "Failed to read ng gamedata header";
+		return false;
+	}
+	const uint32_t majorversion = static_cast<uint32_t>(data[0]) | (static_cast<uint32_t>(data[1]) << 8)
+		| (static_cast<uint32_t>(data[2]) << 16) | (static_cast<uint32_t>(data[3]) << 24);
+	if (majorversion != GD_VERSION_MAJOR)
+	{
+		error = kGamedataWrongVersion;
+		return false;
+	}
+	try
+	{
+		const auto *ubjson = reinterpret_cast<const std::byte *>(data + kGamedataHeaderSize);
+		srb2::JsonValue parsed = srb2::JsonValue::from_ubjson(tcb::span<const std::byte>(ubjson, size - kGamedataHeaderSize));
+		GamedataFile file;
+		file.minorversion = data[4];
+		file.dirty = data[5];
+		from_json(parsed, file.js);
+		out = std::move(file);
+	}
+	catch (const std::exception &ex)
+	{
+		error = ex.what();
+		return false;
+	}
+	catch (...)
+	{
+		error = "Unknown error";
+		return false;
+	}
+	return true;
+}
+
+// Upstream renamed the save to ringdata.dat.bak and then wrote a new file in place, so a write cut off left a damaged
+// ringdata.dat (that the next save would then make the backup). The whole file is now written to a .tmp, flushed to
+// the disk, and renamed into place, after the previous file (if whole) is copied to the backup.
+static void G_WriteGamedataFile(const srb2::GamedataJson &ng)
+{
+	srb2::JsonValue ngdata_json { srb2::JsonObject() };
+	to_json(ngdata_json, ng);
+	srb2::Vector<std::byte> ubjson = ngdata_json.to_ubjson();
+
+	std::vector<unsigned char> buffer;
+	buffer.reserve(kGamedataHeaderSize + ubjson.size());
+	const uint32_t majorversion = GD_VERSION_MAJOR;
+	for (int i = 0; i < 4; i++)
+	{
+		buffer.push_back(static_cast<unsigned char>(majorversion >> (8 * i))); // major
+	}
+	buffer.push_back(static_cast<unsigned char>(GD_VERSION_MINOR)); // minor/flags
+	buffer.push_back(static_cast<unsigned char>(gamedata->evercrashed)); // dirty (crash recovery)
+	const auto *ubjsonbytes = reinterpret_cast<const unsigned char *>(ubjson.data());
+	buffer.insert(buffer.end(), ubjsonbytes, ubjsonbytes + ubjson.size());
+
+	const std::string path = srb2::format("{}/{}", srb2home, gamedatafilename).c_str();
+	const save_file::SaveResult saved = save_file::SaveWithBackup(path, buffer.data(), buffer.size(),
+		[](const unsigned char *data, size_t size, std::string &error)
+		{
+			GamedataFile discard;
+			return G_ParseGamedataFile(data, size, discard, error);
+		});
+	if (!saved.ok)
+	{
+		CONS_Alert(CONS_ERROR, "NG Gamedata save failed. The previous save is unchanged. %s\n", saved.error.c_str());
+	}
+	else if (!saved.warning.empty())
+	{
+		CONS_Alert(CONS_WARNING, "Saved game data, but couldn't update %s.bak: %s\n", gamedatafilename, saved.warning.c_str());
+	}
+}
 
 void srb2::save_ng_gamedata()
 {
@@ -263,50 +358,8 @@ void srb2::save_ng_gamedata()
 		ng.sealedswaps.emplace_back(std::move(sealedswap));
 	}
 
-	String gamedataname_s {gamedatafilename};
-	String savepath_string = srb2::format("{}/{}", srb2home, gamedataname_s);
-	String baksavepath_string = srb2::format("{}/{}.bak", srb2home, gamedataname_s);
-	fs::path savepath { static_cast<std::string_view>(savepath_string) };
-	fs::path baksavepath { static_cast<std::string_view>(srb2::format("{}/{}.bak", srb2home, gamedataname_s)) };
-
-	JsonValue ngdata_json { JsonObject() };
-	to_json(ngdata_json, ng);
-
-	if (fs::exists(savepath))
-	{
-		try
-		{
-			fs::rename(savepath, baksavepath);
-		}
-		catch (const fs::filesystem_error& ex)
-		{
-			CONS_Alert(CONS_ERROR, "Failed to record backup save. Not attempting to save. %s\n", ex.what());
-			return;
-		}
-	}
-
-	try
-	{
-		String savepathstring = savepath.string();
-		srb2::io::FileStream file {savepathstring, srb2::io::FileStreamMode::kWrite};
-
-		// The header is necessary to validate during loading.
-		srb2::io::write(static_cast<uint32_t>(GD_VERSION_MAJOR), file); // major
-		srb2::io::write(static_cast<uint8_t>(GD_VERSION_MINOR), file); // minor/flags
-		srb2::io::write(static_cast<uint8_t>(gamedata->evercrashed), file); // dirty (crash recovery)
-
-		srb2::Vector<std::byte> ubjson = ngdata_json.to_ubjson();
-		srb2::io::write_exact(file, tcb::as_bytes(tcb::make_span(ubjson)));
-		file.close();
-	}
-	catch (const std::exception& ex)
-	{
-		CONS_Alert(CONS_ERROR, "NG Gamedata save failed. Check directory for a ringdata.dat.bak. %s\n", ex.what());
-	}
-	catch (...)
-	{
-		CONS_Alert(CONS_ERROR, "NG Gamedata save failed. Check directory for a ringdata.dat.bak.\n");
-	}
+	// [ZE]: Written whole to a .tmp and renamed into place, with a whole previous save kept as the backup.
+	G_WriteGamedataFile(ng);
 }
 
 // G_SaveGameData
@@ -339,6 +392,51 @@ static const char *G_GameDataFolder(void)
 		return "the Ring Racers folder";
 }
 
+// [ZE]: Upstream read ringdata.dat alone: a damaged file ended the game, a missing one started fresh even beside a whole
+// ringdata.dat.bak, and a short one loaded nothing and stopped saving. A damaged or missing file is now replaced by
+// ringdata.dat.bak when that one is whole, with a warning; only when neither is whole does loading stop with an error.
+// False when neither file exists.
+static bool G_ReadGamedataFile(GamedataFile &file)
+{
+	const std::string path = srb2::format("{}/{}", srb2home, gamedatafilename).c_str();
+	const save_file::LoadResult loaded = save_file::LoadWithBackup(path,
+		[&file](const unsigned char *data, size_t size, std::string &error)
+		{
+			return G_ParseGamedataFile(data, size, file, error);
+		});
+	switch (loaded.status)
+	{
+		case save_file::LoadStatus::kLoaded:
+			break;
+		case save_file::LoadStatus::kRecovered:
+			CONS_Alert(CONS_WARNING, "%s was damaged or missing (%s). Loaded the game data from %s.bak instead.\n",
+				gamedatafilename, loaded.error.c_str(), gamedatafilename);
+			if (!loaded.restoreerror.empty())
+			{
+				CONS_Alert(CONS_WARNING, "Couldn't write the recovered game data back to %s: %s\n",
+					gamedatafilename, loaded.restoreerror.c_str());
+			}
+			break;
+		case save_file::LoadStatus::kNotFound:
+			return false;
+		case save_file::LoadStatus::kFailed:
+		{
+			const char* gdfolder = G_GameDataFolder();
+			if (loaded.error == kGamedataWrongVersion)
+			{
+				I_Error("Game data is not for Ring Racers v2.0.\nDelete %s (maybe in %s) and try again.", gamedatafilename, gdfolder);
+			}
+			else
+			{
+				I_Error("Game data is corrupt, and so is its backup (%s.bak).\nDelete %s (maybe in %s) and try again.\n\nException: %s\n\nBackup: %s",
+					gamedatafilename, gamedatafilename, gdfolder, loaded.error.c_str(), loaded.backuperror.c_str());
+			}
+			return false;
+		}
+	}
+	return true;
+}
+
 void srb2::load_ng_gamedata()
 {
 	// Stop saving, until we successfully load it again.
@@ -369,65 +467,20 @@ void srb2::load_ng_gamedata()
 		return;
 	}
 
-	String datapath {srb2::format("{}/{}", srb2home, gamedatafilename)};
-
-	srb2::io::BufferedInputStream<srb2::io::FileStream> bis;
-	try
-	{
-		srb2::io::FileStream file {datapath, srb2::io::FileStreamMode::kRead };
-		bis = srb2::io::BufferedInputStream(std::move(file));
-	}
-	catch (const srb2::io::FileStreamException& ex)
+	// [ZE]: Read and checked whole, falling back to the backup (G_ReadGamedataFile).
+	GamedataFile file;
+	if (!G_ReadGamedataFile(file))
 	{
 		M_FinaliseGameData();
 		gamedata->loaded = true;
 		return;
 	}
-
-	uint32_t majorversion;
-	uint8_t minorversion;
-	uint8_t dirty;
+	// [ZE]: The header's fields and the game data, as G_ReadGamedataFile parsed them
+	const uint8_t minorversion = file.minorversion;
+	const uint8_t dirty = file.dirty;
+	const GamedataJson &js = file.js;
 	bool converted = false;
-	try
-	{
-		majorversion = srb2::io::read_uint32(bis);
-		minorversion = srb2::io::read_uint8(bis);
-		dirty = srb2::io::read_uint8(bis);
-	}
-	catch (...)
-	{
-		CONS_Alert(CONS_ERROR, "Failed to read ng gamedata header\n");
-		return;
-	}
-
-	if (majorversion != GD_VERSION_MAJOR)
-	{
-		const char* gdfolder = G_GameDataFolder();
-		I_Error("Game data is not for Ring Racers v2.0.\nDelete %s (maybe in %s) and try again.", gamedatafilename, gdfolder);
-		return;
-	}
-
-	srb2::Vector<std::byte> remainder = srb2::io::read_to_vec(bis);
-
-	GamedataJson js;
-	try
-	{
-		JsonValue parsed = JsonValue::from_ubjson(remainder);
-		from_json(parsed, js);
-	}
-	catch (const std::exception& ex)
-	{
-		const char* gdfolder = G_GameDataFolder();
-		const char* what = ex.what();
-		I_Error("Game data is corrupt.\nDelete %s (maybe in %s) and try again.\n\nException: %s", gamedatafilename, gdfolder, what);
-		return;
-	}
-	catch (...)
-	{
-		const char* gdfolder = G_GameDataFolder();
-		I_Error("Game data is corrupt.\nDelete %s (maybe in %s) and try again.", gamedatafilename, gdfolder);
-		return;
-	}
+	// [ZE]: Upstream's reading, header checks, and parsing, which were here, are in G_ReadGamedataFile.
 
 	// Quick & dirty hash for what mod this save file is for.
 	if (js.tafolderhash != quickncasehash(timeattackfolder, 64))

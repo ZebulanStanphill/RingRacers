@@ -1334,6 +1334,20 @@ untouched padding.
   file's size, last-write time, and expected MD5 unchanged). Copying, renaming, deleting, and loading on Xbox are untested
   here. The worker only copies files with an expected MD5 while checking them; the checksum-free music and sound
   packs stay on USB. Legacy no-MD5 sidecar parsing remains covered for existing records.
+- **Save files:** `save_file` compiles the production `src/save_file.hpp`, which writes the game data
+  (`ringdata.dat`), the profiles (`ringprofiles.prf`), the config, and the Xbox profiler's output, under ASan and UBSan
+  with no engine, in a temporary folder. Check a first save, overwrites that keep the previous save as `.bak`, and that
+  no `.tmp` or `.bak.tmp` is left. A failure injected at each step of a save (creating, writing, flushing, closing, or
+  renaming the new file or the backup's copy) leaves the old save and backup, or the new save and the old backup, and
+  never a file that fails to load; a real failure (a folder in the way of each `.tmp`) does the same. Before every step
+  of a save, the files on the disk include a whole save, which is what a power cut at that moment would leave. A save
+  that is damaged (a bad header, zero-filled at its full size as NTFS leaves unflushed data, truncated, a bad
+  checksum, empty) or missing loads from `.bak`, is written back so the next save keeps a whole backup, and a damaged
+  save is never copied over the backup. A failed write-back still loads the backup. Both damaged (or one damaged and
+  the other missing) fails, with each file's reason; both missing is a fresh start; a stale `.tmp` is ignored. The
+  config's atomic replace (no backup) keeps the old file through a failure at each step, a writer that reports a
+  failure, and a missing folder. Windows (`_wfopen`, `_commit`, `MoveFileExW`, and `DeleteFileW`) and the engine's
+  callers are untested here.
 - **Name indexes:** `name_index` compiles the production `src/name_index.hpp`, the hash indexes that replace the linear
   lump-name, PK3 folder, and texture-name scans at startup, under ASan and UBSan with no engine. Randomized differential tests compare
   `HashPositions::FirstFrom` and `LastBelow` with the original forward (`W_CheckNumForNamePwad`) and backward

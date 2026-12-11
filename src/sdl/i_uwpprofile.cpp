@@ -41,6 +41,7 @@
 
 #include "../i_system.h"
 #include "../i_uwpdata.h"
+#include "../save_file.hpp"
 #include "../i_video.h"
 #include "../g_state.h"
 
@@ -521,25 +522,19 @@ void WriteProfileStream(FILE* file, const Profile& profile, double seconds)
 	}
 }
 
-// [UWP]: Convert UTF-8 paths to UTF-16 for UWP-partition Win32 file APIs (MoveFileExW / DeleteFileW).
-std::wstring WidenPath(const std::string& utf8)
-{
-	const int n = MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), -1, nullptr, 0);
-	if (n <= 0)
-		return std::wstring();
-	std::wstring wide(static_cast<size_t>(n), L'\0');
-	MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), -1, &wide[0], n);
-	wide.resize(static_cast<size_t>(n) - 1);
-	return wide;
-}
-
-// [UWP]: Each destination is independent; publish local profiles only after the full write succeeds.
+// [UWP]: Each destination is written to a .tmp, flushed to the disk, and renamed into place (save_file.hpp), so a
+// profile cut off by a power loss, a hard restart, or a pulled USB drive never replaces a whole one. The USB copy is
+// skipped while the drive is unresponsive, so the sampler thread can't hang on it; the LocalState copy is still written.
 void WriteProfile(const Profile& profile, double seconds, const char* path = kProfilePath)
 {
-	if (FILE* file = fopen(path, "w"))
+	const save_file::Writer write = [&profile, seconds](FILE* file)
 	{
 		WriteProfileStream(file, profile, seconds);
-		fclose(file);
+		return true;
+	};
+	if (!I_UWPUsbUnresponsive())
+	{
+		save_file::WriteAtomic(path, write, "w");
 	}
 	if (!g_localLogsDir.empty())
 	{
@@ -549,19 +544,7 @@ void WriteProfile(const Profile& profile, double seconds, const char* path = kPr
 			if (*p == '/' || *p == '\\')
 				name = p + 1;
 		}
-		const std::wstring localWide = WidenPath(g_localLogsDir + "\\" + name);
-		const std::wstring tmpWide = localWide.empty() ? std::wstring() : localWide + L".tmp";
-		if (!tmpWide.empty())
-		{
-			if (FILE* file = _wfopen(tmpWide.c_str(), L"w"))
-			{
-				WriteProfileStream(file, profile, seconds);
-				const bool written = !ferror(file);
-				const int closed = fclose(file);
-				if (!written || closed != 0 || !MoveFileExW(tmpWide.c_str(), localWide.c_str(), MOVEFILE_REPLACE_EXISTING))
-					DeleteFileW(tmpWide.c_str());
-			}
-		}
+		save_file::WriteAtomic(g_localLogsDir + "\\" + name, write, "w");
 	}
 }
 

@@ -11,6 +11,9 @@
 /// \file  k_profiles.c
 /// \brief implements methods for profiles etc.
 
+// [ZE]: Include save_file.hpp before engine headers so Windows SDK headers precede doomtype.h's boolean macro.
+#include "save_file.hpp"
+
 #include <algorithm>
 #include <filesystem>
 #include <exception>
@@ -42,6 +45,100 @@ CV_PossibleValue_t lastprofile_cons_t[] = {{-1, "MIN"}, {MAXPROFILES, "MAX"}, {0
 // List of all the profiles.
 static profile_t *profilesList[MAXPROFILES+1]; // +1 because we're gonna add a default "GUEST' profile.
 static UINT8 numprofiles = 0; // # of loaded profiles
+
+// [ZE]: Reading and writing ringprofiles.prf, so that a power loss, a hard restart, or a pulled USB drive can't destroy
+// it (save_file.hpp). The file is "RINGPRFL", four reserved zeros, and the profiles in UBJSON.
+static constexpr unsigned char kProfilesHeader[12] = {'R', 'I', 'N', 'G', 'P', 'R', 'F', 'L', 0, 0, 0, 0};
+
+// Parses a whole profiles file, so that a damaged one can be told apart before it is loaded or kept as the backup
+static bool PR_ParseProfilesFile(const unsigned char *data, size_t size, srb2::ProfilesJson &out, std::string &error)
+{
+	if (size < sizeof kProfilesHeader || memcmp(data, kProfilesHeader, sizeof kProfilesHeader) != 0)
+	{
+		error = "Header is incompatible";
+		return false;
+	}
+	try
+	{
+		const auto *ubjson = reinterpret_cast<const std::byte *>(data + sizeof kProfilesHeader);
+		srb2::JsonValue parsed = srb2::JsonValue::from_ubjson(tcb::span<const std::byte>(ubjson, size - sizeof kProfilesHeader));
+		srb2::ProfilesJson js;
+		from_json(parsed, js);
+		out = std::move(js);
+	}
+	catch (const std::exception &ex)
+	{
+		error = ex.what();
+		return false;
+	}
+	catch (...)
+	{
+		error = "Unknown error";
+		return false;
+	}
+	return true;
+}
+
+// Upstream renamed the profiles to ringprofiles.prf.bak and then wrote a new file in place, so a write cut off left a
+// damaged ringprofiles.prf (that the next save would then make the backup), and a failed write ended the game. The
+// whole file is now written to a .tmp, flushed to the disk, and renamed into place, after the previous file (if whole)
+// is copied to the backup. A failed save changes nothing on the disk, so it is reported instead.
+static void PR_WriteProfilesFile(const srb2::Vector<std::byte> &ubjson)
+{
+	std::vector<unsigned char> buffer(std::begin(kProfilesHeader), std::end(kProfilesHeader));
+	const auto *ubjsonbytes = reinterpret_cast<const unsigned char *>(ubjson.data());
+	buffer.insert(buffer.end(), ubjsonbytes, ubjsonbytes + ubjson.size());
+
+	const std::string path = srb2::format("{}/{}", srb2home, PROFILESFILE).c_str();
+	const save_file::SaveResult saved = save_file::SaveWithBackup(path, buffer.data(), buffer.size(),
+		[](const unsigned char *data, size_t size, std::string &error)
+		{
+			srb2::ProfilesJson discard;
+			return PR_ParseProfilesFile(data, size, discard, error);
+		});
+	if (!saved.ok)
+	{
+		CONS_Alert(CONS_ERROR, "Couldn't save profiles. Are you out of disk space / playing in a protected folder? The previous profiles file is unchanged. %s\n", saved.error.c_str());
+	}
+	else if (!saved.warning.empty())
+	{
+		CONS_Alert(CONS_WARNING, "Saved profiles, but couldn't update %s.bak: %s\n", PROFILESFILE, saved.warning.c_str());
+	}
+}
+
+// Upstream read ringprofiles.prf alone and ended the game if it was damaged. A damaged or missing file is now replaced
+// by ringprofiles.prf.bak when that one is whole, with a warning; only when neither is whole does loading stop with an
+// error. False when neither file exists.
+static bool PR_ReadProfilesFile(srb2::ProfilesJson &js)
+{
+	const std::string path = srb2::format("{}/{}", srb2home, PROFILESFILE).c_str();
+	const save_file::LoadResult loaded = save_file::LoadWithBackup(path,
+		[&js](const unsigned char *data, size_t size, std::string &error)
+		{
+			return PR_ParseProfilesFile(data, size, js, error);
+		});
+	switch (loaded.status)
+	{
+		case save_file::LoadStatus::kLoaded:
+			break;
+		case save_file::LoadStatus::kRecovered:
+			CONS_Alert(CONS_WARNING, "%s was damaged or missing (%s). Loaded the profiles from %s.bak instead.\n",
+				PROFILESFILE, loaded.error.c_str(), PROFILESFILE);
+			if (!loaded.restoreerror.empty())
+			{
+				CONS_Alert(CONS_WARNING, "Couldn't write the recovered profiles back to %s: %s\n",
+					PROFILESFILE, loaded.restoreerror.c_str());
+			}
+			break;
+		case save_file::LoadStatus::kNotFound:
+			return false;
+		case save_file::LoadStatus::kFailed:
+			I_Error("Profiles file is corrupt, and so is its backup (%s.bak).\n\nException: %s\n\nBackup: %s",
+				PROFILESFILE, loaded.error.c_str(), loaded.backuperror.c_str());
+			return false;
+	}
+	return true;
+}
 
 INT32 PR_GetNumProfiles(void)
 {
@@ -343,43 +440,8 @@ void PR_SaveProfiles(void)
 	to_json(ngv, ng);
 	Vector<std::byte> ubjson = ngv.to_ubjson();
 
-	String realpath = srb2::format("{}/{}", srb2home, PROFILESFILE);
-	String bakpath = srb2::format("{}.bak", realpath);
-
-	if (fs::exists(fs::path(static_cast<std::string_view>(realpath))))
-	{
-		try
-		{
-			fs::rename(fs::path(static_cast<std::string_view>(realpath)), fs::path(static_cast<std::string_view>(bakpath)));
-		}
-		catch (const fs::filesystem_error& ex)
-		{
-			CONS_Alert(CONS_ERROR, "Failed to record profiles backup. Not attempting to save profiles. %s\n", ex.what());
-			return;
-		}
-	}
-
-	try
-	{
-		io::FileStream file {realpath, io::FileStreamMode::kWrite};
-
-		io::write(static_cast<uint32_t>(0x52494E47), file, io::Endian::kBE); // "RING"
-		io::write(static_cast<uint32_t>(0x5052464C), file, io::Endian::kBE); // "PRFL"
-		io::write(static_cast<uint8_t>(0), file); // reserved1
-		io::write(static_cast<uint8_t>(0), file); // reserved2
-		io::write(static_cast<uint8_t>(0), file); // reserved3
-		io::write(static_cast<uint8_t>(0), file); // reserved4
-		io::write_exact(file, ubjson);
-		file.close();
-	}
-	catch (const std::exception& ex)
-	{
-		I_Error("Couldn't save profiles. Are you out of Disk space / playing in a protected folder? Check directory for a ringprofiles.prf.bak if the profiles file is corrupt.\n\nException: %s", ex.what());
-	}
-	catch (...)
-	{
-		I_Error("Couldn't save profiles. Are you out of Disk space / playing in a protected folder? Check directory for a ringprofiles.prf.bak if the profiles file is corrupt.");
-	}
+	// [ZE]: Written whole to a .tmp and renamed into place, with a whole previous file kept as the backup.
+	PR_WriteProfilesFile(ubjson);
 }
 
 void PR_LoadProfiles(void)
@@ -397,56 +459,14 @@ void PR_LoadProfiles(void)
 		true
 	);
 
-	String datapath { srb2::format("{}/{}", srb2home, PROFILESFILE) };
-
-	io::BufferedInputStream<io::FileStream> bis;
-	try
-	{
-		io::FileStream file {datapath, io::FileStreamMode::kRead};
-		bis = io::BufferedInputStream(std::move(file));
-	}
-	catch (const io::FileStreamException& ex)
+	// [ZE]: Read and checked whole, falling back to the backup (PR_ReadProfilesFile).
+	ProfilesJson js;
+	if (!PR_ReadProfilesFile(js))
 	{
 		PR_AddProfile(dprofile);
 		return;
 	}
-
-	ProfilesJson js;
-	try
-	{
-		uint32_t magic1;
-		uint32_t magic2;
-		uint8_t reserved1;
-		uint8_t reserved2;
-		uint8_t reserved3;
-		uint8_t reserved4;
-		magic1 = io::read_uint32(bis, io::Endian::kBE);
-		magic2 = io::read_uint32(bis, io::Endian::kBE);
-		reserved1 = io::read_uint8(bis);
-		reserved2 = io::read_uint8(bis);
-		reserved3 = io::read_uint8(bis);
-		reserved4 = io::read_uint8(bis);
-
-		if (magic1 != 0x52494E47 || magic2 != 0x5052464C || reserved1 != 0 || reserved2 != 0 || reserved3 != 0 || reserved4 != 0)
-		{
-			throw std::domain_error("Header is incompatible");
-		}
-
-		Vector<std::byte> remainder = io::read_to_vec(bis);
-		// safety: std::byte repr is always uint8_t 1-byte aligned
-		JsonValue parsed = JsonValue::from_ubjson(remainder);
-		from_json(parsed, js);
-	}
-	catch (const std::exception& ex)
-	{
-		I_Error("Profiles file is corrupt.\n\nException: %s", ex.what());
-		return;
-	}
-	catch (...)
-	{
-		I_Error("Profiles file is corrupt.");
-		return;
-	}
+	// [ZE]: Upstream's reading and parsing, which were here, are in PR_ReadProfilesFile.
 
 	numprofiles = js.profiles.size() + 1; // 1 for guest
 	if (numprofiles > MAXPROFILES+1)

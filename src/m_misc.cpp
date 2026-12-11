@@ -13,6 +13,9 @@
 /// \brief Commonly used routines
 ///        Default config file, PCX screenshots, file i/o
 
+// [ZE]: Include save_file.hpp before engine headers so Windows SDK headers precede doomtype.h's boolean macro.
+#include "save_file.hpp"
+
 #ifdef __GNUC__
 
 #if (__GNUC__ > 4) || (__GNUC__ == 4 && __GNUC_MINOR__ >= 3)
@@ -726,14 +729,15 @@ void M_SaveConfig(const char *filename)
 		}
 		else
 		{
-			sprintf(tmppath, "%s", filename);
+			sprintf(tmppath, "%s.tmp", filename); // [ZE]: upstream wrote this one in place, without the .tmp
 		}
 
 		f = fopen(tmppath, "w");
 		// change it only if valid
 		if (f)
 		{
-			strcpy(configfile, tmppath);
+			// [ZE]: The config, not its .tmp, which upstream kept here
+			snprintf(configfile, sizeof configfile, "%.*s", (int)(strlen(tmppath) - 4), tmppath);
 		}
 		else
 		{
@@ -775,25 +779,12 @@ void M_SaveConfig(const char *filename)
 		G_SaveKeySetting(f, gamecontrol[0], gamecontrol[1], gamecontrol[2], gamecontrol[3]);
 	}
 
-	fclose(f);
-
-	{
-		// Atomically replace the old config once the new one has been written.
-
-		namespace fs = std::filesystem;
-
-		fs::path tmp{tmppath};
-		fs::path real{configfile};
-
-		try
-		{
-			fs::rename(tmp, real);
-		}
-		catch (const fs::filesystem_error& ex)
-		{
-			CONS_Alert(CONS_ERROR, M_GetText("Failed to move temp config file to real destination\n"));
-		}
-	}
+	// [ZE]: Upstream closed the file unchecked and unflushed and renamed it over the config, so a power loss or a
+	// pulled USB drive could leave a config of zeros. The write is now checked, flushed to the disk, and only then
+	// renamed over the config; a failed write leaves the config as it was (save_file.hpp).
+	const save_file::SaveResult saved = save_file::CommitAtomic(f, tmppath, configfile);
+	if (!saved.ok)
+		CONS_Alert(CONS_ERROR, M_GetText("Couldn't save game config file %s: %s\n"), configfile, saved.error.c_str());
 }
 
 // ==========================================================================

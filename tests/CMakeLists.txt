@@ -488,6 +488,20 @@ add_test(NAME uwp_data_copy COMMAND uwp_data_copy)
 set_tests_properties(uwp_data_copy PROPERTIES TIMEOUT 60
     ENVIRONMENT "UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1")
 
+# Durable atomic saves with a backup, and loading with a fallback to it, are a header of their own, with no dependencies.
+add_executable(save_file save-file.cpp)
+target_compile_features(save_file PRIVATE cxx_std_17)
+target_include_directories(save_file PRIVATE "${RR_SOURCE_DIR}/src")
+target_compile_options(save_file PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+if(RR_SANITIZERS)
+    target_compile_options(save_file PRIVATE -fsanitize=address,undefined
+        -fno-sanitize-recover=all -fno-omit-frame-pointer)
+    target_link_options(save_file PRIVATE -fsanitize=address,undefined)
+endif()
+add_test(NAME save_file COMMAND save_file)
+set_tests_properties(save_file PROPERTIES TIMEOUT 60
+    ENVIRONMENT "UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1")
+
 # The hash indexes behind the startup name lookups are a header of their own, with no dependencies.
 add_executable(name_index name-index.cpp)
 target_compile_features(name_index PRIVATE cxx_std_17)
