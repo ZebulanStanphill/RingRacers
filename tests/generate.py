@@ -162,7 +162,41 @@ def generate_pathfind(engine, templates, output):
     }, output / "pathfind.cpp")
 
 
+def check_waypoint_lifetime(free_level_state, update_all_positions):
+    """P_FreeLevelState must clear PU_LEVEL waypoint pointers, and K_UpdateAllPlayerPositions must only arm reuse inside the player loop."""
+    from source import syntax
+    free = syntax(free_level_state)
+    purge = re.search(r"\bZ_FreeTags\s*\(\s*PU_LEVEL\b", free)
+    clear = re.search(r"\bK_ClearWaypoints\s*\(\s*\)\s*;", free)
+    if not purge or not clear or clear.start() < purge.start():
+        raise ValueError("P_FreeLevelState must call K_ClearWaypoints() after freeing PU_LEVEL")
+    upd = syntax(update_all_positions)
+    begin = re.search(r"\bK_BeginFinishDistanceReuse\s*\(\s*\)\s*;", upd)
+    podium = re.search(r"\bK_UpdatePodiumWaypoints\s*\(", upd)
+    wp_upd = re.search(r"\bK_UpdatePlayerWaypoints\s*\(", upd)
+    if not begin or not podium or not wp_upd or not (podium.start() < begin.start() < wp_upd.start()):
+        raise ValueError("K_UpdateAllPlayerPositions must arm finish-distance reuse only when a player reaches K_UpdatePlayerWaypoints")
+
+
 def generate_waypoint_memo(engine, templates, output):
+    setup_free = Source(engine / "src/p_setup.cpp").function("P_FreeLevelState")
+    kart_upd = Source(engine / "src/k_kart.c").function("K_UpdateAllPlayerPositions")
+    check_waypoint_lifetime(setup_free, kart_upd)
+    # Negative controls: removing or commenting out K_ClearWaypoints() or hoisting K_BeginFinishDistanceReuse() must fail.
+    for mutated_free in (setup_free.replace("K_ClearWaypoints();", ""), setup_free.replace("K_ClearWaypoints();", "// K_ClearWaypoints();")):
+        try:
+            check_waypoint_lifetime(mutated_free, kart_upd)
+        except ValueError:
+            continue
+        raise ValueError("The waypoint lifetime check let through a missing K_ClearWaypoints() in P_FreeLevelState")
+    hoisted = kart_upd.replace("K_BeginFinishDistanceReuse();", "").replace("INT32 i;", "INT32 i;\n\tK_BeginFinishDistanceReuse();", 1)
+    try:
+        check_waypoint_lifetime(setup_free, hoisted)
+    except ValueError:
+        pass
+    else:
+        raise ValueError("The waypoint lifetime check let through a hoisted K_BeginFinishDistanceReuse()")
+
     memo = Source(engine / "src/k_waypoint.cpp").section(
         "// [ZE]: BEGIN finish distance reuse", "// [ZE]: END finish distance reuse")
     # Each negative control changes one piece of the production code that the argument relies on.

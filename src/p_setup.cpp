@@ -8825,6 +8825,8 @@ void P_FreeLevelState(void)
 	Patch_FreeTag(PU_PATCH_LOWPRIORITY);
 	Patch_FreeTag(PU_PATCH_ROTATED);
 	Z_FreeTags(PU_LEVEL, PU_PURGELEVEL - 1);
+	// [ZE]: Waypoints live in PU_LEVEL; clear their pointers and finish-distance reuse memo when a level is freed.
+	K_ClearWaypoints();
 	// [ZE]: The sight line lists were PU_LEVEL; a level that doesn't build them must not find the last level's.
 	sightfirst = NULL;
 	sightlines = NULL;

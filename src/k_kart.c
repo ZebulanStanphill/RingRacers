@@ -13764,8 +13764,7 @@ void K_KartUpdatePosition(player_t *player)
 void K_UpdateAllPlayerPositions(void)
 {
 	INT32 i;
-
-	K_BeginFinishDistanceReuse(); // [ZE]: May reuse finish line distances until the first loop ends (see k_waypoint.cpp).
+	boolean reuse_begun = false; // [ZE]: Only arm finish-distance reuse when a player updates waypoints.
 
 	// First loop: Ensure all players' distance to the finish line are all accurate
 	for (i = 0; i < MAXPLAYERS; i++)
@@ -13790,10 +13789,19 @@ void K_UpdateAllPlayerPositions(void)
 			player->cheatchecknum = player->lastsafecheatcheck;
 		}
 
+		if (!reuse_begun) // [ZE]: May reuse finish line distances until the first loop ends (see k_waypoint.cpp).
+		{
+			K_BeginFinishDistanceReuse();
+			reuse_begun = true;
+		}
+
 		K_UpdatePlayerWaypoints(player);
 	}
 
-	K_EndFinishDistanceReuse(); // [ZE]: Ends the reuse begun above.
+	if (reuse_begun) // [ZE]: Ends the reuse begun above.
+	{
+		K_EndFinishDistanceReuse();
+	}
 
 	// Second loop: Ensure all player positions reflect everyone's distances
 	for (i = 0; i < MAXPLAYERS; i++)
