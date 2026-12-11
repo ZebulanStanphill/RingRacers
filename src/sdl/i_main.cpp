@@ -159,9 +159,7 @@ static void InitLogging(void)
 		I_OutputMsg("Error symlinking latest-log.txt: %s\n", strerror(errno));
 	}
 #elif defined (_UWP)
-	// [UWP]: The working directory is the read-only package folder
-	logstream = fopen("E:\\ringracers\\latest-log.txt", "wt+");
-	// [UWP]: Open independently, so a missing USB log does not prevent the local mirror.
+	// [UWP]: Open the LocalState mirror first so early failures are always logged even if USB hangs.
 	const char *localLogs = I_UWPLogsFolder();
 	if (localLogs)
 	{
@@ -170,6 +168,9 @@ static void InitLogging(void)
 		if (length > 0 && static_cast<size_t>(length) < sizeof localLogPath)
 			uwp_locallogstream = fopen(localLogPath, "wt+");
 	}
+	// [UWP]: Probe E:\ with a timeout before opening the USB log so a corrupt drive cannot hang launch.
+	if (I_UWPProbeUsbDrive(8000))
+		logstream = fopen("E:\\ringracers\\latest-log.txt", "wt+");
 #else/*defined (__unix__) || defined(__APPLE__) || defined (UNIXCOMMON)*/
 	logstream = fopen("latest-log.txt", "wt+");
 #endif/*defined (__unix__) || defined(__APPLE__) || defined (UNIXCOMMON)*/
@@ -281,6 +282,10 @@ int main(int argc, char **argv)
 
 	//I_OutputMsg("I_StartupSystem() ...\n");
 	I_StartupSystem();
+// [UWP]: Show an error dialog and exit cleanly if the USB drive timed out instead of hanging on a black screen.
+#ifdef _UWP
+	I_UWPRequireResponsiveUsb();
+#endif
 
 #if defined (_WIN32) && !defined(_MSC_VER)
 	if (!M_CheckParm("-noexchndl"))

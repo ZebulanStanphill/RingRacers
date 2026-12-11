@@ -181,6 +181,10 @@ static char returnWadPath[256];
 #include "../i_video.h"
 #include "../i_sound.h"
 #include "../i_system.h"
+// [UWP]: Check USB responsiveness and mirror error.txt into LocalState\logs.
+#ifdef _UWP
+#include "../i_uwpdata.h"
+#endif
 #include "../i_threads.h"
 #include "../screen.h" //vid.WndParent
 #include "../d_net.h"
@@ -399,24 +403,47 @@ static void I_ShowErrorMessageBox(const char *messagefordevelopers, boolean dump
 		return;
 
 #ifdef _UWP
-	// [UWP]: The Xbox message dialog cuts off long text, so show only the error and save it next to the game data
+	// [UWP]: The Xbox message dialog cuts off long text, so show only the error and save it locally and next to game data.
 	{
 		char drive[512];
 		FILE *errorfile;
 		size_t length = strlen(messagefordevelopers);
+		const boolean usbHung = I_UWPUsbUnresponsive();
 
 		// The error, then what is wrong with the USB drive when something is
 		while (length > 0 && messagefordevelopers[length - 1] == '\n')
 			length--;
-		UWPDescribeDrive(drive, sizeof drive);
+		if (usbHung)
+			drive[0] = '\0';
+		else
+			UWPDescribeDrive(drive, sizeof drive);
 		snprintf(finalmessage, sizeof finalmessage, "%.*s%s%s", (int)length, messagefordevelopers,
 			drive[0] ? "\n\n" : "", drive);
 
-		errorfile = fopen("E:\\ringracers\\error.txt", "w");
-		if (errorfile)
+		// [UWP]: Always mirror error.txt into LocalState\logs first so it is readable even when USB is unresponsive.
+		if (const char *localLogs = I_UWPLogsFolder())
 		{
-			fprintf(errorfile, "%s", finalmessage);
-			fclose(errorfile);
+			char localErrorPath[1024];
+			const int localLen = snprintf(localErrorPath, sizeof localErrorPath, "%s\\error.txt", localLogs);
+			if (localLen > 0 && static_cast<size_t>(localLen) < sizeof localErrorPath)
+			{
+				errorfile = fopen(localErrorPath, "w");
+				if (errorfile)
+				{
+					fprintf(errorfile, "%s", finalmessage);
+					fclose(errorfile);
+				}
+			}
+		}
+
+		if (!usbHung)
+		{
+			errorfile = fopen("E:\\ringracers\\error.txt", "w");
+			if (errorfile)
+			{
+				fprintf(errorfile, "%s", finalmessage);
+				fclose(errorfile);
+			}
 		}
 
 		SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,
@@ -1239,13 +1266,7 @@ void I_OutputMsg(const char *fmt, ...)
 	len = strlen(txt);
 
 #ifdef LOGMESSAGES
-	if (logstream)
-	{
-		size_t d = fwrite(txt, len, 1, logstream);
-		fflush(logstream);
-		(void)d;
-	}
-// [UWP]: Flush each message to the Portal-accessible mirror as well.
+// [UWP]: Flush to the Portal-accessible mirror first, and skip USB logging if E:\ stalled.
 #ifdef _UWP
 	if (uwp_locallogstream)
 	{
@@ -1253,7 +1274,15 @@ void I_OutputMsg(const char *fmt, ...)
 		fflush(uwp_locallogstream);
 		(void)d;
 	}
-#endif
+	if (logstream && !I_UWPUsbUnresponsive())
+#else
+	if (logstream)
+#endif // [UWP]: Ends the USB stall guard on logstream above.
+	{
+		size_t d = fwrite(txt, len, 1, logstream);
+		fflush(logstream);
+		(void)d;
+	}
 #endif
 
 // [UWP]: Adds the time spent logging to the total.
@@ -2217,6 +2246,20 @@ FUNCIERROR void ATTRNORETURN I_Error(const char *error, ...)
 
 	if (!cv_fuzz.value)
 		I_ShowErrorMessageBox(buffer, false);
+
+// [UWP]: If USB I/O stalled, exit immediately after the dialog so closing USB file handles cannot hang again.
+#ifdef _UWP
+	if (I_UWPUsbUnresponsive())
+	{
+		if (uwp_locallogstream)
+		{
+			fflush(uwp_locallogstream);
+			fclose(uwp_locallogstream);
+			uwp_locallogstream = NULL;
+		}
+		std::_Exit(EXIT_FAILURE);
+	}
+#endif
 
 	// We wait until now to do this so the funny sound can be heard
 	I_ShutdownSound();

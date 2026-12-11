@@ -35,6 +35,21 @@ const char *I_UWPLocalFolder(void);
 // No trailing separator; NULL if unavailable or too long.
 const char *I_UWPLogsFolder(void);
 
+// [UWP]: Probes E:\ on a worker thread with a bounded timeout so a corrupt or stalled USB drive fails fast instead of
+// hanging the CoreWindow main thread on a black screen. Caches its result; returns true if E:\ responded in time
+// (whether healthy, missing, or access-denied), or false if it timed out.
+boolean I_UWPProbeUsbDrive(UINT32 timeoutMs);
+
+// [UWP]: Whether E:\ has timed out or stalled during I/O, so error and log paths avoid touching it.
+boolean I_UWPUsbUnresponsive(void);
+
+// [UWP]: Marks E:\ as unresponsive after an asset read stalls mid-transfer.
+void I_UWPMarkUsbUnresponsive(void);
+
+// [UWP]: If the startup USB probe timed out, writes LocalState\logs\error.txt, shows an Xbox error dialog, and exits
+// cleanly without touching E:\. Call after I_StartupSystem() so SDL is initialized.
+void I_UWPRequireResponsiveUsb(void);
+
 // The path to load a main data file from: the copy in internal storage if there is a usable one, otherwise `source`
 // (any path), whose existence, size and last-write time are what the copy is judged against. `expectedmd5` is the
 // 32-digit hex MD5 the game expects of the file, or NULL for a file with none. Logs where the file will load from. The

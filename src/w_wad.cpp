@@ -186,6 +186,9 @@ static size_t uwpcheckcount, uwpcheckverified, uwpcheckfailedfile;
 static double uwpcheckseconds;
 static char uwpcheckerror[128], uwpcheckfound[2*MD5_LEN+1], uwpcheckwanted[2*MD5_LEN+1];
 static std::atomic<int> uwpcheckstate { UWPCHECK_IDLE };
+// [UWP]: Stall watchdog updated by the asset-check worker and polled by W_UWPFinishAssetCheck.
+static std::atomic<precise_t> uwpchecklastprogress { 0 };
+static std::atomic<size_t> uwpcheckcurrentfile { 0 };
 static boolean uwpcheckreported;
 
 static void W_UWPQueueAssetCheck(const char *filename, const UINT8 *expected, const char *copydest)
@@ -232,6 +235,9 @@ static DWORD WINAPI W_UWPAssetCheckWorker(LPVOID)
 	for (size_t i = 0; buffer && i < uwpcheckcount; i++)
 	{
 		uwpcheckfailedfile = i;
+		// [UWP]: Record progress before opening each file so W_UWPFinishAssetCheck can detect a stalled USB drive.
+		uwpcheckcurrentfile.store(i, std::memory_order_release);
+		uwpchecklastprogress.store(I_GetPreciseTime(), std::memory_order_release);
 		uwpcheckfile_t &file = uwpcheckfiles[i];
 		const auto filestart = std::chrono::steady_clock::now();
 		FILE *handle = NULL;
@@ -268,6 +274,8 @@ static DWORD WINAPI W_UWPAssetCheckWorker(LPVOID)
 			for (;;)
 			{
 				const size_t bytes = fread(buffer, 1, chunksize, handle);
+				// [UWP]: Refresh the stall watchdog after each chunk read returns.
+				uwpchecklastprogress.store(I_GetPreciseTime(), std::memory_order_release);
 				file.bytes += bytes;
 				md5_process_bytes(buffer, bytes, &ctx);
 				if (copying && bytes && !I_UWPDataCopyWrite(buffer, bytes, copyerror, sizeof(copyerror)))
@@ -334,6 +342,9 @@ void W_UWPStartAssetCheck(void)
 {
 	if (uwpcheckstate.load(std::memory_order_relaxed) != UWPCHECK_IDLE)
 		return;
+	// [UWP]: Seed the stall watchdog before launching the worker thread.
+	uwpcheckcurrentfile.store(0, std::memory_order_release);
+	uwpchecklastprogress.store(I_GetPreciseTime(), std::memory_order_release);
 	uwpcheckstate.store(UWPCHECK_RUNNING, std::memory_order_release);
 	HANDLE thread = CreateThread(NULL, 0, W_UWPAssetCheckWorker, NULL, 0, NULL);
 	if (thread)
@@ -417,8 +428,24 @@ void W_UWPPollAssetCheck(void)
 void W_UWPFinishAssetCheck(void)
 {
 	const auto start = std::chrono::steady_clock::now();
+	// [UWP]: Fail fast if the background USB check makes zero progress for 15 s instead of hanging on the load bar.
+	const precise_t stallLimit = I_GetPrecisePrecision() * 15;
+	if (uwpchecklastprogress.load(std::memory_order_acquire) == 0)
+		uwpchecklastprogress.store(I_GetPreciseTime(), std::memory_order_release);
 	while (W_UWPAssetCheckRunning())
 	{
+		const precise_t last = uwpchecklastprogress.load(std::memory_order_acquire);
+		const precise_t now = I_GetPreciseTime();
+		if (last > 0 && now > last && (now - last) >= stallLimit)
+		{
+			const size_t idx = uwpcheckcurrentfile.load(std::memory_order_acquire);
+			const char *filename = idx < uwpcheckcount ? uwpcheckfiles[idx].filename : "USB data";
+			I_UWPMarkUsbUnresponsive();
+			I_OutputMsg("UWP: asset check stalled for 15 s on %s; stopping\n", filename);
+			I_Error("Reading %s from the USB drive (E:) stopped responding.\n\n"
+				"The drive may be corrupt or failing. Unplug it, run Error Checking (chkdsk) on a PC "
+				"(formatted as NTFS with Xbox app permissions), or try another drive.", filename);
+		}
 		CON_DrawLoadBar();
 		I_OsPolling();
 		I_UpdateNoBlit();

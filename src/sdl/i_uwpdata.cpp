@@ -22,10 +22,12 @@
 
 #ifdef _UWP
 
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -57,6 +59,34 @@ namespace
 constexpr size_t kMaxEntries = 32;
 constexpr unsigned long long kFreeSpaceMargin = 256ull * 1024 * 1024;
 constexpr size_t kWidePath = 1100;
+
+std::atomic<bool> g_usbUnresponsive{false};
+bool g_usbProbed = false;
+bool g_usbProbeOk = true;
+
+// Runs on a detached worker thread with no references to caller stack memory, so timing out is safe even if Windows
+// blocks inside the USB or NTFS driver.
+DWORD WINAPI UsbProbeWorker(LPVOID)
+{
+	WIN32_FILE_ATTRIBUTE_DATA data;
+	if (GetFileAttributesExW(L"E:\\ringracers", GetFileExInfoStandard, &data)
+		&& (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+	{
+		(void)GetFileAttributesExW(L"E:\\ringracers\\bios.pk3", GetFileExInfoStandard, &data);
+		(void)GetFileAttributesExW(L"E:\\ringracers\\data", GetFileExInfoStandard, &data);
+		CREATEFILE2_EXTENDED_PARAMETERS params = {};
+		params.dwSize = sizeof(params);
+		HANDLE h = CreateFile2(L"E:\\ringracers\\latest-log.txt", GENERIC_WRITE,
+			FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, OPEN_ALWAYS, &params);
+		if (h != INVALID_HANDLE_VALUE)
+			CloseHandle(h);
+	}
+	else
+	{
+		(void)GetFileAttributesExW(L"E:\\", GetFileExInfoStandard, &data);
+	}
+	return 0;
+}
 
 // ---- Main thread ----
 
@@ -431,6 +461,75 @@ const char* I_UWPLogsFolder(void)
 		}
 	}
 	return logsDir[0] ? logsDir : nullptr;
+}
+
+boolean I_UWPProbeUsbDrive(UINT32 timeoutMs)
+{
+	if (g_usbProbed)
+		return g_usbProbeOk ? true : false;
+	g_usbProbed = true;
+
+	HANDLE thread = CreateThread(nullptr, 0, UsbProbeWorker, nullptr, 0, nullptr);
+	if (!thread)
+	{
+		g_usbProbeOk = true;
+		return true;
+	}
+
+	const DWORD waited = WaitForSingleObject(thread, timeoutMs);
+	CloseHandle(thread);
+	if (waited == WAIT_OBJECT_0)
+	{
+		g_usbProbeOk = true;
+		return true;
+	}
+
+	g_usbProbeOk = false;
+	g_usbUnresponsive.store(true, std::memory_order_release);
+	return false;
+}
+
+boolean I_UWPUsbUnresponsive(void)
+{
+	return g_usbUnresponsive.load(std::memory_order_acquire) ? true : false;
+}
+
+void I_UWPMarkUsbUnresponsive(void)
+{
+	g_usbUnresponsive.store(true, std::memory_order_release);
+}
+
+void I_UWPRequireResponsiveUsb(void)
+{
+	if (I_UWPProbeUsbDrive(8000))
+		return;
+
+	static const char* const kMessage =
+		"The USB drive (E:) stopped responding.\n"
+		"\n"
+		"The drive may be corrupt or failing. Unplug it, run Error Checking (chkdsk) on a PC "
+		"(formatted as NTFS with Xbox app permissions), or try another drive.";
+
+	I_OutputMsg("UWP: USB drive E: did not respond within 8 s; stopping before touching it\n");
+	if (const char* localLogs = I_UWPLogsFolder())
+	{
+		char errorPath[MAX_WADPATH];
+		const int len = snprintf(errorPath, sizeof errorPath, "%s\\error.txt", localLogs);
+		if (len > 0 && static_cast<size_t>(len) < sizeof errorPath)
+		{
+			if (FILE* f = fopen(errorPath, "w"))
+			{
+				fputs(kMessage, f);
+				fclose(f);
+			}
+		}
+	}
+
+	SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,
+		"Dr. Robotnik's Ring Racers ZE " VERSIONSTRING " Error",
+		kMessage, nullptr);
+	fflush(nullptr);
+	_Exit(1);
 }
 
 const char* I_UWPDataResolve(const char* source, const char* expectedmd5)
