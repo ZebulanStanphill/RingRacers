@@ -907,29 +907,6 @@ void M_BenchAddTic(void)
 
 void M_BenchAddFrame(boolean displayed)
 {
-#ifdef _UWP
-	// [UWP]: Fire any one-shot autobench.txt trigger on the first main-loop frame after startup finishes.
-	if (g_autoStartFailedQuit)
-	{
-		g_autoStartFailedQuit = false;
-		COM_ImmedExecute("quit");
-		return;
-	}
-	if (g_autoStartPending)
-	{
-		g_autoStartPending = false;
-		const bench::Request request = g_autoStartRequest;
-		if (!CanStart() || !Start(request))
-		{
-			if (request.quit)
-			{
-				I_OutputMsg("BENCH: autobench.txt could not start, quitting\n");
-				COM_ImmedExecute("quit");
-			}
-		}
-		return;
-	}
-#endif
 	if (!g_run.active)
 	{
 		return;
@@ -1123,6 +1100,30 @@ void M_BenchCheckAutoStart(void)
 	g_autoStartRequest = request;
 	g_autoStartPending = true;
 	I_OutputMsg("BENCH: autobench.txt queued%s\n", request.quit ? " (will quit when finished)" : " (noquit)");
+}
+
+void M_BenchRunAutoStart(void)
+{
+	if (g_autoStartFailedQuit)
+	{
+		g_autoStartFailedQuit = false;
+		COM_ImmedExecute("quit");
+		return;
+	}
+	if (!g_autoStartPending)
+	{
+		return;
+	}
+	g_autoStartPending = false;
+	const bench::Request request = g_autoStartRequest;
+	if (!CanStart() || !Start(request))
+	{
+		if (request.quit)
+		{
+			I_OutputMsg("BENCH: autobench.txt could not start, quitting\n");
+			COM_ImmedExecute("quit");
+		}
+	}
 }
 #endif
 

@@ -1705,8 +1705,9 @@ void D_SRB2Loop(void)
 		// [ZE]: Add this loop to the benchmark before PS_UWPAddLoop zeroes ps_rendercalltime.
 		if (M_BenchIsActive())
 			M_BenchAddFrame(displayed);
-// [UWP]: Add this loop's work time to the performance summary.
+// [UWP]: Run any queued one-shot autobench.txt trigger on the first loop, and add this loop's work time.
 #ifdef _UWP
+		M_BenchRunAutoStart();
 		PS_UWPAddLoop(worktime, displayed);
 #endif
 	}

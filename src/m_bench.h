@@ -61,8 +61,9 @@ void M_BenchAbort(void);
 
 #ifdef _UWP
 // [UWP]: Checks <LocalState>\autobench.txt once at startup, deletes it immediately so it cannot loop, and queues
-// the requested benchmark to begin on the first main-loop frame and exit cleanly when done.
+// the requested benchmark to begin on the first main-loop frame (via M_BenchRunAutoStart) and exit cleanly when done.
 void M_BenchCheckAutoStart(void);
+void M_BenchRunAutoStart(void);
 #endif
 
 // How many replays are in the bench folder
