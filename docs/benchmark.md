@@ -25,7 +25,14 @@ the benchmark sets before it starts and puts back when the run ends:
 - The race stops after 3,500 tics (100 seconds of racing, `tics=` changes it), or when the level ends before that. The
   game goes back to the title screen after each race, so the next one starts the same way whatever came before.
 
-The default maps are `RR_JOYPOLIS` (many objects, a lot of logic) and `RR_METROPOLIS` (a lot of level to draw).
+The six default maps cover the main game-logic and rendering paths:
+
+- `RR_JOYPOLIS`: dense 16-racer combat, high polygon count, and heavy sprite drawing.
+- `RR_CITYESCAPE`: largest map geometry (linedefs, sectors, slopes, portals, and horizons) and highest `P_CheckPosition` collision rate.
+- `RR_SPEEDHIGHWAY`: highest draw-call and batch-draw load, solid midtextures, translucent FOFs, and heavy player physics.
+- `RR_CARNIVALNIGHT`: heaviest FOF and swimmable-water physics, conveyors/scrollers, portals, polyobjects, and map Lua.
+- `RR_DEATHEGG`: heaviest map Lua scripts, moving polyobjects, slopes, FOFs, and multiple skyboxes.
+- `RR_STORMRIG`: heaviest portals, weather precipitation (`precipmobj_t`), heavy bot AI, and heavy 3D/sprite rendering.
 
 ## Replays
 
@@ -43,8 +50,8 @@ bench [all|bots [map]|replays [file]|file.lmp] [on|off|both] [timedemo|realtime]
 benchstop
 ```
 
-- `bench` by itself: every replay in `bench/`, or the bot races on the two default maps if there are no replays.
-- `bench all`: the bot races on the two default maps, and then every replay in `bench/`.
+- `bench` by itself: every replay in `bench/`, or the bot races on the six default maps if there are no replays.
+- `bench all`: the bot races on the six default maps, and then every replay in `bench/`.
 - `bench bots [map]`: only bot races, on the default maps or on `map` (any name the `map` command takes).
   `tics=N` (1 to 1,000,000) and `seed=HEX` (1 to 8 hexadecimal digits) are for bot races.
   Either option without a suite keyword selects `bots`.
@@ -61,7 +68,7 @@ benchstop
   and `maxplayers`) and returns to the title screen.
 
 The Extras menu lists "Benchmark" (last) and asks before running the defaults ("Run 3 replays, models on & off,
-uncapped?", or "Run 2 bot races, models on & off, uncapped?" without replays), so a controller is all it takes on Xbox.
+uncapped?", or "Run 6 bot races, models on & off, uncapped?" without replays), so a controller is all it takes on Xbox.
 A release of the fork shows it only when `bench/` has replays, so other players see no change; any other build (the Xbox app before a release, a
 development build) always shows it, since the bot races need no files.
 

@@ -212,9 +212,21 @@ static void TestBotPlanning()
 	}
 
 	// Defaults, and one step a map without a models setting
+	const std::vector<std::string> expectedDefaults = {
+		"RR_JOYPOLIS",
+		"RR_CITYESCAPE",
+		"RR_SPEEDHIGHWAY",
+		"RR_CARNIVALNIGHT",
+		"RR_DEATHEGG",
+		"RR_STORMRIG",
+	};
 	steps = PlanBotSteps(DefaultMaps(), kDefaultSeed, kDefaultTicLimit, Models::Both, Playback::Realtime, false);
-	CHECK_EQ(steps.size(), static_cast<size_t>(2));
-	CHECK_EQ(DefaultMaps().size(), static_cast<size_t>(2));
+	CHECK_EQ(steps.size(), expectedDefaults.size());
+	CHECK_EQ(DefaultMaps().size(), expectedDefaults.size());
+	for (size_t i = 0; i < steps.size() && i < expectedDefaults.size(); i++)
+	{
+		CHECK_EQ(steps[i].map, expectedDefaults[i]);
+	}
 	CHECK_EQ(kDefaultTicLimit, static_cast<uint32_t>(3500));
 	CHECK_EQ(kDefaultSeed, static_cast<uint32_t>(0x5252424Eu));
 	for (const Step& step : steps)
@@ -358,18 +370,21 @@ static void TestRequest()
 		CHECK_EQ(steps[i].replay, replays[i / 2]);
 		CHECK_EQ(steps[i].models, i % 2 == 0 ? 1 : 0);
 	}
+	const size_t defaultCount = DefaultMaps().size();
 	steps = PlanRun(Parse({"all"}), replays, true);
-	CHECK_EQ(steps.size(), static_cast<size_t>(4 + 4)); // 2 maps and 2 replays, models on and off
-	if (steps.size() == 8)
+	CHECK_EQ(steps.size(), defaultCount * 2 + replays.size() * 2); // default maps and 2 replays, models on and off
+	if (steps.size() == defaultCount * 2 + replays.size() * 2)
 	{
-		for (size_t i = 0; i < 4; i++)
+		for (size_t i = 0; i < defaultCount * 2; i++)
 		{
 			CHECK(steps[i].kind == StepKind::BotRace);
-			CHECK(steps[4 + i].kind == StepKind::Replay);
+			CHECK_EQ(steps[i].map, DefaultMaps()[i / 2]);
 		}
-		CHECK_EQ(steps[0].map, std::string("RR_JOYPOLIS"));
-		CHECK_EQ(steps[2].map, std::string("RR_METROPOLIS"));
-		CHECK_EQ(steps[4].replay, std::string("bench/a.lmp"));
+		for (size_t i = 0; i < replays.size() * 2; i++)
+		{
+			CHECK(steps[defaultCount * 2 + i].kind == StepKind::Replay);
+		}
+		CHECK_EQ(steps[defaultCount * 2].replay, std::string("bench/a.lmp"));
 	}
 
 	steps = PlanRun(Parse({"bots", "RR_METROPOLIS", "on", "tics=99"}), replays, true);
@@ -382,7 +397,7 @@ static void TestRequest()
 	}
 
 	steps = PlanRun(Parse({"bots"}), replays, true);
-	CHECK_EQ(steps.size(), static_cast<size_t>(4));
+	CHECK_EQ(steps.size(), defaultCount * 2);
 
 	steps = PlanRun(Parse({"replays", "off", "realtime"}), replays, true);
 	CHECK_EQ(steps.size(), static_cast<size_t>(2)); // the bot races aren't run
@@ -397,18 +412,18 @@ static void TestRequest()
 	for (const Request& fallback : {Parse({}), Parse({"all"}), Parse({"bots"})})
 	{
 		steps = PlanRun(fallback, {}, true);
-		CHECK_EQ(steps.size(), static_cast<size_t>(4));
-		for (size_t i = 0; i < steps.size() && i / 2 < DefaultMaps().size(); i++)
+		CHECK_EQ(steps.size(), defaultCount * 2);
+		for (size_t i = 0; i < steps.size() && i / 2 < defaultCount; i++)
 		{
 			CHECK(steps[i].kind == StepKind::BotRace);
 			CHECK_EQ(steps[i].map, DefaultMaps()[i / 2]);
 		}
-		CHECK_EQ(PlanRun(fallback, {}, false).size(), static_cast<size_t>(2));
+		CHECK_EQ(PlanRun(fallback, {}, false).size(), defaultCount);
 	}
 	CHECK_EQ(PlanRun(Parse({}), replays, false).size(), static_cast<size_t>(2));
-	CHECK_EQ(PlanRun(Parse({"all"}), replays, false).size(), static_cast<size_t>(4));
+	CHECK_EQ(PlanRun(Parse({"all"}), replays, false).size(), defaultCount + replays.size());
 	steps = PlanRun(Parse({"tics=100", "seed=1234"}), replays, false);
-	CHECK_EQ(steps.size(), static_cast<size_t>(2));
+	CHECK_EQ(steps.size(), defaultCount);
 	for (const Step& step : steps)
 	{
 		CHECK(step.kind == StepKind::BotRace);

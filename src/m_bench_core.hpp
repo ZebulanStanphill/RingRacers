@@ -50,10 +50,19 @@ constexpr uint32_t kDefaultSeed = 0x5252424Eu; // "RRBN"
 constexpr uint32_t kDefaultTicLimit = 3500; // 100 seconds of race
 constexpr uint32_t kMaxTicLimit = 1000000;
 
-// The maps a run of bot races uses when it isn't given one
+// The maps a run of bot races uses when it isn't given one: dense combat/sprites/polygons, massive geometry and
+// collision checks, high draw calls and solid midtextures, FOFs/water/scrollers, map Lua and moving polyobjects, and
+// heavy portals with precipitation.
 inline std::vector<std::string> DefaultMaps()
 {
-	return {"RR_JOYPOLIS", "RR_METROPOLIS"};
+	return {
+		"RR_JOYPOLIS",
+		"RR_CITYESCAPE",
+		"RR_SPEEDHIGHWAY",
+		"RR_CARNIVALNIGHT",
+		"RR_DEATHEGG",
+		"RR_STORMRIG",
+	};
 }
 
 struct Step
