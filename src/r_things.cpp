@@ -1329,8 +1329,8 @@ fixed_t R_GetShadowZ(
 {
 	fixed_t halfHeight;
 	boolean isflipped = thing->eflags & MFE_VERTICALFLIP;
-	fixed_t floorz;
-	fixed_t ceilingz;
+	// [ZE]: Only the gravity-facing height is consumed below.
+	fixed_t planez;
 	fixed_t z, groundz = isflipped ? INT32_MAX : INT32_MIN;
 	pslope_t *slope, *groundslope = NULL;
 	msecnode_t *node;
@@ -1358,8 +1358,10 @@ fixed_t R_GetShadowZ(
 	}
 
 	halfHeight = interp.z + (thing->height >> 1);
-	floorz = P_GetFloorZ(thing, interp.subsector->sector, interp.x, interp.y, NULL);
-	ceilingz = P_GetCeilingZ(thing, interp.subsector->sector, interp.x, interp.y, NULL);
+	// [ZE]: Only the gravity-facing plane height is used; skipping the unused opposite-plane query omits only the
+	// discarded height (and any subsector lookup cache or counter update), with no gameplay or rendering effect.
+	planez = isflipped ? P_GetCeilingZ(thing, interp.subsector->sector, interp.x, interp.y, NULL)
+		: P_GetFloorZ(thing, interp.subsector->sector, interp.x, interp.y, NULL);
 
 #define CHECKZ (isflipped ? z > halfHeight && z < groundz : z < halfHeight && z > groundz)
 
@@ -1395,10 +1397,12 @@ fixed_t R_GetShadowZ(
 			}
 	}
 
-	if (isflipped ? (ceilingz < groundz - (!groundslope ? 0 : FixedMul(abs(groundslope->zdelta), thing->radius*3/2)))
-		: (floorz > groundz + (!groundslope ? 0 : FixedMul(abs(groundslope->zdelta), thing->radius*3/2))))
+	// [ZE]: Compare and return the same selected height as upstream.
+	if (isflipped ? (planez < groundz - (!groundslope ? 0 : FixedMul(abs(groundslope->zdelta), thing->radius*3/2)))
+		: (planez > groundz + (!groundslope ? 0 : FixedMul(abs(groundslope->zdelta), thing->radius*3/2))))
 	{
-		groundz = isflipped ? ceilingz : floorz;
+		// [ZE]: The opposite plane height was never used.
+		groundz = planez;
 		groundslope = NULL;
 	}
 

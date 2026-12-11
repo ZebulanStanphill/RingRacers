@@ -851,6 +851,11 @@ Use the CTest filter under Running to select the cases below by name.
   the same for rain), must each fail a check. That a linked subsector is the one `R_PointInSubsector` finds for the
   object's point is argued from the code, not tested: `P_SetThingPosition` is the only place that sets it, and the
   commit message lists the writers of `x` and `y` that skip it.
+  The hardware variants share the production implementation, return a null subsector, and make zero BSP lookups.
+  Every non-subsector field is compared against the same frozen baseline in every case above after poisoning the output
+  buffer. Six additional controls request a subsector, corrupt a coordinate, or skip writing the interpolated fields;
+  generation also rejects hardware calls to the ordinary entry points and reads of an interpolation state's subsector,
+  with negative controls for both forms.
 - **Wipe math:** translate the production `PSWipeFull` HLSL function to native
   Clang vector arithmetic, with CPU texture sampling stubs. Compare against an
   independent scalar color oracle for crossfade, inversion, Mega Drive black/white

@@ -1637,11 +1637,13 @@ boolean HWR_DrawModel(gl_vissprite_t *spr)
 
 		if (R_UsingFrameInterpolation() && !paused)
 		{
-			R_InterpolateMobjState(spr->mobj, rendertimefrac, &interp);
+			// [ZE]: Hardware model drawing never consumes the interpolated subsector.
+			R_InterpolateMobjStateNoSubsector(spr->mobj, rendertimefrac, &interp);
 		}
 		else
 		{
-			R_InterpolateMobjState(spr->mobj, FRACUNIT, &interp);
+			// [ZE]: Hardware model drawing never consumes the interpolated subsector.
+			R_InterpolateMobjStateNoSubsector(spr->mobj, FRACUNIT, &interp);
 		}
 
 		// hitlag vibrating

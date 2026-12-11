@@ -4681,11 +4681,13 @@ static void HWR_DrawDropShadow(mobj_t *thing, fixed_t scale)
 
 	if (R_UsingFrameInterpolation() && !paused)
 	{
-		R_InterpolateMobjState(thing, rendertimefrac, &interp);
+		// [ZE]: Hardware drawing never consumes the interpolated subsector.
+		R_InterpolateMobjStateNoSubsector(thing, rendertimefrac, &interp);
 	}
 	else
 	{
-		R_InterpolateMobjState(thing, FRACUNIT, &interp);
+		// [ZE]: Hardware drawing never consumes the interpolated subsector.
+		R_InterpolateMobjStateNoSubsector(thing, FRACUNIT, &interp);
 	}
 
 	// hitlag vibrating
@@ -4822,22 +4824,26 @@ static void HWR_RotateSpritePolyToAim(gl_vissprite_t *spr, FOutVector *wallVerts
 		{
 			if (spr->precip)
 			{
-				R_InterpolatePrecipMobjState((precipmobj_t *)spr->mobj, rendertimefrac, &interp);
+				// [ZE]: Hardware drawing never consumes the interpolated subsector.
+				R_InterpolatePrecipMobjStateNoSubsector((precipmobj_t *)spr->mobj, rendertimefrac, &interp);
 			}
 			else
 			{
-				R_InterpolateMobjState(spr->mobj, rendertimefrac, &interp);
+				// [ZE]: Hardware drawing never consumes the interpolated subsector.
+				R_InterpolateMobjStateNoSubsector(spr->mobj, rendertimefrac, &interp);
 			}
 		}
 		else
 		{
 			if (spr->precip)
 			{
-				R_InterpolatePrecipMobjState((precipmobj_t *)spr->mobj, FRACUNIT, &interp);
+				// [ZE]: Hardware drawing never consumes the interpolated subsector.
+				R_InterpolatePrecipMobjStateNoSubsector((precipmobj_t *)spr->mobj, FRACUNIT, &interp);
 			}
 			else
 			{
-				R_InterpolateMobjState(spr->mobj, FRACUNIT, &interp);
+				// [ZE]: Hardware drawing never consumes the interpolated subsector.
+				R_InterpolateMobjStateNoSubsector(spr->mobj, FRACUNIT, &interp);
 			}
 		}
 
@@ -7081,7 +7087,8 @@ static boolean HWR_ShadowDrawScale(mobj_t *thing, const interpmobjstate_t *inter
 	{
 		interpmobjstate_t slopeinterp = {0};
 		angle_t relative;
-		R_InterpolateMobjState(thing, R_UsingFrameInterpolation() && !paused
+		// [ZE]: Hardware drawing never consumes the interpolated subsector.
+		R_InterpolateMobjStateNoSubsector(thing, R_UsingFrameInterpolation() && !paused
 			? rendertimefrac : FRACUNIT, &slopeinterp);
 		relative = (R_PointToAngle(slopeinterp.x, slopeinterp.y)
 			- thing->standingslope->xydirection) >> ANGLETOFINESHIFT;
@@ -7163,11 +7170,13 @@ static void HWR_ProjectSprite(mobj_t *thing)
 
 	if (R_UsingFrameInterpolation() && !paused)
 	{
-		R_InterpolateMobjState(thing, rendertimefrac, &interp);
+		// [ZE]: Hardware drawing never consumes the interpolated subsector.
+		R_InterpolateMobjStateNoSubsector(thing, rendertimefrac, &interp);
 	}
 	else
 	{
-		R_InterpolateMobjState(thing, FRACUNIT, &interp);
+		// [ZE]: Hardware drawing never consumes the interpolated subsector.
+		R_InterpolateMobjStateNoSubsector(thing, FRACUNIT, &interp);
 	}
 
 // [ZE]: Cull sprites behind the portal exit from their interpolated origins before applying visual offsets.
@@ -7441,11 +7450,13 @@ static void HWR_ProjectSprite(mobj_t *thing)
 
 			if (R_UsingFrameInterpolation() && !paused)
 			{
-				R_InterpolateMobjState(caster, rendertimefrac, &casterinterp);
+				// [ZE]: Hardware drawing never consumes the interpolated subsector.
+				R_InterpolateMobjStateNoSubsector(caster, rendertimefrac, &casterinterp);
 			}
 			else
 			{
-				R_InterpolateMobjState(caster, FRACUNIT, &casterinterp);
+				// [ZE]: Hardware drawing never consumes the interpolated subsector.
+				R_InterpolateMobjStateNoSubsector(caster, FRACUNIT, &casterinterp);
 			}
 
 			groundz = R_GetShadowZ(thing, NULL);
@@ -7565,11 +7576,13 @@ static void HWR_ProjectSprite(mobj_t *thing)
 
 		if (R_UsingFrameInterpolation() && !paused)
 		{
-			R_InterpolateMobjState(thing->tracer, rendertimefrac, &tracer_interp);
+			// [ZE]: Hardware drawing never consumes the interpolated subsector.
+			R_InterpolateMobjStateNoSubsector(thing->tracer, rendertimefrac, &tracer_interp);
 		}
 		else
 		{
-			R_InterpolateMobjState(thing->tracer, FRACUNIT, &tracer_interp);
+			// [ZE]: Hardware drawing never consumes the interpolated subsector.
+			R_InterpolateMobjStateNoSubsector(thing->tracer, FRACUNIT, &tracer_interp);
 		}
 
 		// calculate tz for tracer, same way it is calculated for this sprite
@@ -7732,11 +7745,13 @@ static void HWR_ProjectPrecipitationSprite(precipmobj_t *thing)
 	// do interpolation
 	if (R_UsingFrameInterpolation() && !paused)
 	{
-		R_InterpolatePrecipMobjState(thing, rendertimefrac, &interp);
+		// [ZE]: Hardware drawing never consumes the interpolated subsector.
+		R_InterpolatePrecipMobjStateNoSubsector(thing, rendertimefrac, &interp);
 	}
 	else
 	{
-		R_InterpolatePrecipMobjState(thing, FRACUNIT, &interp);
+		// [ZE]: Hardware drawing never consumes the interpolated subsector.
+		R_InterpolatePrecipMobjStateNoSubsector(thing, FRACUNIT, &interp);
 	}
 
 	this_scale = FIXED_TO_FLOAT(interp.scale);
@@ -7855,11 +7870,13 @@ static void HWR_ProjectBoundingBox(mobj_t *thing)
 
 	if (R_UsingFrameInterpolation() && !paused)
 	{
-		R_InterpolateMobjState(thing, rendertimefrac, &interp);
+		// [ZE]: Hardware drawing never consumes the interpolated subsector.
+		R_InterpolateMobjStateNoSubsector(thing, rendertimefrac, &interp);
 	}
 	else
 	{
-		R_InterpolateMobjState(thing, FRACUNIT, &interp);
+		// [ZE]: Hardware drawing never consumes the interpolated subsector.
+		R_InterpolateMobjStateNoSubsector(thing, FRACUNIT, &interp);
 	}
 
 	// transform the origin point

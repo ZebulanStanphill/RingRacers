@@ -145,6 +145,10 @@ angle_t R_InterpolateAngle(angle_t from, angle_t to);
 void R_InterpolateMobjState(mobj_t *mobj, fixed_t frac, interpmobjstate_t *out);
 // Evaluate the interpolated mobj state for the given precipmobj
 void R_InterpolatePrecipMobjState(precipmobj_t *mobj, fixed_t frac, interpmobjstate_t *out);
+// [ZE]: Hardware interpolation leaves out->subsector NULL and performs no BSP lookup.
+void R_InterpolateMobjStateNoSubsector(mobj_t *mobj, fixed_t frac, interpmobjstate_t *out);
+void R_InterpolatePrecipMobjStateNoSubsector(precipmobj_t *mobj, fixed_t frac, interpmobjstate_t *out);
+
 
 void R_CreateInterpolator_SectorPlane(thinker_t *thinker, sector_t *sector, boolean ceiling);
 void R_CreateInterpolator_SectorScroll(thinker_t *thinker, sector_t *sector, boolean ceiling);

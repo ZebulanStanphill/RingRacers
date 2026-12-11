@@ -96,6 +96,14 @@ static void CompareMobj(mobj_t *mo, unsigned wantLookups)
 		CHECK(mo->subsector == before); // the object itself is read, not changed
 		CHECK(baselineMade == (frac == FRACUNIT ? 0u : 1u)); // the counting works, and upstream looks the point up
 		CHECK(made == (frac == FRACUNIT ? 0u : wantLookups));
+		std::memset(&got, 0xCC, sizeof got);
+		lookups = 0;
+		R_InterpolateMobjStateNoSubsector(mo, frac, &got);
+		CHECK(lookups == 0);
+		CHECK(got.subsector == NULL);
+		want.subsector = NULL;
+		Same(got, want);
+		CHECK(mo->subsector == before);
 		++cases;
 	}
 }
@@ -120,6 +128,14 @@ static void ComparePrecip(precipmobj_t *mo, unsigned wantLookups)
 		CHECK(mo->subsector == before);
 		CHECK(baselineMade == (frac == FRACUNIT ? 0u : 1u));
 		CHECK(made == (frac == FRACUNIT ? 0u : wantLookups));
+		std::memset(&got, 0xCC, sizeof got);
+		lookups = 0;
+		R_InterpolatePrecipMobjStateNoSubsector(mo, frac, &got);
+		CHECK(lookups == 0);
+		CHECK(got.subsector == NULL);
+		want.subsector = NULL;
+		Same(got, want);
+		CHECK(mo->subsector == before);
 		++cases;
 	}
 }

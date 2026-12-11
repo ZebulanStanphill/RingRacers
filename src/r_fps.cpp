@@ -282,7 +282,9 @@ angle_t R_InterpolateAngle(angle_t from, angle_t to)
 	return (R_LerpAngle(from, to, rendertimefrac));
 }
 
-void R_InterpolateMobjState(mobj_t *mobj, fixed_t frac, interpmobjstate_t *out)
+// [ZE]: Share every interpolated field; hardware callers omit the unused BSP lookup at compile time.
+template <bool NeedSubsector>
+static void R_InterpolateMobjStateImpl(mobj_t *mobj, fixed_t frac, interpmobjstate_t *out)
 {
 	if (frac == FRACUNIT)
 	{
@@ -290,7 +292,8 @@ void R_InterpolateMobjState(mobj_t *mobj, fixed_t frac, interpmobjstate_t *out)
 		out->y = mobj->y;
 		out->z = mobj->z;
 		out->scale = mobj->scale;
-		out->subsector = mobj->subsector;
+		// [ZE]: Hardware callers consume no subsector.
+		out->subsector = NeedSubsector ? mobj->subsector : NULL;
 		out->angle = mobj->player ? mobj->player->drawangle : mobj->angle;
 		out->spritexscale = mobj->spritexscale;
 		out->spriteyscale = mobj->spriteyscale;
@@ -315,7 +318,8 @@ void R_InterpolateMobjState(mobj_t *mobj, fixed_t frac, interpmobjstate_t *out)
 	// themselves, and the point is the one P_SetThingPosition looked up when it linked the object (see
 	// R_InterpolateMobjState in tests/templates/interp_static.cpp.in). Use that subsector instead of walking the BSP for it
 	// again every frame. Upstream called R_PointInSubsector here whenever frac was not FRACUNIT.
-	out->subsector = (mobj->old_x == mobj->x && mobj->old_y == mobj->y && mobj->subsector)
+	// [ZE]: Hardware callers omit the unused subsector lookup.
+	out->subsector = !NeedSubsector ? NULL : (mobj->old_x == mobj->x && mobj->old_y == mobj->y && mobj->subsector)
 		? mobj->subsector : R_PointInSubsector(out->x, out->y);
 
 	if (mobj->player)
@@ -328,7 +332,21 @@ void R_InterpolateMobjState(mobj_t *mobj, fixed_t frac, interpmobjstate_t *out)
 	}
 }
 
-void R_InterpolatePrecipMobjState(precipmobj_t *mobj, fixed_t frac, interpmobjstate_t *out)
+// [ZE]: Preserve the ordinary entry point's subsector behavior.
+void R_InterpolateMobjState(mobj_t *mobj, fixed_t frac, interpmobjstate_t *out)
+{
+	R_InterpolateMobjStateImpl<true>(mobj, frac, out);
+}
+
+// [ZE]: Interpolate the same fields without reading or looking up a subsector.
+void R_InterpolateMobjStateNoSubsector(mobj_t *mobj, fixed_t frac, interpmobjstate_t *out)
+{
+	R_InterpolateMobjStateImpl<false>(mobj, frac, out);
+}
+
+// [ZE]: Share every interpolated field; hardware callers omit the unused BSP lookup at compile time.
+template <bool NeedSubsector>
+static void R_InterpolatePrecipMobjStateImpl(precipmobj_t *mobj, fixed_t frac, interpmobjstate_t *out)
 {
 	if (frac == FRACUNIT)
 	{
@@ -336,7 +354,8 @@ void R_InterpolatePrecipMobjState(precipmobj_t *mobj, fixed_t frac, interpmobjst
 		out->y = mobj->y;
 		out->z = mobj->z;
 		out->scale = mapobjectscale;
-		out->subsector = mobj->subsector;
+		// [ZE]: Hardware callers consume no subsector.
+		out->subsector = NeedSubsector ? mobj->subsector : NULL;
 		out->angle = mobj->angle;
 		out->spritexscale = mobj->spritexscale;
 		out->spriteyscale = mobj->spriteyscale;
@@ -356,10 +375,22 @@ void R_InterpolatePrecipMobjState(precipmobj_t *mobj, fixed_t frac, interpmobjst
 
 	// [ZE]: Precipitation never moves horizontally after P_SpawnPrecipMobj linked it, so this is almost always its own
 	// subsector (see R_InterpolateMobjState above, which has the same shortcut).
-	out->subsector = (mobj->old_x == mobj->x && mobj->old_y == mobj->y && mobj->subsector)
+	out->subsector = !NeedSubsector ? NULL : (mobj->old_x == mobj->x && mobj->old_y == mobj->y && mobj->subsector)
 		? mobj->subsector : R_PointInSubsector(out->x, out->y);
 
 	out->angle = R_LerpAngle(mobj->old_angle, mobj->angle, frac);
+}
+
+// [ZE]: Preserve the ordinary entry point's subsector behavior.
+void R_InterpolatePrecipMobjState(precipmobj_t *mobj, fixed_t frac, interpmobjstate_t *out)
+{
+	R_InterpolatePrecipMobjStateImpl<true>(mobj, frac, out);
+}
+
+// [ZE]: Interpolate the same fields without reading or looking up a subsector.
+void R_InterpolatePrecipMobjStateNoSubsector(precipmobj_t *mobj, fixed_t frac, interpmobjstate_t *out)
+{
+	R_InterpolatePrecipMobjStateImpl<false>(mobj, frac, out);
 }
 
 static levelinterpolator_t *CreateInterpolator(levelinterpolator_type_e type, thinker_t *thinker)

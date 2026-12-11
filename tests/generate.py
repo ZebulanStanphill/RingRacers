@@ -2169,8 +2169,26 @@ def generate(engine, output):
 
     # R_InterpolateMobjState and R_InterpolatePrecipMobjState reuse the subsector of an object that did not move
     # horizontally this tic. Each negative control changes one piece of that condition, and the same test must fail on it.
-    interp_mobj = fps.function("R_InterpolateMobjState")
-    interp_precip = fps.function("R_InterpolatePrecipMobjState")
+    interp_mobj = (fps.function("R_InterpolateMobjStateImpl") + fps.function("R_InterpolateMobjState")
+                   + fps.function("R_InterpolateMobjStateNoSubsector"))
+    interp_precip = (fps.function("R_InterpolatePrecipMobjStateImpl") + fps.function("R_InterpolatePrecipMobjState")
+                     + fps.function("R_InterpolatePrecipMobjStateNoSubsector"))
+    # Reject a hardware caller that asks for or consumes the discarded subsector.
+    def hardware_interp_safe(text):
+        code = blank_syntax(text)
+        if re.search(r"\bR_Interpolate(?:PrecipMobj|Mobj)State\s*\(", code):
+            return False
+        names = set(re.findall(r"\binterpmobjstate_t\s*\**\s*(\w+)", code))
+        return not any(re.search(rf"\b{re.escape(name)}\s*(?:\.|->)\s*subsector\b", code) for name in names)
+
+    hardware_md2 = Source(engine / "src/hardware/hw_md2.c")
+    for hw_text in (hardware.text, hardware_md2.text):
+        if not hardware_interp_safe(hw_text):
+            raise ValueError("hardware interpolation consumes or requests a subsector")
+    for regression in ("R_InterpolateMobjState(m, f, &s);", "R_InterpolatePrecipMobjState(m, f, &s);",
+                       "interpmobjstate_t s; use(s.subsector);", "interpmobjstate_t *s; use(s->subsector);"):
+        if hardware_interp_safe(hardware.text + "\n" + regression) or hardware_interp_safe(hardware_md2.text + "\n" + regression):
+            raise ValueError("hardware interpolation static check missed its negative control")
     interp_still = "(mobj->old_x == mobj->x && mobj->old_y == mobj->y && mobj->subsector)"
     interp_mutations = {
         "ignores_old_x": (interp_mobj, "mobj->old_x == mobj->x && mobj->old_y", "mobj->old_y"),
@@ -2178,13 +2196,25 @@ def generate(engine, output):
         "either_coordinate": (interp_mobj, interp_still, "((mobj->old_x == mobj->x || mobj->old_y == mobj->y) && mobj->subsector)"),
         "ignores_null_subsector": (interp_mobj, "mobj->old_y == mobj->y && mobj->subsector)", "mobj->old_y == mobj->y)"),
         "always_linked": (interp_mobj, interp_still, "(true)"),
-        "wrong_subsector": (interp_mobj, "? mobj->subsector :", "? R_PointInSubsector(0, 0) :"),
+        "wrong_subsector": (interp_mobj, "\n\t\t? mobj->subsector :", "\n\t\t? R_PointInSubsector(0, 0) :"),
         "lookup_at_frac_zero": (interp_mobj, "mobj->old_x == mobj->x && mobj->old_y == mobj->y && mobj->subsector",
                                  "mobj->old_x == mobj->x && mobj->old_y == mobj->y && mobj->subsector && frac != 0"),
         "precip_ignores_old_y": (interp_precip, "mobj->old_y == mobj->y && mobj->subsector", "mobj->subsector"),
         "precip_ignores_null_subsector": (interp_precip, "mobj->old_y == mobj->y && mobj->subsector)", "mobj->old_y == mobj->y)"),
         "precip_always_linked": (interp_precip, interp_still, "(true)"),
     }
+    interp_mutations.update({
+        "hardware_requests_subsector": (interp_mobj, "R_InterpolateMobjStateImpl<false>", "R_InterpolateMobjStateImpl<true>"),
+        "hardware_precip_requests_subsector": (interp_precip, "R_InterpolatePrecipMobjStateImpl<false>", "R_InterpolatePrecipMobjStateImpl<true>"),
+        "hardware_wrong_x": (interp_mobj, "R_InterpolateMobjStateImpl<false>(mobj, frac, out);",
+                             "R_InterpolateMobjStateImpl<false>(mobj, frac, out); ++out->x;"),
+        "hardware_precip_wrong_x": (interp_precip, "R_InterpolatePrecipMobjStateImpl<false>(mobj, frac, out);",
+                                    "R_InterpolatePrecipMobjStateImpl<false>(mobj, frac, out); ++out->x;"),
+        "hardware_skips_writes": (interp_mobj, "R_InterpolateMobjStateImpl<false>(mobj, frac, out);",
+                                  "(void)mobj; (void)frac; out->subsector = NULL;"),
+        "hardware_precip_skips_writes": (interp_precip, "R_InterpolatePrecipMobjStateImpl<false>(mobj, frac, out);",
+                                         "(void)mobj; (void)frac; out->subsector = NULL;"),
+    })
     for name, (text, old, new) in interp_mutations.items():
         if text.count(old) != 1:
             raise ValueError(f"Could not inject the interpolated subsector {name} negative control")

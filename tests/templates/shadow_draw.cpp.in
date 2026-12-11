@@ -22,6 +22,7 @@ static angle_t objectangle;
 static interpmobjstate_t state;
 boolean R_UsingFrameInterpolation() { return false; }
 void R_InterpolateMobjState(mobj_t *, fixed_t, interpmobjstate_t *out) { *out = state; }
+void R_InterpolateMobjStateNoSubsector(mobj_t *, fixed_t, interpmobjstate_t *out) { *out = state; out->subsector = NULL; }
 angle_t R_PointToAngle(fixed_t, fixed_t) { return objectangle; }
 fixed_t R_GetShadowZ(mobj_t *, pslope_t **) { return ground; }
 @@PAPER@@

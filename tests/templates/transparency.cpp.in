@@ -82,8 +82,8 @@ static void release(void *p) { if (p) { assert(allocations.erase(p) == 1); free(
 void I_Error(const char *, ...) { abort(); }
 precise_t I_GetPreciseTime() { static precise_t clock; return ++clock; }
 boolean R_UsingFrameInterpolation() { return false; }
-void R_InterpolateMobjState(mobj_t *mo, fixed_t, interpmobjstate_t *out) { out->z = mo->z; }
-void R_InterpolatePrecipMobjState(precipmobj_t *mo, fixed_t, interpmobjstate_t *out) { out->z = mo->z; }
+void R_InterpolateMobjStateNoSubsector(mobj_t *mo, fixed_t, interpmobjstate_t *out) { out->z = mo->z; }
+void R_InterpolatePrecipMobjStateNoSubsector(precipmobj_t *mo, fixed_t, interpmobjstate_t *out) { out->z = mo->z; }
 boolean R_NoEncore(sector_t *, levelflat_t *, boolean) { return false; }
 static gl_vissprite_t *HWR_GetVisSprite(UINT32 n) { assert(n < 64); return &testSprites[n]; }
 void HWR_GetLevelFlat(levelflat_t *, boolean) {}
