@@ -31,6 +31,10 @@ extern "C" {
 // Only the first call looks it up and logs.
 const char *I_UWPLocalFolder(void);
 
+// [UWP]: Cached LocalState\logs directory, created on the main thread without logging on success.
+// No trailing separator; NULL if unavailable or too long.
+const char *I_UWPLogsFolder(void);
+
 // The path to load a main data file from: the copy in internal storage if there is a usable one, otherwise `source`
 // (any path), whose existence, size and last-write time are what the copy is judged against. `expectedmd5` is the
 // 32-digit hex MD5 the game expects of the file, or NULL for a file with none. Logs where the file will load from. The

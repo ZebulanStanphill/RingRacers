@@ -8,6 +8,7 @@ Game logic results are unchanged. Optimizations do the same work in less time, p
 
 ## Platform and build
 
+- **Diagnostics in internal storage** *(untested on Xbox)*. Xbox writes `latest-log.txt`, `uwp-profile.txt`, `bench-profile.txt`, `bench-results.csv`, and `bench-results.txt` to `<LocalState>\logs` as well as their existing USB locations, so Xbox Device Portal can retrieve them without removing the drive. Local profiles are published only after each complete write, and benchmark mirrors are cleared when a new run starts.
 - **Fresh benchmark output** *(untested on Xbox)*. On every platform, each benchmark clears the previous CSV and table when it starts, and on Xbox also clears its previous sampling profile. Completed steps still append to the current run, and a stopped or failed run cannot leave old output looking current.
 - **Benchmark defaults** *(untested on Xbox)*. On every platform, `bench` and the Extras menu run only replays when `bench/` has any, falling back to the two built-in bot races otherwise. `bench all` explicitly runs both, and bare `tics=` or `seed=` options select bot races.
 

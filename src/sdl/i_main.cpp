@@ -19,6 +19,11 @@
 #include "../i_system.h"
 #include "../core/string.h"
 
+// [UWP]: Resolve the internal diagnostics directory while opening the logs.
+#ifdef _UWP
+#include "../i_uwpdata.h"
+#endif
+
 #include <exception>
 
 #include <tracy/tracy/Tracy.hpp>
@@ -55,6 +60,10 @@ extern int SDL_main(int argc, char *argv[]);
 
 #ifdef LOGMESSAGES
 FILE *logstream = NULL;
+// [UWP]: Mirror the USB log into the app's internal storage.
+#ifdef _UWP
+FILE *uwp_locallogstream = NULL;
+#endif
 char logfilename[1024];
 #endif
 
@@ -152,6 +161,15 @@ static void InitLogging(void)
 #elif defined (_UWP)
 	// [UWP]: The working directory is the read-only package folder
 	logstream = fopen("E:\\ringracers\\latest-log.txt", "wt+");
+	// [UWP]: Open independently, so a missing USB log does not prevent the local mirror.
+	const char *localLogs = I_UWPLogsFolder();
+	if (localLogs)
+	{
+		char localLogPath[1024];
+		const int length = snprintf(localLogPath, sizeof localLogPath, "%s\\latest-log.txt", localLogs);
+		if (length > 0 && static_cast<size_t>(length) < sizeof localLogPath)
+			uwp_locallogstream = fopen(localLogPath, "wt+");
+	}
 #else/*defined (__unix__) || defined(__APPLE__) || defined (UNIXCOMMON)*/
 	logstream = fopen("latest-log.txt", "wt+");
 #endif/*defined (__unix__) || defined(__APPLE__) || defined (UNIXCOMMON)*/

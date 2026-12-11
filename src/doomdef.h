@@ -88,6 +88,10 @@ extern "C" {
 
 #ifdef LOGMESSAGES
 extern FILE *logstream;
+// [UWP]: A second log in LocalState for Xbox Device Portal access.
+#ifdef _UWP
+extern FILE *uwp_locallogstream;
+#endif
 extern char logfilename[1024];
 #endif
 

@@ -39,6 +39,7 @@
 #include <windows.h>
 
 #include "../i_system.h"
+#include "../i_uwpdata.h"
 #include "../i_video.h"
 #include "../g_state.h"
 
@@ -52,6 +53,9 @@ volatile INT32 i_uwpprofstartup = true; // until D_SRB2Loop, so true from the st
 
 namespace
 {
+
+// [UWP]: Set on the main thread before the sampler starts; immutable afterward.
+std::string g_localLogsDir;
 
 constexpr const char* kProfilePath = "E:\\ringracers\\uwp-profile.txt";
 constexpr auto kWriteInterval = std::chrono::seconds(20);
@@ -365,7 +369,7 @@ int UnwindStack(VirtualUnwindFn unwind, UnwindModules& modules, bool discover, u
 	return count;
 }
 
-void WriteProfile(const Profile& profile, double seconds, const char* path = kProfilePath)
+void WriteProfileStream(FILE* file, const Profile& profile, double seconds)
 {
 	struct Entry
 	{
@@ -373,13 +377,6 @@ void WriteProfile(const Profile& profile, double seconds, const char* path = kPr
 		uintptr_t offset;
 		uint32_t count;
 	};
-
-	FILE* file = fopen(path, "w");
-
-	if (!file)
-	{
-		return;
-	}
 
 	// The module each address is in, from its 64 KB region, since modules are mapped at multiples of 64 KB
 	std::vector<uintptr_t> modules;
@@ -517,8 +514,50 @@ void WriteProfile(const Profile& profile, double seconds, const char* path = kPr
 			}
 		}
 	}
+}
 
-	fclose(file);
+// [UWP]: Convert UTF-8 paths to UTF-16 for UWP-partition Win32 file APIs (MoveFileExW / DeleteFileW).
+std::wstring WidenPath(const std::string& utf8)
+{
+	const int n = MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), -1, nullptr, 0);
+	if (n <= 0)
+		return std::wstring();
+	std::wstring wide(static_cast<size_t>(n), L'\0');
+	MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), -1, &wide[0], n);
+	wide.resize(static_cast<size_t>(n) - 1);
+	return wide;
+}
+
+// [UWP]: Each destination is independent; publish local profiles only after the full write succeeds.
+void WriteProfile(const Profile& profile, double seconds, const char* path = kProfilePath)
+{
+	if (FILE* file = fopen(path, "w"))
+	{
+		WriteProfileStream(file, profile, seconds);
+		fclose(file);
+	}
+	if (!g_localLogsDir.empty())
+	{
+		const char* name = path;
+		for (const char* p = path; *p; p++)
+		{
+			if (*p == '/' || *p == '\\')
+				name = p + 1;
+		}
+		const std::wstring localWide = WidenPath(g_localLogsDir + "\\" + name);
+		const std::wstring tmpWide = localWide.empty() ? std::wstring() : localWide + L".tmp";
+		if (!tmpWide.empty())
+		{
+			if (FILE* file = _wfopen(tmpWide.c_str(), L"w"))
+			{
+				WriteProfileStream(file, profile, seconds);
+				const bool written = !ferror(file);
+				const int closed = fclose(file);
+				if (!written || closed != 0 || !MoveFileExW(tmpWide.c_str(), localWide.c_str(), MOVEFILE_REPLACE_EXISTING))
+					DeleteFileW(tmpWide.c_str());
+			}
+		}
+	}
 }
 
 void DiscoverModule(UnwindModules &modules, uintptr_t unknown)
@@ -802,6 +841,10 @@ void I_UWPStartProfiler(void)
 		I_OutputMsg("UWP: profiling without call stacks: RtlVirtualUnwind or GetCurrentThreadStackLimits is missing\n");
 	}
 
+	// [UWP]: SDL's WinRT folder lookup must stay on the main thread.
+	const char* localLogs = I_UWPLogsFolder();
+	g_localLogsDir = localLogs ? localLogs : "";
+
 	try
 	{
 		std::thread(SampleMainThread, sampler).detach();
@@ -814,8 +857,9 @@ void I_UWPStartProfiler(void)
 		return;
 	}
 
-	I_OutputMsg("UWP: profiling the main thread in startup, levels, menus and other screens about %lld times a second, written to %s every %lld s\n",
-		-10000000LL / kSampleInterval, kProfilePath, static_cast<long long>(kWriteInterval.count()));
+	I_OutputMsg("UWP: profiling the main thread in startup, levels, menus, and other screens about %lld times a second, written to %s every %lld s; LocalState mirror: %s\n",
+		-10000000LL / kSampleInterval, kProfilePath, static_cast<long long>(kWriteInterval.count()),
+		g_localLogsDir.empty() ? "unavailable" : g_localLogsDir.c_str());
 }
 
 void I_UWPTakeProfilerStats(INT32 *samples, double *pausedms)
@@ -1140,6 +1184,8 @@ void I_UWPTakeProcessorStats(char *buffer, size_t size)
 // latest-log.txt and leaves the rest as before. If something catches the exception, the game carries on, so a logged
 // "crash" that the game survived wasn't one.
 extern "C" FILE *logstream;
+// [UWP]: The overflow path writes directly without formatting or allocation.
+extern "C" FILE *uwp_locallogstream;
 
 namespace
 {
@@ -1222,6 +1268,11 @@ long CALLBACK LogCrash(EXCEPTION_POINTERS* info)
 		{
 			fputs("UWP: crash: stack overflow\n", logstream);
 			fflush(logstream);
+		}
+		if (uwp_locallogstream)
+		{
+			fputs("UWP: crash: stack overflow\n", uwp_locallogstream);
+			fflush(uwp_locallogstream);
 		}
 		return EXCEPTION_CONTINUE_SEARCH;
 	}

@@ -51,6 +51,11 @@
 #include "r_main.h"
 #include "z_zone.h"
 
+// [UWP]: Mirror benchmark results into the Portal-accessible diagnostics folder.
+#ifdef _UWP
+#include "i_uwpdata.h"
+#endif
+
 #ifdef HWRENDER
 #include "hardware/hw_batching.h"
 #include "hardware/hw_driver.h"
@@ -105,6 +110,15 @@ std::string HomePath(const std::string& relative)
 {
 	return std::string(srb2home) + PATHSEP + relative;
 }
+
+// [UWP]: Only the main thread resolves the cached LocalState directory.
+#ifdef _UWP
+std::string LocalBenchPath(const char* name)
+{
+	const char* localLogs = I_UWPLogsFolder();
+	return localLogs ? std::string(localLogs) + PATHSEP + name : "";
+}
+#endif
 
 // Start each run without results or a profile left over from an earlier run.
 void ClearBenchFile(const std::string& path)
@@ -286,6 +300,21 @@ void PutBackSettings()
 	}
 }
 
+// [ZE]: Share the table writer so each UWP destination can succeed independently.
+void WriteTableToPath(const std::string& path, const std::string& text)
+{
+	if (FILE* file = std::fopen(path.c_str(), "w"))
+	{
+		std::fputs(text.c_str(), file);
+		std::fclose(file);
+		CONS_Printf("Benchmark table saved to '%s'\n", path.c_str());
+	}
+	else
+	{
+		CONS_Alert(CONS_WARNING, "BENCH: could not write %s\n", path.c_str());
+	}
+}
+
 void WriteTable(bool stoppedEarly)
 {
 	if (g_run.results.empty())
@@ -299,24 +328,19 @@ void WriteTable(bool stoppedEarly)
 		text += "\nThe run was stopped before its last step.\n";
 	}
 
-	const std::string path = HomePath("bench-results.txt");
-	if (FILE* file = std::fopen(path.c_str(), "w"))
-	{
-		std::fputs(text.c_str(), file);
-		std::fclose(file);
-		CONS_Printf("Benchmark table saved to '%s'\n", path.c_str());
-	}
-	else
-	{
-		CONS_Alert(CONS_WARNING, "BENCH: could not write %s\n", path.c_str());
-	}
+	WriteTableToPath(HomePath("bench-results.txt"), text);
+#ifdef _UWP
+	// [UWP]: A failed USB write must not prevent the local mirror.
+	const std::string local = LocalBenchPath("bench-results.txt");
+	if (!local.empty())
+		WriteTableToPath(local, text);
+#endif
 }
 
 // Adds a step's row to bench-results.csv, which a run starts when there is none. A file with another header than this
 // build's is left alone, since a row of other columns would make its columns wrong.
-void AppendCsv(const bench::Result& result)
+void AppendCsvToPath(const std::string& path, const bench::Result& result)
 {
-	const std::string path = HomePath("bench-results.csv");
 	const std::string header = bench::CsvHeader();
 	bool needsHeader = !FIL_FileExists(path.c_str());
 
@@ -362,6 +386,17 @@ void AppendCsv(const bench::Result& result)
 	{
 		CONS_Alert(CONS_WARNING, "BENCH: could not write %s\n", path.c_str());
 	}
+}
+
+void AppendCsv(const bench::Result& result)
+{
+	AppendCsvToPath(HomePath("bench-results.csv"), result);
+#ifdef _UWP
+	// [UWP]: Append every completed step to both result files.
+	const std::string local = LocalBenchPath("bench-results.csv");
+	if (!local.empty())
+		AppendCsvToPath(local, result);
+#endif
 }
 
 void LogResult(const bench::Result& r)
@@ -715,6 +750,13 @@ void Start(const bench::Request& request)
 #ifdef _UWP
 	// [UWP]: Clear the sampler's last benchmark profile before the new run starts.
 	ClearBenchFile(HomePath("bench-profile.txt"));
+	// [UWP]: Clear mirrors with the USB outputs, including a run stopped before its first step.
+	for (const char* name : {"bench-results.csv", "bench-results.txt", "bench-profile.txt"})
+	{
+		const std::string local = LocalBenchPath(name);
+		if (!local.empty())
+			ClearBenchFile(local);
+	}
 #endif
 
 	CONS_Printf("Benchmark: %u steps, %s, saving to '%s' and '%s'\n", static_cast<unsigned>(g_run.steps.size()),

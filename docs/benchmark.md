@@ -80,8 +80,12 @@ In the game folder:
   `uwp/tools/profile-report.py`), with samples while a level played only. VibeRant D3D's 3D view is split into
   "3D view (models on)" and "3D view (models off)".
 
-Each run also removes the previous `bench-profile.txt` on Xbox before it starts, so an interrupted run leaves no
-stale results or profile from an earlier run.
+On Xbox, all three benchmark output files are also written to `<LocalState>\logs` for retrieval through Xbox
+Device Portal. The local copies are written even when the USB destination cannot be opened, and profiles are
+published after a complete write. `latest-log.txt` and `uwp-profile.txt` are mirrored there too.
+
+Each run clears the previous benchmark CSV, table, and Xbox profile before it starts, including the local mirrors,
+so an interrupted run leaves no stale results or profile from an earlier run.
 
 A step is measured from when its level is ready (after the loading and the wipe) to when its replay ends or its race
 has run its tics. The columns of the CSV:

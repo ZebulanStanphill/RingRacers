@@ -1245,6 +1245,15 @@ void I_OutputMsg(const char *fmt, ...)
 		fflush(logstream);
 		(void)d;
 	}
+// [UWP]: Flush each message to the Portal-accessible mirror as well.
+#ifdef _UWP
+	if (uwp_locallogstream)
+	{
+		size_t d = fwrite(txt, len, 1, uwp_locallogstream);
+		fflush(uwp_locallogstream);
+		(void)d;
+	}
+#endif
 #endif
 
 // [UWP]: Adds the time spent logging to the total.
@@ -2340,6 +2349,14 @@ void I_ShutdownSystem(void)
 		fclose(logstream);
 		logstream = NULL;
 	}
+// [UWP]: Close the local mirror even when the USB log could not be opened.
+#ifdef _UWP
+	if (uwp_locallogstream)
+	{
+		fclose(uwp_locallogstream);
+		uwp_locallogstream = NULL;
+	}
+#endif
 #endif
 
 }

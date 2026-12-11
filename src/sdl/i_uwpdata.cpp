@@ -404,6 +404,35 @@ const char* I_UWPLocalFolder(void)
 	return g_localRoot[0] ? g_localRoot : nullptr;
 }
 
+// [UWP]: Logging and profiler startup call this on the main thread; no log recursion on success.
+const char* I_UWPLogsFolder(void)
+{
+	static bool prepared;
+	static char logsDir[MAX_WADPATH];
+	if (!prepared)
+	{
+		prepared = true;
+		const char* local = I_UWPLocalFolder();
+		if (local)
+		{
+			const int length = snprintf(logsDir, sizeof logsDir, "%s\\logs", local);
+			if (length < 0 || static_cast<size_t>(length) >= sizeof logsDir)
+			{
+				logsDir[0] = '\0';
+			}
+			else
+			{
+				const std::wstring wide = Widen(logsDir);
+				if (wide.empty() || (!CreateDirectoryW(wide.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS))
+				{
+					logsDir[0] = '\0';
+				}
+			}
+		}
+	}
+	return logsDir[0] ? logsDir : nullptr;
+}
+
 const char* I_UWPDataResolve(const char* source, const char* expectedmd5)
 {
 	if (g_numEntries == kMaxEntries || strlen(source) >= sizeof g_entries[0].source)
