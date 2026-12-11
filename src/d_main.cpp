@@ -1296,7 +1296,7 @@ void D_SRB2Loop(void)
 	// Pushing of + parameters is now done back in D_SRB2Main, not here.
 
 #ifdef _UWP
-	// [UWP]: The profiler started in D_SRB2Main; this ends its startup phase, however D_SRB2Main returned
+	// [UWP]: Startup has ended before the profiler starts below; clear the startup flag and finish the header cache.
 	i_uwpprofstartup = false;
 	W_UWPHeaderCacheFinish(); // saves the startup lump header cache and stops using it
 #endif
@@ -1336,6 +1336,13 @@ void D_SRB2Loop(void)
 	S_SetMasterVolume();
 	S_SetMusicVolume();
 	S_SetSfxVolume();
+
+#ifdef _UWP
+	// [UWP]: Start the sampling profiler only after startup DLL loads, graphics/ANGLE init, and the first frame finish.
+	// Suspending the CoreWindow UI thread during D_SRB2Main can deadlock on the Windows loader lock if stack unwinding
+	// faults while a DLL is loading, leaving the console stuck on a black screen.
+	I_UWPStartProfiler();
+#endif
 
 	for (;;)
 	{
@@ -2250,8 +2257,6 @@ void D_SRB2Main(void)
 	Z_Init();
 #ifdef _UWP
 	I_UWPRequireGameMode();
-	// [UWP]: Logging and Z_Init's UWP log lines are up; the profiler samples startup until D_SRB2Loop
-	I_UWPStartProfiler();
 #endif
 	CON_SetLoadingProgress(LOADED_ZINIT);
 

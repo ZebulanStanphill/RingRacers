@@ -11,10 +11,11 @@
 /// A thread pauses the main thread about 50 times a second and records the address it was running, the calls
 /// that led there (found with the unwind data of each module), and what it was doing (uwpprofphase_t). Every 20
 /// seconds, it writes how many samples it took at each address and with each call stack while a level was being
-/// played, for each renderer (Software, VibeRant D3D), to E:\ringracers\uwp-profile.txt. It starts at the beginning of
-/// startup and also samples that, under the phase "startup" and no renderer, until the main loop begins. Samples at
-/// any other time (menus, the title screen, a paused or loading level, intermission, voting, the podium, cutscenes)
-/// are recorded the same way, under a phase named for the game state (uwpprofphase_t) and the current renderer.
+/// played, for each renderer (Software, VibeRant D3D), to E:\ringracers\uwp-profile.txt. It starts when the main loop
+/// begins (after startup DLL loads and graphics initialization finish, so pausing the main thread cannot deadlock on
+/// the Windows loader lock) and records samples in levels as well as menus, the title screen, a paused or loading
+/// level, intermission, voting, the podium, and cutscenes, under a phase named for the game state (uwpprofphase_t) and
+/// the current renderer.
 /// Addresses are written as
 /// offsets into their module, which for the game itself (ring-racers-ze.exe) ring-racers-ze.map from the same build
 /// maps to functions. Each sample pauses the main thread for about 0.25 ms on Xbox, so sampling more often slows the
@@ -216,7 +217,6 @@ struct Sampler
 std::mutex g_driverMutex;
 HANDLE g_driverThread;
 uintptr_t g_driverStackLow, g_driverStackHigh;
-std::atomic<bool> g_profileDriver{false};
 
 using Stack = std::array<uintptr_t, kMaxFrames>;
 
@@ -320,6 +320,11 @@ int UnwindStack(VirtualUnwindFn unwind, UnwindModules& modules, bool discover, u
 		{
 			const uintptr_t pc = context->Rip;
 			const DWORD64 sp = context->Rsp;
+			// Avoid touching out-of-range stack memory in either RtlVirtualUnwind or the leaf-function path.
+			if (sp < stacklow || sp >= stackhigh)
+			{
+				break;
+			}
 			const UnwindModule* module = modules.find(pc);
 
 			if (!module && discover)
@@ -627,7 +632,7 @@ void SampleMainThread(Sampler sampler)
 	modules.add(reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)));
 	g_samplerthreadid = GetCurrentThreadId();
 
-	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
 
 	// Sleep() can take as long as the system timer's period, which is often 15 ms
 	HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
@@ -786,8 +791,6 @@ void I_UWPBenchProfileFinish(const char *path)
 
 void I_UWPProfileDriverThread(boolean active)
 {
-	if (!g_profileDriver)
-		return;
 	std::lock_guard<std::mutex> lock(g_driverMutex);
 	if (g_driverThread)
 	{
@@ -848,7 +851,6 @@ void I_UWPStartProfiler(void)
 	try
 	{
 		std::thread(SampleMainThread, sampler).detach();
-		g_profileDriver = true;
 	}
 	catch (const std::system_error& error)
 	{
@@ -857,7 +859,7 @@ void I_UWPStartProfiler(void)
 		return;
 	}
 
-	I_OutputMsg("UWP: profiling the main thread in startup, levels, menus, and other screens about %lld times a second, written to %s every %lld s; LocalState mirror: %s\n",
+	I_OutputMsg("UWP: profiling the main thread in levels, menus, and other screens about %lld times a second, written to %s every %lld s; LocalState mirror: %s\n",
 		-10000000LL / kSampleInterval, kProfilePath, static_cast<long long>(kWriteInterval.count()),
 		g_localLogsDir.empty() ? "unavailable" : g_localLogsDir.c_str());
 }
