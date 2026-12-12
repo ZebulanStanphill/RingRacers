@@ -23,6 +23,10 @@ def run(home, *args, interrupt=False):
                         raise RuntimeError("Bot race did not start")
                     time.sleep(0.2)
                 os.killpg(game.pid, signal.SIGTERM)
+                # The Linux crash monitor may exit before its game child flushes the log.
+                deadline = time.monotonic() + 20
+                while b"I_ShutdownSystem(): end of logstream" not in log.read_bytes() and time.monotonic() < deadline:
+                    time.sleep(0.1)
             status = game.wait(timeout=90)
             text = log.read_bytes()
             if (not interrupt and status) or b"I_ShutdownSystem(): end of logstream" not in text:
