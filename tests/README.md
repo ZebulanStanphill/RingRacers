@@ -2774,3 +2774,5 @@ cell linked since the last reset. Four negative controls miss a link, forget
 other objects on unlink, break resets, or exclude a boundary. Generation audits every
 `polyblocklinks` occurrence under `src/`, rejecting new aliases and writers,
 and requires a bounds reset immediately after each allocation or pointer reset.
+Both position checks must advance the visit stamp outside the guarded loop.
+The test also checks that an invalid polyobject never expands the bounds.

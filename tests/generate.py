@@ -773,6 +773,13 @@ def generate_polyobj_bounds(engine, templates, output):
                     raise ValueError("polyblocklinks writes moved outside audited setup functions")
         else:
             raise ValueError("New polyblocklinks reader/writer needs audit: " + rel)
+    game = Source(engine / "src/p_map.c")
+    for name in ("P_CheckPosition", "P_CheckCameraPosition"):
+        body = re.sub(r"\s+", "", blank_syntax(game.function(name)))
+        guard = ("validcount++;if(P_PolyobjBlockRangeOverlaps(xl,xh,yl,yh))"
+                 "for(by=yl;by<=yh;by++)")
+        if body.count(guard) != 1:
+            raise ValueError(name + " must advance the stamp even when the polyobject walk is empty")
     poly = Source(engine / "src/p_polyobj.c")
     production = poly.section("// [ZE]: Bound every cell linked", "// Inserts a polyobject")
     production += poly.function("Polyobj_linkToBlockmap") + poly.function("Polyobj_removeFromBlockmap")

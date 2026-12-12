@@ -42,6 +42,10 @@ int main() {
  P_ResetPolyobjBlockBounds();
  assert(!P_PolyobjBlockRangeOverlaps(0,7,0,6));
  int minx=INT32_MAX,maxx=INT32_MIN,miny=INT32_MAX,maxy=INT32_MIN;
+ storage[0].isBad=true;
+ Polyobj_linkToBlockmap(&storage[0]);
+ assert(!storage[0].linked && !P_PolyobjBlockRangeOverlaps(0,7,0,6));
+ storage[0].isBad=false;
  for(int trial=0;trial<3000;trial++) {
   int id=rng()%4; auto *po=&storage[id];
   Polyobj_removeFromBlockmap(po);
