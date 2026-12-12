@@ -1,0 +1,70 @@
+#include <array>
+#include <cassert>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <limits>
+#include "hardware/hw_glob.h"
+#include "p_slopes.h"
+#undef assert
+#define assert(x) do { if (!(x)) { puts("CHECK FAILED: " #x); std::exit(1); } } while (0)
+fixed_t P_GetSlopeZAt(const pslope_t *,fixed_t x,fixed_t y) { return fixed_t((INT64(x)+INT64(y))/7); }
+@@PRODUCTION@@
+namespace baseline {
+@@REFERENCE@@
+static void fill(FOutVector *v3d,const polyvertex_t *pv,INT32 nrPlaneVerts,float height,boolean texflat,
+ angle_t angle,pslope_t *slope,float fflatwidth,float fflatheight,float flatxref,float flatyref,
+ float scrollx,float scrolly,double anglecos,double anglesin) {
+ float tempxsow,tempytow; fixed_t fixedheight;
+ for(INT32 i=0;i<nrPlaneVerts;i++,pv++,v3d++) SETUP3DVERT(v3d,pv->x,pv->y);
+}
+#undef SETUP3DVERT
+}
+int main() {
+#ifdef RR_TEST_FMA
+ if(!__builtin_cpu_supports("fma")) { puts("FMA unavailable; contraction case skipped");return 77; }
+#endif
+ std::mt19937 rng(993018); pslope_t slope{};
+ constexpr std::array<INT32,14> dims{1,2,4,16,64,256,1024,32768,3,63,100,257,-64,-32768};
+ constexpr std::array<float,14> edges{0.0f,-0.0f,1.0f,-1.0f,64.0f,-64.0f,32767.0f,-32767.0f,0.00001f,-0.00001f,1e-35f,-1e-35f,128.25f,-512.875f};
+ std::array<FOutVector,16> ref{},got{}; std::array<polyvertex_t,16> pv{};
+ for(auto w:dims) for(auto h:dims) for(int tex=0;tex<2;tex++) for(int ang=0;ang<2;ang++) for(int sl=0;sl<2;sl++) for(int trial=0;trial<12;trial++) {
+  for(size_t i=0;i<pv.size();i++) {
+   pv[i].x=trial==0?edges[i%edges.size()]:float(int(rng()%600000)-300000)/10.0f;
+   pv[i].y=trial==0?edges[(i+5)%edges.size()]:float(int(rng()%600000)-300000)/10.0f;
+  }
+  const bool pow2=w>0 && h>0 && (w&(w-1))==0 && (h&(h-1))==0;
+  float fw=float(w),fh=float(h),iw=1.0f/fw,ih=1.0f/fh;
+  float xr=float((fixed_t(pv[0].x)&~63)/fw),yr=float((fixed_t(pv[0].y)&~63)/fh);
+  float nx=float(int(rng()%100000)-50000),ny=float(int(rng()%100000)-50000);
+  float sx=nx/fw,sy=ny/fh;
+  float axr=pow2?HWR_PlaneScale(float(fixed_t(pv[0].x)&~63),iw):xr;
+  float ayr=pow2?HWR_PlaneScale(float(fixed_t(pv[0].y)&~63),ih):yr;
+  float asx=pow2?HWR_PlaneScale(nx,iw):sx,asy=pow2?HWR_PlaneScale(ny,ih):sy;
+  double c=cos(0.23456789),s=sin(0.23456789);
+  if(ang) { float x=xr,y=yr; xr=x*c-y*s;yr=x*s+y*c;
+   x=axr;y=ayr;axr=x*c-y*s;ayr=x*s+y*c;
+  }
+  memset(ref.data(),0xA5,sizeof(ref));memset(got.data(),0xA5,sizeof(got));
+  baseline::fill(ref.data(),pv.data(),16,-22.25f,tex,ang,sl?&slope:nullptr,fw,fh,xr,yr,sx,sy,c,s);
+  HWR_FillPlaneVerts(got.data(),pv.data(),16,-22.25f,tex,ang,sl?&slope:nullptr,pow2,fw,fh,iw,ih,axr,ayr,asx,asy,c,s);
+  assert(memcmp(ref.data(),got.data(),sizeof(ref))==0);
+ }
+ // Large finite values only on unsloped paths, where upstream does not convert them to fixed_t.
+ for(int n=0;n<10000;n++) {
+  for(auto &p:pv) { p.x=float(int(rng()))*1024.0f; p.y=float(int(rng()))*1024.0f; }
+  baseline::fill(ref.data(),pv.data(),16,0,true,0,nullptr,64,256,0,0,0,0,1,0);
+  HWR_FillPlaneVerts(got.data(),pv.data(),16,0,true,0,nullptr,true,64,256,1.0f/64,1.0f/256,0,0,0,0,1,0);
+  assert(memcmp(ref.data(),got.data(),sizeof(ref))==0);
+ }
+ // Force separate rounding at a subnormal tie; volatile inputs prevent constant folding.
+ volatile float tiny=std::numeric_limits<float>::denorm_min(), two=2.0f;
+ for(auto &p:pv) { p.x=tiny;p.y=tiny; }
+ float width=two,offset=tiny,reciprocal=1.0f/width;
+ baseline::fill(ref.data(),pv.data(),16,0,true,0,nullptr,width,width,0,0,offset,offset,1,0);
+ HWR_FillPlaneVerts(got.data(),pv.data(),16,0,true,0,nullptr,true,width,width,reciprocal,reciprocal,0,0,offset,offset,1,0);
+ assert(memcmp(ref.data(),got.data(),sizeof(ref))==0);
+ puts("render_plane_verts: complete FOutVector bytes match frozen SETUP3DVERT");
+}

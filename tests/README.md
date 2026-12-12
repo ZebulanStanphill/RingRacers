@@ -2761,3 +2761,28 @@ installs the pinned packages and configures with `-DRR_REQUIRE_MAP_SWEEP_TESTS=O
 then stops the configuration with the import error instead. Locally the option is off by default. Regenerate the ghost list and schedules from
 a copy of the official `staffghosts.pk3` with `python3 tests/map-sweep/ghosts.py staffghosts.pk3 > ghosts.txt` and
 `--schedules > schedules.json`.
+
+### Plane vertices and model colors
+
+`render_plane_verts` extracts the production vertex helper and compares complete
+`FOutVector` bytes with the frozen `SETUP3DVERT` macro. It crosses fourteen signed
+integer dimensions on each axis with texture/flat, rotated/unrotated, and
+sloped/flat cases, signed zeros, tiny values, negative coordinates, and large
+unsloped coordinates. Four controls reverse texture t, multiply for non-power
+sizes, omit the classic-flat reference, and omit slopes. Dividing by a positive
+power of two and multiplying by its exactly represented reciprocal round the
+same exact real value; all other dimensions retain division. Rotations retain
+the original double intermediates, and all float additions retain their grouping.
+`plane_batch_polygon` and its six controls continue checking batch ownership
+and the text between the reserve and commit calls. Horizon vertices retain the
+original general macro.
+
+`render_plane_verts_contract` repeats the byte comparison with floating-point
+contraction enabled (and FMA on supported x86 CPUs). The reciprocal scale helper
+prevents contraction across its rounded float product, while rotation retains
+the original contraction mode. This keeps multiply-plus-scroll from rounding
+once where upstream's divide-plus-scroll rounded twice.
+
+The contraction control removes that barrier and must differ from the frozen
+vertices on FMA hardware; older x86 CPUs skip these two contraction cases.
+Reference-coordinate and scroll scales use the same rounding barrier.

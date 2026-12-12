@@ -737,11 +737,30 @@ def generate_thing_dist_bounds(engine, templates, output):
     }, output / "thing_dist_bounds.cpp")
 
 
+def generate_render_plane_verts(engine, templates, output):
+    main = Source(engine / "src/hardware/hw_main.c")
+    production = main.function("HWR_PlaneScale") + main.function("HWR_FillPlaneVerts")
+    parts = {"PRODUCTION": production, "REFERENCE": (templates.parent / "fixtures/render-plane-verts-baseline.c").read_text()}
+    render(templates / "render_plane_verts.cpp.in", parts, output / "render_plane_verts.cpp")
+    mutations = {
+        "wrong_t": ("-(HWR_PlaneScale(vy, invh))", "(HWR_PlaneScale(vy, invh))", 1),
+        "nonpow_multiply": ("if (pow2_dims)", "if (true)", 1),
+        "no_flatref": ("- flatxref", "- 0.0f", 2),
+        "no_slope": ("if (slope)", "if (false)", 1),
+        "contract_unsafe": ("HWR_PlaneScale(vx, invw)", "(vx * invw)", 2),
+    }
+    for name, (old, new, count) in mutations.items():
+        if production.count(old) != count:
+            raise ValueError("Could not mutate plane vertices: " + name)
+        render(templates / "render_plane_verts.cpp.in", {**parts, "PRODUCTION": production.replace(old,new)}, output / ("render_plane_verts_" + name + ".cpp"))
+
+
 def generate(engine, output):
     output.mkdir(parents=True, exist_ok=True)
     templates = Path(__file__).parent / "templates"
     generate_fixture(templates.parent / "fixtures", output)
     generate_title(engine, output, templates, render, function_section)
+    generate_render_plane_verts(engine, templates, output)
     generate_pathfind(engine, templates, output)
     generate_waypoint_memo(engine, templates, output)
     generate_waypoint_best(engine, templates, output)
