@@ -856,6 +856,17 @@ Use the CTest filter under Running to select the cases below by name.
   buffer. Six additional controls request a subsector, corrupt a coordinate, or skip writing the interpolated fields;
   generation also rejects hardware calls to the ordinary entry points and reads of an interpolation state's subsector,
   with negative controls for both forms.
+- **Sector action availability:** `sector_actions_fast` extracts the production summaries (`P_ClearSectorActions`,
+  `P_MarkSectorActionsDirty`, `P_RefreshSectorActions`) and `P_CheckMobjTouchingSectorActions`, uses the engine's
+  sector, FOF, and polyobject types, and compares observable action order with a frozen dispatch on 4,000 randomized
+  calls. Directed cases check empty action sets before any subsector access, direct actions, FOF control sectors,
+  moving polyobjects, non-continuous actions, lazy dirty rebuilds (including ACS `SetSectorProperty` and Lua mutation
+  patterns), teleport returns, spectators, and NO CONTEST. An unreadable inactive sector proves the local bit test
+  avoids sector reads on POSIX. Refreshes reuse their allocation, clear old bits, and stay conservative during
+  `levelloading` without reading a poisoned old-level polyobject pointer. Seven negative controls remove the load
+  guard, FOF scan, polyobject scan, non-continuous flag, bit clearing, validity clearing, or lazy dirty rebuild.
+  Generation audits all of `src/` for sector `action` and `activation` writers (including ACS `PROP_INT` macros) and
+  checks both load-completion paths, teardown, save-load/reset, Lua, and ACS hooks.
 - **Wipe math:** translate the production `PSWipeFull` HLSL function to native
   Clang vector arithmetic, with CPU texture sampling stubs. Compare against an
   independent scalar color oracle for crossfade, inversion, Mega Drive black/white

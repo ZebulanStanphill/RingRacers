@@ -2963,6 +2963,7 @@ static void P_NetUnArchiveWorld(savebuffer_t *save)
 	}
 
 	UnArchiveSectors(save);
+	P_MarkSectorActionsDirty(); // [ZE]: Invalidate summaries after all saved action and activation writes.
 	UnArchiveLines(save);
 
 	TracyCZoneEnd(__zone);
@@ -7201,6 +7202,8 @@ static boolean P_NetUnArchiveMisc(savebuffer_t *save, boolean reloading)
 				}
 			}
 		}
+
+		P_MarkSectorActionsDirty(); // [ZE]: Invalidate sector action and activation summaries after reset.
 
 		line_t *li = lines;
 		line_t *spawnli = spawnlines;

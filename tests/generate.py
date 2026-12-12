@@ -819,6 +819,67 @@ def generate(engine, output):
         "ASSUME_HEAD_ALIVE": thing_walk_control("AssumeHeadAliveWalk", head_alive, "boolean mobj_alive = true;"),
     }, output / "thing_walk.cpp")
     spec_source = Source(engine / "src/p_spec.c")
+    sector_summary = spec_source.section("// [ZE]: Conservative summaries of action availability", "static boolean P_AllowSpecialEnter")
+    sector_entry = spec_source.function("P_CheckMobjTouchingSectorActions")
+    sector_parts = {
+        "CAN_ACTIVATE": spec_source.function("P_CanActivateSpecial"),
+        "CONTINUOUS": spec_source.function("P_SectorActionIsContinuous"),
+        "BASELINE": (templates.parent / "fixtures/sector-actions-baseline.c").read_text(),
+    }
+    render(templates / "sector_actions_fast.cpp.in", {
+        **sector_parts, "PRODUCTION": sector_summary + sector_entry,
+    }, output / "sector_actions_fast.cpp")
+    sector_controls = {
+        "during_load": ("levelloading || !sectors || numsectors == 0", "!sectors || numsectors == 0"),
+        "no_fof": ("for (rover = sectors[i].ffloors; !active && rover; rover = rover->next)",
+                   "for (rover = NULL; !active && rover; rover = rover->next)"),
+        "no_polyobj": ("PolyObjects && i < (size_t)numPolyObjects", "false"),
+        "no_noncontinuous": ("continuous ? !p_has_continuous_sector_action : !p_has_noncontinuous_sector_action",
+                             "((void)p_has_noncontinuous_sector_action, !p_has_continuous_sector_action)"),
+        "stale_bits": ("memset(sector_continuous_bits, 0, (numsectors + 7) / 8);", "(void)0;"),
+        "uncleared_valid": ("p_sector_actions_valid = false;\n\tp_sector_actions_dirty = false;",
+                            "p_sector_actions_valid = true;\n\tp_sector_actions_dirty = false;"),
+        "no_dirty_rebuild": ("if (p_sector_actions_dirty)\n\t\t\tP_RefreshSectorActions();",
+                             "(void)p_sector_actions_dirty;"),
+    }
+    for name, (old, new) in sector_controls.items():
+        implementation = sector_summary + sector_entry
+        if implementation.count(old) != 1:
+            raise ValueError("Missing sector action control: " + old)
+        render(templates / "sector_actions_fast.cpp.in", {
+            **sector_parts, "PRODUCTION": implementation.replace(old, new),
+        }, output / f"sector_actions_fast_{name}.cpp")
+    # Enabling writes across the entire engine must invalidate/refresh before another sector action dispatch.
+    for filename, name, count in (("p_setup.cpp", "P_RefreshSectorActions();", 2),
+                                   ("p_setup.cpp", "P_ClearSectorActions();", 1),
+                                   ("p_saveg.cpp", "P_MarkSectorActionsDirty();", 2),
+                                   ("lua_maplib.c", "P_MarkSectorActionsDirty();", 2),
+                                   ("acs/call-funcs.cpp", "P_MarkSectorActionsDirty();", 1)):
+        if blank_syntax(Source(engine / ("src/" + filename)).text).count(name) != count:
+            raise ValueError("Sector action lifecycle hook count changed: " + filename + " " + name)
+    completion = blank_syntax(Source(engine / "src/p_setup.cpp").text)
+    if len(re.findall(r"levelloading\s*=\s*false;\s*P_RefreshSectorActions\(\);", completion)) != 2:
+        raise ValueError("Both level-load completion paths must build sector action summaries")
+    acs_setter = blank_syntax(Source(engine / "src/acs/call-funcs.cpp").function("CallFunc_SetSectorProperty"))
+    if not re.search(r"property\s*==\s*SECTOR_PROP_ACTIVATION\s*\|\|\s*property\s*==\s*SECTOR_PROP_ACTION\)\s*\{\s*P_MarkSectorActionsDirty\(\);", acs_setter):
+        raise ValueError("ACS CallFunc_SetSectorProperty must invalidate sector actions for action and activation writes")
+    # Audit all engine sources for any unaudited write to a sector's action or activation field (including macros).
+    audited_sector_writers = {
+        "src/p_setup.cpp", "src/p_saveg.cpp", "src/p_spec.c", "src/lua_maplib.c", "src/acs/call-funcs.cpp",
+    }
+    sector_write_pat = re.compile(
+        r"(?:\b(?:sec\w*|ss|sc|s|sectors\s*\[[^\]]+\])\s*(?:->|\.)\s*(?:action|activation)\s*(?:=|\|=|&=)\s*(?!=)"
+        r"|\bPROP_INT\s*\([^,]+,\s*(?:action|activation)\s*\))"
+    )
+    for src_path in sorted((engine / "src").rglob("*")):
+        if src_path.suffix not in (".c", ".cpp"):
+            continue
+        rel = src_path.relative_to(engine).as_posix()
+        if rel in audited_sector_writers:
+            continue
+        text = blank_syntax(src_path.read_text(encoding="utf-8", errors="ignore"))
+        if sector_write_pat.search(text):
+            raise ValueError("Unaudited sector action/activation write in " + rel)
     scroll = spec_source.function("T_Scroll")
     skip = "(MF_NOCLIP | MF_NOGRAVITY))\n"
     empty_skip = "if (!psec->touching_thinglist)"

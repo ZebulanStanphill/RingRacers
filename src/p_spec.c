@@ -5767,6 +5767,90 @@ static boolean P_SectorActionIsContinuous(sector_t *sec)
 	return ((sec->activation & SECSPAC_TRIGGERMASK) == SECSPAC_CONTINUOUSSPECIAL);
 }
 
+// [ZE]: Conservative summaries of action availability, invalidated lazily at every enabling write.
+// Once-special activation only clears action, so stale positives remain safe.
+static UINT8 *sector_continuous_bits = NULL;
+static size_t sector_continuous_bits_count = 0;
+static boolean p_sector_actions_valid = false;
+static boolean p_sector_actions_dirty = false;
+static boolean p_has_continuous_sector_action = true;
+static boolean p_has_noncontinuous_sector_action = true;
+static boolean p_has_continuous_polyobj_action = true;
+
+void P_ClearSectorActions(void)
+{
+	sector_continuous_bits = NULL;
+	sector_continuous_bits_count = 0;
+	p_sector_actions_valid = false;
+	p_sector_actions_dirty = false;
+	p_has_continuous_sector_action = true;
+	p_has_noncontinuous_sector_action = true;
+	p_has_continuous_polyobj_action = true;
+}
+
+void P_MarkSectorActionsDirty(void)
+{
+	p_sector_actions_dirty = true;
+}
+
+void P_RefreshSectorActions(void)
+{
+	size_t i;
+	// [ZE]: Lua spawn hooks run before polyobjects are reinitialized and while FOF lists can still grow.
+	if (levelloading || !sectors || numsectors == 0)
+	{
+		P_ClearSectorActions();
+		return;
+	}
+
+	if (sector_continuous_bits != NULL && sector_continuous_bits_count == numsectors)
+		memset(sector_continuous_bits, 0, (numsectors + 7) / 8);
+	else
+	{
+		sector_continuous_bits = Z_Calloc((numsectors + 7) / 8, PU_LEVEL, NULL);
+		sector_continuous_bits_count = numsectors;
+	}
+
+	p_has_continuous_sector_action = false;
+	p_has_noncontinuous_sector_action = false;
+	p_has_continuous_polyobj_action = false;
+	for (i = 0; i < numsectors; i++)
+	{
+		if (!P_CanActivateSpecial(sectors[i].action))
+			continue;
+		if (P_SectorActionIsContinuous(&sectors[i]))
+			p_has_continuous_sector_action = true;
+		else
+			p_has_noncontinuous_sector_action = true;
+	}
+
+	if (p_has_continuous_sector_action)
+	{
+		for (i = 0; i < numsectors; i++)
+		{
+			ffloor_t *rover;
+			boolean active = P_SectorActionIsContinuous(&sectors[i]) && P_CanActivateSpecial(sectors[i].action);
+			for (rover = sectors[i].ffloors; !active && rover; rover = rover->next)
+			{
+				sector_t *control = rover->master ? rover->master->frontsector : NULL;
+				if (control && P_SectorActionIsContinuous(control) && P_CanActivateSpecial(control->action))
+					active = true;
+			}
+			if (active)
+				sector_continuous_bits[i >> 3] |= (UINT8)(1u << (i & 7));
+		}
+		for (i = 0; PolyObjects && i < (size_t)numPolyObjects; i++)
+		{
+			polyobj_t *po = &PolyObjects[i];
+			sector_t *control = (po->lines && po->lines[0]) ? po->lines[0]->backsector : NULL;
+			if (control && P_SectorActionIsContinuous(control) && P_CanActivateSpecial(control->action))
+				p_has_continuous_polyobj_action = true;
+		}
+	}
+	p_sector_actions_dirty = false;
+	p_sector_actions_valid = true;
+}
+
 static boolean P_AllowSpecialEnter(sector_t *sec, mobj_t *thing)
 {
 	if (thing->player != NULL)
@@ -6051,12 +6135,30 @@ void P_CheckMobjTouchingSectorActions(mobj_t *mobj, boolean continuous, boolean 
 {
 	sector_t *originalsector;
 
+	// [ZE]: Rebuild lazily once after Lua, ACS, or save-state writes; with no matching action, all walks are no-ops.
+	if (p_sector_actions_valid)
+	{
+		if (p_sector_actions_dirty)
+			P_RefreshSectorActions();
+		if (p_sector_actions_valid && (continuous ? !p_has_continuous_sector_action : !p_has_noncontinuous_sector_action))
+			return;
+	}
+
 	if (mobj->subsector == NULL)
 	{
 		return;
 	}
 
 	originalsector = mobj->subsector->sector;
+
+	// [ZE]: FOF controls are included in the host bit; moving polyobjects disable this local shortcut.
+	// In valid worlds every live subsector points into sectors[0..numsectors-1].
+	if (continuous && p_sector_actions_valid && !p_has_continuous_polyobj_action && sector_continuous_bits != NULL)
+	{
+		const size_t secnum = (size_t)(originalsector - sectors);
+		if (secnum < numsectors && !(sector_continuous_bits[secnum >> 3] & (1u << (secnum & 7))))
+			return;
+	}
 
 	if (mobj->player != NULL)
 	{

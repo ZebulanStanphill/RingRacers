@@ -892,9 +892,11 @@ static int sector_set(lua_State *L)
 		break;
 	case sector_action:
 		sector->action = (INT16)luaL_checkinteger(L, 3);
+		P_MarkSectorActionsDirty(); // [ZE]: Lua may enable an action at any time.
 		break;
 	case sector_activation:
 		sector->activation = luaL_checkinteger(L, 3);
+		P_MarkSectorActionsDirty(); // [ZE]: Lua may switch between continuous and enter actions.
 		break;
 	}
 	return 0;

@@ -20,7 +20,7 @@ file(GLOB_RECURSE smoke_sources CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/a
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     ${smoke_sources} addons/shader-smoke/build.py addons/shader-smoke/D_ShaderSmoke_v1.pk3
     ${templates} fixtures/sprite-rotation-baseline.c source.py generate.py title_replay.py title_fixture.py title-shifts.ignorelist fixtures/title-map.json fixtures/title-znodes.bin fixtures/rhi_glsl_fragment_postimg.glsl fixtures/water-palace-horizons.json fixtures/water-palace-water.json
-    fixtures/block-lines-baseline.c fixtures/sector-lines-baseline.c fixtures/batch-sort-baseline.c fixtures/batch-pass-baseline.c fixtures/sprite-sort-baseline.c fixtures/sprite-draw-baseline.c fixtures/pathfind-baseline.c
+    fixtures/sector-actions-baseline.c fixtures/block-lines-baseline.c fixtures/sector-lines-baseline.c fixtures/batch-sort-baseline.c fixtures/batch-pass-baseline.c fixtures/sprite-sort-baseline.c fixtures/sprite-draw-baseline.c fixtures/pathfind-baseline.c
     fixtures/mapped-patch-baseline.c fixtures/thing-check-order-baseline.inc fixtures/thing-walk-baseline.c fixtures/node-walk-baseline.inc fixtures/sight-lines-baseline.c fixtures/sight-nodewalk-baseline.c fixtures/waypoint-best-baseline.inc fixtures/fixed-hypot-baseline.c fixtures/angle-fixed-baseline.c fixtures/fixed-angle-baseline.c fixtures/line-opening-baseline.c fixtures/thing-dist-baseline.c fixtures/scroll-baseline.c fixtures/texture-anim-baseline.c
     "${RR_SOURCE_DIR}/src/p_setup.cpp"
     "${RR_SOURCE_DIR}/src/r_defs.h"
@@ -205,6 +205,13 @@ foreach(control ${trace_controls})
 endforeach()
 regression(wipe_math wipe)
 regression(view_interpolation view_interp)
+regression(sector_actions_fast sector_actions_fast)
+file(GLOB sector_actions_fast_controls "${CMAKE_CURRENT_BINARY_DIR}/generated/sector_actions_fast_*.cpp")
+foreach(control ${sector_actions_fast_controls})
+    get_filename_component(control_name "${control}" NAME_WE)
+    regression(${control_name}_control ${control_name})
+    set_tests_properties(${control_name}_control PROPERTIES PASS_REGULAR_EXPRESSION "CHECK FAILED:")
+endforeach()
 regression(interp_static interp_static)
 # The same test against copies of the production text with one piece of the shortcut's condition broken each (tests/generate.py)
 file(GLOB interp_static_controls "${CMAKE_CURRENT_BINARY_DIR}/generated/interp_static_*.cpp")

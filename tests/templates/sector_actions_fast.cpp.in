@@ -1,0 +1,191 @@
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <vector>
+#ifndef _WIN32
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+#include "doomdef.h"
+#include "doomstat.h"
+#include "p_local.h"
+#include "p_polyobj.h"
+#include "z_zone.h"
+#define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "CHECK FAILED: %s\n", #x); std::exit(1); } } while (0)
+sector_t *sectors;
+size_t numsectors;
+polyobj_t *PolyObjects;
+INT32 numPolyObjects;
+boolean levelloading = false;
+static std::vector<void *> allocations;
+static UINT8 *TestCalloc(size_t size, INT32, void *)
+{
+    void *p = std::calloc(1, size);
+    CHECK(p != nullptr);
+    allocations.push_back(p);
+    return static_cast<UINT8 *>(p);
+}
+#undef Z_Calloc
+#define Z_Calloc(s,t,u) TestCalloc(s,t,u)
+@@CAN_ACTIVATE@@
+@@CONTINUOUS@@
+static unsigned calls;
+static std::vector<int> effects;
+static int teleportAfter;
+static subsector_t teleported;
+static void Action(sector_t *sector, boolean continuous, int kind)
+{
+    if (P_CanActivateSpecial(sector->action) && P_SectorActionIsContinuous(sector) == continuous)
+        effects.push_back(kind * 100 + (int)(sector - sectors));
+}
+static void AfterCall(mobj_t *mo)
+{
+    ++calls;
+    if ((int)calls == teleportAfter) mo->subsector = &teleported;
+}
+static void P_CheckMobj3DFloorAction(mobj_t *mo, sector_t *sec, boolean continuous, boolean)
+{
+    for (ffloor_t *rover = sec->ffloors; rover; rover = rover->next)
+        Action(rover->master->frontsector, continuous, 1);
+    AfterCall(mo);
+}
+static void P_CheckMobjPolyobjAction(mobj_t *mo, boolean continuous, boolean)
+{
+    for (INT32 i = 0; i < numPolyObjects; ++i)
+        Action(PolyObjects[i].lines[0]->backsector, continuous, 2);
+    AfterCall(mo);
+}
+static void P_CheckMobjSectorAction(mobj_t *mo, sector_t *sec, boolean continuous, boolean)
+{
+    Action(sec, continuous, 3);
+    AfterCall(mo);
+}
+#define TELEPORTED(mo) (mo->subsector->sector != originalsector)
+@@BASELINE@@
+@@PRODUCTION@@
+static void Compare(mobj_t mo, boolean continuous, int expectedCalls = -1)
+{
+    auto saved = mo;
+    calls = 0; effects.clear();
+    BaselineSectorActions(&mo, continuous, true);
+    const auto want = effects;
+    const auto destination = mo.subsector;
+    mo = saved; calls = 0; effects.clear();
+    P_CheckMobjTouchingSectorActions(&mo, continuous, true);
+    CHECK(effects == want);
+    CHECK(mo.subsector == destination);
+    if (expectedCalls >= 0) CHECK(calls == (unsigned)expectedCalls);
+}
+static void SetAction(sector_t &s, bool continuous)
+{
+    s.action = 400;
+    s.activation = static_cast<sectoractionflags_t>(continuous ? SECSPAC_CONTINUOUSSPECIAL : SECSPAC_REPEATSPECIAL);
+}
+int main()
+{
+    sector_t storage[10]{}; subsector_t sub{}; mobj_t mo{};
+    sectors = storage; numsectors = 10; sub.sector = sectors; mo.subsector = &sub;
+    teleported.sector = sectors + 9;
+    P_ClearSectorActions();
+    Compare(mo, true, 3); Compare(mo, false, 3); // conservative fallback
+    // Lua may write actions before Polyobj_InitLevel clears the old level pointer.
+    levelloading = true; P_RefreshSectorActions();
+    CHECK(!p_sector_actions_valid && !sector_continuous_bits);
+    SetAction(sectors[0], true);
+    PolyObjects = reinterpret_cast<polyobj_t *>(1); numPolyObjects = 1;
+    P_RefreshSectorActions();
+    CHECK(!p_sector_actions_valid && !sector_continuous_bits && allocations.empty());
+    PolyObjects = nullptr; numPolyObjects = 0; sectors[0].action = 0;
+    levelloading = false; P_RefreshSectorActions();
+    Compare(mo, true, 0); Compare(mo, false, 0);
+    mo.subsector = reinterpret_cast<subsector_t *>(1);
+    P_CheckMobjTouchingSectorActions(&mo, true, true); // no subsector read
+    P_CheckMobjTouchingSectorActions(&mo, false, true);
+    mo.subsector = &sub;
+    const size_t allocated = allocations.size();
+    UINT8 *buffer = sector_continuous_bits;
+    SetAction(sectors[0], true); P_RefreshSectorActions();
+    CHECK(sector_continuous_bits == buffer && allocations.size() == allocated);
+    Compare(mo, true, 3); sub.sector = sectors + 1; Compare(mo, true, 0);
+#ifndef _WIN32
+    // The host sector itself need not be readable when its bit is clear.
+    const size_t bytes = ((sizeof storage + (size_t)sysconf(_SC_PAGESIZE) - 1)
+        / (size_t)sysconf(_SC_PAGESIZE)) * (size_t)sysconf(_SC_PAGESIZE);
+    void *protectedSectors = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(protectedSectors != MAP_FAILED);
+    std::memcpy(protectedSectors, sectors, sizeof storage);
+    sectors = static_cast<sector_t *>(protectedSectors); sub.sector = sectors + 1;
+    P_RefreshSectorActions();
+    CHECK(mprotect(protectedSectors, bytes, PROT_NONE) == 0);
+    calls = 0; P_CheckMobjTouchingSectorActions(&mo, true, true); CHECK(calls == 0);
+    CHECK(munmap(protectedSectors, bytes) == 0);
+    sectors = storage; sub.sector = sectors + 1;
+#endif
+    line_t master{}; ffloor_t rover{};
+    master.frontsector = sectors; rover.master = &master; sectors[1].ffloors = &rover;
+    P_RefreshSectorActions(); Compare(mo, true, 3);
+    sub.sector = sectors + 2; Compare(mo, true, 0);
+    polyobj_t poly{}; line_t polyline{}; line_t *polylines[] = {&polyline};
+    poly.lines = polylines; polyline.backsector = sectors;
+    PolyObjects = &poly; numPolyObjects = 1;
+    P_RefreshSectorActions(); Compare(mo, true, 3); // local bit remains clear
+    numPolyObjects = 0; PolyObjects = nullptr;
+    SetAction(sectors[0], false); P_RefreshSectorActions();
+    Compare(mo, false, 3); Compare(mo, true, 0);
+    sectors[0].action = 0; P_RefreshSectorActions(); Compare(mo, false, 0);
+    SetAction(sectors[2], true); SetAction(sectors[3], true); P_RefreshSectorActions();
+    Compare(mo, true, 3);
+    sectors[2].action = 0; P_RefreshSectorActions(); Compare(mo, true, 0); // stale bits must clear
+    // Lazy dirty invalidation (Lua, ACS SetSectorProperty, and save-state restore) rebuilds once on next dispatch.
+    sectors[2].action = 0; sectors[3].action = 0; P_RefreshSectorActions();
+    sub.sector = sectors + 2; Compare(mo, true, 0); Compare(mo, false, 0);
+    // 1) Enable direct continuous action via dirty mark only (no eager refresh).
+    SetAction(sectors[2], true); P_MarkSectorActionsDirty();
+    Compare(mo, true, 3); CHECK(!p_sector_actions_dirty && allocations.size() == allocated);
+    // 2) Switch repeatable action to continuous via dirty mark only.
+    SetAction(sectors[2], false); P_MarkSectorActionsDirty();
+    Compare(mo, true, 0); Compare(mo, false, 3);
+    sectors[2].activation = static_cast<sectoractionflags_t>(SECSPAC_CONTINUOUSSPECIAL); P_MarkSectorActionsDirty();
+    Compare(mo, true, 3);
+    // 3) Enable FOF control action via dirty mark only.
+    sectors[2].action = 0; P_RefreshSectorActions();
+    sub.sector = sectors + 1; Compare(mo, true, 0);
+    SetAction(sectors[0], true); P_MarkSectorActionsDirty();
+    Compare(mo, true, 3);
+    // 4) Enable polyobject control action via dirty mark only.
+    sectors[0].action = 0; PolyObjects = &poly; numPolyObjects = 1; P_RefreshSectorActions();
+    sub.sector = sectors + 2; Compare(mo, true, 0);
+    SetAction(sectors[0], true); P_MarkSectorActionsDirty();
+    Compare(mo, true, 3);
+    numPolyObjects = 0; PolyObjects = nullptr; sectors[0].action = 0;
+    // 5) Enable non-continuous action via dirty mark only.
+    P_RefreshSectorActions(); Compare(mo, false, 0);
+    SetAction(sectors[2], false); P_MarkSectorActionsDirty();
+    Compare(mo, false, 3);
+    SetAction(sectors[2], true); P_RefreshSectorActions();
+    for (int stop : {1, 2}) { teleportAfter = stop; Compare(mo, true, stop); }
+    teleportAfter = 0;
+    player_t player{}; mo.player = &player;
+    player.spectator = true; Compare(mo, true, 0);
+    player.spectator = false; player.pflags = PF_NOCONTEST; Compare(mo, true, 0);
+    mo.player = nullptr;
+    std::mt19937 rng(0x7c2);
+    for (int n = 0; n < 2000; ++n) {
+        for (size_t i = 0; i < numsectors; ++i) {
+            sectors[i].action = (rng() % 3) ? 400 : 0;
+            sectors[i].activation = static_cast<sectoractionflags_t>(rng() % 8);
+        }
+        numPolyObjects = n & 1; PolyObjects = numPolyObjects ? &poly : nullptr;
+        sub.sector = sectors + rng() % numsectors;
+        P_MarkSectorActionsDirty(); Compare(mo, true); Compare(mo, false);
+        CHECK(allocations.size() == allocated);
+    }
+    // Empty/unbuilt worlds use the original conservative path.
+    sectors = nullptr; numsectors = 0; P_RefreshSectorActions();
+    CHECK(!p_sector_actions_valid && !sector_continuous_bits);
+    sectors = storage; numsectors = 10; P_ClearSectorActions();
+    Compare(mo, true, 3); Compare(mo, false, 3);
+    for (void *p : allocations) std::free(p);
+    std::puts("sector_actions_fast: 4000 randomized comparisons and availability, lifetime, and write-refresh cases passed");
+}

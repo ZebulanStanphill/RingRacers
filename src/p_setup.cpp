@@ -8834,6 +8834,7 @@ void P_FreeLevelState(void)
 	linecells = NULL;
 	linegroups = NULL;
 	sectorlineboxes = NULL; // [ZE]: PU_LEVEL as well.
+	P_ClearSectorActions(); // [ZE]: No summary may outlive its PU_LEVEL bitset.
 	P_BlockLinesDepth = 0;
 
 	R_InitMobjInterpolators();
@@ -9369,6 +9370,7 @@ boolean P_LoadLevel(boolean fromnetsave, boolean reloadinggamestate)
 	{
 		// Don't run P_PostLoadLevel when loading netgames.
 		levelloading = false;
+		P_RefreshSectorActions(); // [ZE]: Lua setup hooks are done; level action relationships are complete.
 	}
 
 // [UWP]: Warm level resources before the first draw and start the gameplay trace window when loading is ready.
@@ -9515,6 +9517,7 @@ void P_PostLoadLevel(void)
 
 	// We're now done loading the level.
 	levelloading = false;
+	P_RefreshSectorActions(); // [ZE]: Lua setup hooks are done; level action relationships are complete.
 
 	TracyCZoneEnd(__zone);
 }

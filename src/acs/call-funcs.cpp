@@ -3350,6 +3350,12 @@ bool CallFunc_SetSectorProperty(ACSVM::Thread *thread, const ACSVM::Word *argV, 
 
 	}
 
+	// [ZE]: ACS can enable or reclassify sector actions after level setup; mark summaries dirty once per call.
+	if (property == SECTOR_PROP_ACTIVATION || property == SECTOR_PROP_ACTION)
+	{
+		P_MarkSectorActionsDirty();
+	}
+
 	return false;
 }
 
