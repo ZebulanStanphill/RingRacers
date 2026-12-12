@@ -60,7 +60,11 @@ with tempfile.TemporaryDirectory() as tmp:
     check_settings()
     if visited() != b"F":
         raise RuntimeError("Expected an unvisited map in the fresh home")
-    result = run(home, "+bench", "bots", "RR_DEATHEGG", "off", "tics=35", "quit")
+    result = run(home, "+bench", "bots", "RR_DEATHEGG", "off", "tics=35", "quit",
+                 "+addfile", "probe.lua", "+runsoc", "probe.soc")
+    for command in (b"addfile", b"runsoc"):
+        if b"Stop the benchmark before using " + command not in result:
+            raise RuntimeError(f"Benchmark allowed a mod change through {command!r}")
     if b"BENCH: finished after 1 of 1 steps" not in result or visited() != b"F":
         raise RuntimeError("Benchmark failed or marked Death Egg visited")
     check_settings()

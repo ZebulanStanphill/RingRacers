@@ -621,6 +621,14 @@ void StartNextStep()
 				g_run.index++;
 				continue;
 			}
+			// A previous playdemo -addfiles must not switch mods under our progress snapshot.
+			if (info.addonstatus)
+			{
+				CONS_Alert(CONS_WARNING, "BENCH: skipping %s, load its matching add-ons before starting the benchmark\n",
+					name.c_str());
+				g_run.index++;
+				continue;
+			}
 		}
 		else
 		{

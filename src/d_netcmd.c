@@ -4348,6 +4348,13 @@ static void Command_RunSOC(void)
 		return;
 	}
 
+	// [ZE]: A new mod could switch saves while the benchmark holds temporary progress.
+	if (M_BenchIsActive())
+	{
+		CONS_Alert(CONS_WARNING, "Stop the benchmark before using runsoc.\n");
+		return;
+	}
+
 	if (!(netgame || multiplayer))
 	{
 		if (!P_RunSOC(fn))
@@ -4416,6 +4423,13 @@ static void Command_Addfile(void)
 	if (argc < 2)
 	{
 		CONS_Printf(M_GetText("addfile <filename.pk3/wad/lua/soc> [filename2...] [...]: Load add-ons\n"));
+		return;
+	}
+
+	// [ZE]: A new mod could switch saves while the benchmark holds temporary progress.
+	if (M_BenchIsActive())
+	{
+		CONS_Alert(CONS_WARNING, "Stop the benchmark before using addfile.\n");
 		return;
 	}
 
