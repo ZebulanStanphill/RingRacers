@@ -20,6 +20,7 @@
 #include "doomdef.h"
 #include "doomstat.h"
 #include "command.h"
+#include "m_bench.h" // [ZE]: Save the original settings during a benchmark.
 #include "console.h"
 #include "z_zone.h"
 #include "k_menu.h"
@@ -2473,6 +2474,9 @@ void CV_SaveVariables(FILE *f)
 			{
 				string = cvar->string;
 			}
+
+			// [ZE]: Quit and saveconfig can both run before a benchmark puts its settings back.
+			string = M_BenchConfigValue(cvar, string);
 
 			// Silly hack for Min/Max vars
 #define MINVAL 0

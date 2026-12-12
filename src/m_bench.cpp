@@ -82,6 +82,10 @@ struct Run
 	size_t index = 0; // of the current step
 	std::vector<bench::Result> results;
 
+	// Config saves can also happen mid-run, when restoring a network variable
+	// through the console would be too late. Keep the actual text the config used.
+	std::vector<std::pair<const consvar_t*, std::string>> config;
+
 	// Settings put back at the end
 	INT32 savedVidwait = 0;
 	INT32 savedModels = 0;
@@ -754,6 +758,19 @@ bool Start(const bench::Request& request)
 		CONS_Alert(CONS_ERROR, "Nothing to run.\n");
 		return false;
 	}
+	const auto remember = [](const consvar_t& var)
+	{
+		const char* value = var.revert.v.string ? var.revert.v.string : var.string;
+		if ((var.flags & CV_SAVE) && value)
+			g_run.config.emplace_back(&var, value);
+	};
+	remember(cv_vidwait);
+#ifdef HWRENDER
+	remember(cv_glmodels);
+#endif
+	remember(cv_maxplayers);
+	remember(cv_kartbot);
+	remember(cv_kartspeed);
 	g_run.active = true;
 
 	ClearBenchFile(HomePath("bench-results.csv"));
@@ -791,6 +808,17 @@ extern "C"
 boolean M_BenchIsActive(void)
 {
 	return g_run.active;
+}
+
+const char* M_BenchConfigValue(const consvar_t* var, const char* normal)
+{
+	if (g_run.active)
+	{
+		for (const auto& saved : g_run.config)
+			if (var == saved.first)
+				return saved.second.c_str();
+	}
+	return normal;
 }
 
 boolean M_BenchIsTransitioning(void)

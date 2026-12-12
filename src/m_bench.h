@@ -32,6 +32,10 @@ void M_BenchStopCommand(void);
 boolean M_BenchIsActive(void);
 boolean M_BenchIsTransitioning(void);
 
+// The value to save for a setting the benchmark temporarily overrides.
+struct consvar_t;
+const char *M_BenchConfigValue(const struct consvar_t *var, const char *normal);
+
 // After each game tic, and after each pass of the main loop (displayed: it drew a frame)
 void M_BenchAddTic(void);
 void M_BenchAddFrame(boolean displayed);
