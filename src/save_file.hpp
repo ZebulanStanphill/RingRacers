@@ -447,7 +447,7 @@ enum class LoadStatus
 	kRecovered, // path was missing or damaged, and path.bak was whole
 	kNotFound, // neither file exists
 	kUnreadable, // primary I/O error, so we cannot safely replace it
-	kFailed, // at least one exists, and neither is whole
+	kFailed, // at least one exists, and neither can be used
 };
 
 struct LoadResult
@@ -500,12 +500,14 @@ inline LoadResult LoadWithBackup(const std::string& path, const Validator& valid
 			anyexists = true;
 			break;
 		case detail::ReadState::kRead:
+			// Starting fresh would rotate a later save over the other mod's only copy.
+			anyexists = true;
 			if (detail::Validate(validate, bytes, result.backuperror))
 			{
 				if (acceptBackup && !acceptBackup())
 				{
-					result.backuperror = "The backup belongs to a different game data folder";
-					break; // Like a missing backup. Only the primary counts.
+					result.backuperror = "The backup was saved for a different mod (time attack folder)";
+					break;
 				}
 				result.status = LoadStatus::kRecovered;
 				result.data = std::move(bytes);
@@ -517,7 +519,6 @@ inline LoadResult LoadWithBackup(const std::string& path, const Validator& valid
 				}
 				return result;
 			}
-			anyexists = true;
 			break;
 	}
 

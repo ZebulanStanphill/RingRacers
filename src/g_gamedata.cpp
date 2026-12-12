@@ -403,8 +403,8 @@ static const char *G_GameDataFolder(void)
 
 // [ZE]: Upstream read ringdata.dat alone: a damaged file ended the game, a missing one started fresh even beside a whole
 // ringdata.dat.bak, and a short one loaded nothing and stopped saving. A damaged or missing file is now replaced by
-// ringdata.dat.bak when that one is whole, with a warning. A read error stops loading without replacing anything.
-// False when there is no primary and the backup is missing or belongs to another folder.
+// ringdata.dat.bak when it is whole and matches the time attack folder, with a warning. A read error stops loading
+// without replacing anything. Returns false when neither file exists.
 static bool G_ReadGamedataFile(GamedataFile &file)
 {
 	const std::string path = srb2::format("{}/{}", srb2home, gamedatafilename).c_str();
@@ -499,7 +499,7 @@ void srb2::load_ng_gamedata()
 	{
 		const char* gdfolder = G_GameDataFolder();
 		// [ZE]: Upstream suggested deleting the primary alone. The backup may be restored on the next launch.
-		I_Error("This game data belongs to another game data folder. To start fresh, move both %s and %s.bak "
+		I_Error("This game data was saved for a different mod (time attack folder). To start fresh, move both %s and %s.bak "
 			"out of %s if present.", gamedatafilename, gamedatafilename, gdfolder);
 		return;
 	}

@@ -439,7 +439,10 @@ static int TestForeignBackup()
 		}, [&]() { return matches; });
 	};
 	Write(BackupPath(path), foreign);
-	CHECK(load().status == LoadStatus::kNotFound && !Exists(path));
+	const LoadResult rejected = load();
+	CHECK(rejected.status == LoadStatus::kFailed && rejected.data.empty());
+	CHECK(rejected.backuperror.find("different mod") != std::string::npos);
+	CHECK(!Exists(path) && Read(BackupPath(path)) == foreign && NoTemps(path));
 	Write(path, bad);
 	CHECK(load().status == LoadStatus::kFailed && Read(path) == bad);
 	CHECK(Read(BackupPath(path)) == foreign && NoTemps(path));

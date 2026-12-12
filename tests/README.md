@@ -1380,8 +1380,8 @@ untouched padding.
   checksum, empty) or missing loads from `.bak`, is written back so the next save keeps a whole backup, and a damaged
   save is never copied over the backup. A failed write-back still loads the backup. An unreadable primary (a symlink loop
   or a directory) stops recovery and leaves both directory entries intact, even with a usable backup. A save
-  blocked by the symlink loop also leaves both files alone. A backup for a different game data folder
-  is ignored for both damaged and missing primary files. A whole primary always wins. Both damaged (or one damaged and
+  blocked by the symlink loop also leaves both files alone. A backup for a different time attack folder
+  stops recovery without changing either file, even when the primary is missing. A whole primary always wins. Both damaged (or one damaged and
   the other missing) fails, with each file's reason; both missing is a fresh start; a stale `.tmp` is ignored. The
   config's atomic replace (no backup) keeps the old file through a failure at each step, a writer that reports a
   failure, and a missing folder. The Windows desktop CI job runs `save-path-windows.cpp`
