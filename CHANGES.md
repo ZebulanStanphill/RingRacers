@@ -253,7 +253,7 @@ VibeRant aims to match Software. The following differences are intentional and c
 
 ### Game logic
 
-- **Sector action availability** *(untested on Xbox)*. On every platform, objects skip empty sector-action walks using level summaries and per-sector continuous-action bits, including FOF control sectors and moving polyobjects. Level setup builds the summaries once loading completes (staying conservative during `levelloading`, so Lua spawn hooks cannot inspect old polyobjects); save loading, level resets, Lua sector-property writes, and ACS `SetSectorProperty` writes mark the summaries dirty in O(1) so they rebuild lazily on the next action check. Unchanged action order and conservative fallback preserve behavior.
+- **Sector action availability** *(works on Xbox)*. The game skips checking for sector actions when none can run. It accounts for 3D floors and moving polyobjects, and checks again after scripts or a restored save change an action. On Xbox One X, Build #333 matched all 24 checksums from Build #328. Game logic took 1.6–1.9% less time on City Escape and Speed Highway. Across all 24 scenarios, the median change was 0.16% less time in game logic and 0.26% lower frame rate. Five staff ghosts and a 16-racer Joypolis replay matched on every tic in Linux tests.
 
 - **Waypoint pathfinding** *(works on Xbox)*. The game reuses memory between searches and looks up waypoints it has already found without scanning the whole list. Racers and bots follow the same paths. On Xbox One X, in a 16-racer Joypolis race, pathfinding fell from about 1.5 to 1.0 ms per tic (profile share, three races on each build).
 
