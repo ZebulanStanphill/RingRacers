@@ -22,6 +22,8 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     ${templates} fixtures/sprite-rotation-baseline.c source.py generate.py title_replay.py title_fixture.py title-shifts.ignorelist fixtures/title-map.json fixtures/title-znodes.bin fixtures/rhi_glsl_fragment_postimg.glsl fixtures/water-palace-horizons.json fixtures/water-palace-water.json
     fixtures/first-person-baseline.inc fixtures/sector-actions-baseline.c fixtures/block-lines-baseline.c fixtures/sector-lines-baseline.c fixtures/batch-sort-baseline.c fixtures/batch-pass-baseline.c fixtures/sprite-sort-baseline.c fixtures/sprite-draw-baseline.c fixtures/pathfind-baseline.c
     fixtures/mapped-patch-baseline.c fixtures/thing-check-order-baseline.inc fixtures/thing-walk-baseline.c fixtures/node-walk-baseline.inc fixtures/sight-lines-baseline.c fixtures/sight-nodewalk-baseline.c fixtures/waypoint-best-baseline.inc fixtures/fixed-hypot-baseline.c fixtures/angle-fixed-baseline.c fixtures/fixed-angle-baseline.c fixtures/line-opening-baseline.c fixtures/thing-dist-baseline.c fixtures/scroll-baseline.c fixtures/texture-anim-baseline.c
+    "${RR_SOURCE_DIR}/src/deh_lua.c"
+    "${RR_SOURCE_DIR}/src/deh_tables.c"
     "${RR_SOURCE_DIR}/src/p_setup.cpp"
     "${RR_SOURCE_DIR}/src/r_defs.h"
     "${RR_SOURCE_DIR}/src/k_pathfind.c"
@@ -222,6 +224,16 @@ foreach(control ${interp_static_controls})
     set_tests_properties(${control_name}_control PROPERTIES PASS_REGULAR_EXPRESSION "CHECK FAILED:")
 endforeach()
 regression(pathfind pathfind)
+regression(lua_constants lua_constants)
+# The engine initializes lua_Integer from unsigned values in C, where list narrowing is valid.
+target_compile_options(lua_constants PRIVATE -Wno-c++11-narrowing)
+file(GLOB lua_constants_controls "${CMAKE_CURRENT_BINARY_DIR}/generated/lua_constants_*.cpp")
+foreach(control ${lua_constants_controls})
+    get_filename_component(control_name "${control}" NAME_WE)
+    regression(${control_name}_control ${control_name})
+    target_compile_options(${control_name}_control PRIVATE -Wno-c++11-narrowing)
+    set_tests_properties(${control_name}_control PROPERTIES PASS_REGULAR_EXPRESSION "CHECK FAILED:")
+endforeach()
 regression(waypoint_memo waypoint_memo)
 regression(target_sight target_sight)
 regression(waypoint_best waypoint_best)

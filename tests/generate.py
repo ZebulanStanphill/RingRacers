@@ -111,6 +111,35 @@ def function_section(source, name, first, after):
 
 
 
+def generate_lua_constants(engine, templates, output):
+    tables = Source(engine / "src/deh_tables.c")
+    lua = Source(engine / "src/deh_lua.c")
+    parts = {
+        "HEADERS": tables.section('#include "doomdef.h"', "char *FREE_STATES"),
+        "TABLE": tables.section("struct int_const_s const INT_CONST[]", "\n};") + "};\n",
+        "INDEX": lua.section("#define INT_CONST_SLOTS", "static inline int lib_getenum"),
+        "LOOKUP": function_section(lua, "lib_getenum", "\t// [ZE]: Replace the full INT_CONST scan", "\n}"),
+        "INSTALL": lua.function("LUA_EnumLib"),
+    }
+    template = templates / "lua_constants.cpp.in"
+    render(template, parts, output / "lua_constants.cpp")
+    mutations = {
+        "last_duplicate": ("INDEX", "if (!constant_index[slot])",
+                           "if (constant_index[slot]) constant_index[slot] = entry;\n\t\tif (!constant_index[slot])"),
+        "first_bucket": ("INDEX", "if (fastcmp(word, constant_index[slot]->n))", "if (true)"),
+        "truncates_full": ("INDEX", "\t\tfor (entry = INT_CONST; entry->n; ++entry)",
+                           "\t\tfor (entry = INT_CONST; entry->n && entry - INT_CONST < INT_CONST_SLOTS; ++entry)"),
+        "keeps_slots": ("INDEX", "memset(constant_index, 0, sizeof constant_index);", ""),
+        "drops_globals": ("LOOKUP", "return LUA_PushGlobals(L, word);", "return 0;"),
+        "missing_init": ("INSTALL", "IndexConstants();", ""),
+    }
+    for name, (part, original, replacement) in mutations.items():
+        if parts[part].count(original) != 1:
+            raise ValueError("Could not mutate the Lua constant lookup: " + name)
+        render(template, {**parts, part: parts[part].replace(original, replacement)},
+               output / f"lua_constants_{name}.cpp")
+
+
 def generate_pathfind(engine, templates, output):
     def implementation(source, first):
         start = source.text.index(first)
@@ -794,6 +823,7 @@ def generate(engine, output):
     generate_title(engine, output, templates, render, function_section)
     generate_render_plane_verts(engine, templates, output)
     generate_blended_texture(engine, templates, output)
+    generate_lua_constants(engine, templates, output)
     generate_pathfind(engine, templates, output)
     generate_waypoint_memo(engine, templates, output)
     generate_waypoint_best(engine, templates, output)

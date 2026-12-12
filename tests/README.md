@@ -77,6 +77,18 @@ For one group, use a filter such as `ctest --test-dir build/regression -R '^onli
 
 Use the CTest filter under Running to select the cases below by name.
 
+- **Lua integer constants.** `lua_constants` compares the production index and
+  terminal enum lookup with the earlier linear scan, using every entry in the
+  engine's constant table. It checks case-sensitive keys, embedded NUL bytes,
+  seeded random byte strings, and misses in normal and math-library mode.
+  Directed cases cover collisions, duplicate names with different values,
+  reinitialization, a full index, and a constant past its capacity. The test
+  executes the production enum library initializer with Lua API stand-ins to
+  check that the index is ready when the metatable is installed and that
+  normal misses still reach dynamic globals on every read. Six negative
+  controls break duplicate handling, collision handling, full-table fallback,
+  slot clearing, dynamic lookup, and initialization.
+
 - **Waypoint pathfinding.** `pathfind` compares the production A* search with
   the frozen copy in `fixtures/pathfind-baseline.c`. Both use the production
   binary heap, extracted by `generate.py` along with the search. It checks the return

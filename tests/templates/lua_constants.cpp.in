@@ -1,0 +1,193 @@
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <string>
+#include <vector>
+
+@@HEADERS@@
+#include "fastcmp.h"
+
+@@TABLE@@
+
+enum class Outcome { None, Integer, Globals, Error };
+
+struct lua_State
+{
+	lua_CFunction index = nullptr;
+	const char *word = nullptr;
+	bool mathlib = false;
+	bool installed = false;
+	Outcome outcome = Outcome::None;
+	lua_Integer value = 0;
+};
+
+static void Check(bool ok, const char *what, const char *word = "")
+{
+	if (!ok)
+	{
+		std::fprintf(stderr, "CHECK FAILED: %s [%s]\n", what, word);
+		std::exit(1);
+	}
+}
+
+// Replay just the Lua API calls made by LUA_EnumLib and the terminal lookup.
+int lua_gettop(lua_State *) { return 0; }
+void lua_pushboolean(lua_State *, int value) { Check(value == 0, "default enum mode"); }
+void lua_createtable(lua_State *, int, int) {}
+void lua_pushvalue(lua_State *, int) {}
+void lua_pushcclosure(lua_State *L, lua_CFunction function, int) { L->index = function; }
+void lua_setfield(lua_State *, int, const char *key) { Check(!std::strcmp(key, "__index"), "metatable field"); }
+void lua_pushinteger(lua_State *L, lua_Integer value)
+{
+	L->outcome = Outcome::Integer;
+	L->value = value;
+}
+int luaL_error(lua_State *L, const char *, ...)
+{
+	L->outcome = Outcome::Error;
+	return -1;
+}
+
+static lua_Integer testLeveltime = 123;
+
+int LUA_PushGlobals(lua_State *L, const char *word)
+{
+	Check(word == L->word, "dynamic lookup received the original key");
+	L->outcome = Outcome::Globals;
+	if (!fastcmp(word, "leveltime"))
+		return 0;
+	L->value = testLeveltime;
+	return 1;
+}
+
+// Point both implementations at the production table or a fixture.
+static const int_const_s *lookupTable = INT_CONST;
+#define INT_CONST lookupTable
+
+@@INDEX@@
+
+static int lib_getenum(lua_State *L)
+{
+	const char *word = L->word;
+	const bool mathlib = L->mathlib;
+@@LOOKUP@@
+}
+
+int lua_setmetatable(lua_State *L, int position)
+{
+	L->installed = true;
+	Check(position == LUA_GLOBALSINDEX && L->index, "global metatable installation");
+	Check(FindConstant(INT_CONST[0].n) == INT_CONST, "index ready when the metatable is installed");
+	return 1;
+}
+
+// SOC math expressions open fresh states, all backed by the same table.
+static unsigned builds;
+#define IndexConstants() (++builds, IndexConstants())
+@@INSTALL@@
+#undef IndexConstants
+
+// Frozen terminal path from lib_getenum in 169a6038b, with the same Lua stand-ins.
+static int FrozenLookup(lua_State *L)
+{
+	const char *word = L->word;
+	const bool mathlib = L->mathlib;
+	fixed_t i;
+
+	for (i = 0; INT_CONST[i].n; i++)
+		if (fastcmp(word,INT_CONST[i].n)) {
+			lua_pushinteger(L, INT_CONST[i].v);
+			return 1;
+		}
+
+	if (mathlib) return luaL_error(L, "constant '%s' could not be parsed.\n", word);
+
+	return LUA_PushGlobals(L, word);
+}
+
+#undef INT_CONST
+
+static lua_CFunction Install(const int_const_s *table)
+{
+	// Simulate a fresh process when replacing the immutable test fixture.
+	if (lookupTable != table)
+		constant_index_ready = false;
+	lookupTable = table;
+	lua_State L;
+	Check(LUA_EnumLib(&L) == 0 && L.index && L.installed, "enum library installation");
+	return L.index;
+}
+
+static void Compare(lua_CFunction lookup, const char *word)
+{
+	for (bool mathlib : {false, true})
+	{
+		lua_State actual;
+		actual.word = word;
+		actual.mathlib = mathlib;
+		lua_State expected = actual;
+		const int actualReturn = lookup(&actual);
+		const int expectedReturn = FrozenLookup(&expected);
+		Check(actualReturn == expectedReturn && actual.outcome == expected.outcome && actual.value == expected.value,
+			mathlib ? "math lookup differs" : "global lookup differs", word);
+	}
+}
+
+int main()
+{
+	const auto production = Install(INT_CONST);
+	Check(constant_index_ready, "ready for subsequent states");
+	Check(Install(INT_CONST) == production && builds == 1, "second state uses the same lookup");
+	for (auto entry = INT_CONST; entry->n; ++entry)
+	{
+		Compare(production, entry->n);
+		const std::string extended = std::string(entry->n) + '!';
+		Compare(production, extended.c_str());
+		const std::string embedded = std::string(entry->n) + '\0' + "suffix";
+		Compare(production, embedded.c_str());
+	}
+	Compare(production, "leveltime");
+	++testLeveltime;
+	Compare(production, "leveltime");
+	Compare(production, "gamemap");
+	Compare(production, "");
+
+	std::mt19937 random(456);
+	for (int trial = 0; trial < 60000; ++trial)
+	{
+		std::string key(random() % 128, '\0');
+		for (char &byte : key)
+			byte = static_cast<char>(random() & 255u);
+		Compare(production, key.c_str());
+	}
+
+	// Ax, BW, and C6 have the same hash. C6 is a miss within the probe chain.
+	const int_const_s fixture[] = {
+		{"Ax", 0}, {"BW", -1}, {"Ax\0ignored", 42}, {"", 9},
+		{nullptr, 0}, {"past_sentinel", 100},
+	};
+	const auto sparse = Install(fixture);
+	Check(ConstantBucket("Ax") == ConstantBucket("BW") && ConstantBucket("Ax") == ConstantBucket("C6"), "collision fixture");
+	for (const char *word : {"Ax", "BW", "C6", "A", "ax", "", "past_sentinel", "FRACUNIT"})
+		Compare(sparse, word);
+
+	// A distinct name after the index fills is still visible through the original scan.
+	std::vector<std::string> names(INT_CONST_SLOTS + 1);
+	std::vector<int_const_s> crowded(names.size() + 1);
+	for (size_t i = 0; i < names.size(); ++i)
+	{
+		names[i] = "SATURATED_" + std::to_string(i);
+		crowded[i] = {names[i].c_str(), static_cast<lua_Integer>(i)};
+	}
+	const auto full = Install(crowded.data());
+	Check(constant_index_full, "index reached capacity");
+	for (const auto &name : names)
+		Compare(full, name.c_str());
+	Compare(full, "SATURATED_MISSING");
+
+	const auto rebuilt = Install(fixture);
+	Check(!constant_index_full, "reinitialization cleared the capacity flag");
+	Compare(rebuilt, names.front().c_str());
+	Compare(rebuilt, "BW");
+}

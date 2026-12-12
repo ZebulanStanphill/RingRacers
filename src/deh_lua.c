@@ -247,6 +247,66 @@ static int lib_dummysuper(lua_State *L)
 	return luaL_error(L, "Can't call super() outside of hardcode-replacing A_Action functions being called by state changes!"); // convoluted, I know. @_@;;
 }
 
+// [ZE]: Index immutable integer names once before installing the Lua metatable.
+// Keep the first occurrence of duplicates. Never store the value of a dynamic global.
+#define INT_CONST_SLOTS 2048
+static const struct int_const_s *constant_index[INT_CONST_SLOTS];
+static boolean constant_index_full;
+static boolean constant_index_ready;
+
+static UINT32 ConstantBucket(const char *name)
+{
+	UINT32 hash = 5381;
+	while (*name)
+		hash = hash * 33u + (UINT8)*name++;
+	return hash % INT_CONST_SLOTS;
+}
+
+static void IndexConstants(void)
+{
+	const struct int_const_s *entry;
+	size_t count = 0;
+	memset(constant_index, 0, sizeof constant_index);
+	constant_index_full = false;
+	for (entry = INT_CONST; entry->n; ++entry)
+	{
+		UINT32 slot = ConstantBucket(entry->n);
+		while (constant_index[slot] && !fastcmp(entry->n, constant_index[slot]->n))
+			slot = (slot + 1) % INT_CONST_SLOTS;
+		if (!constant_index[slot])
+		{
+			constant_index[slot] = entry;
+			if (++count == INT_CONST_SLOTS)
+			{
+				constant_index_full = true;
+				return;
+			}
+		}
+	}
+}
+
+static const struct int_const_s *FindConstant(const char *word)
+{
+	if (constant_index_full)
+	{
+		const struct int_const_s *entry;
+		for (entry = INT_CONST; entry->n; ++entry)
+			if (fastcmp(word, entry->n))
+				return entry;
+	}
+	else
+	{
+		UINT32 slot = ConstantBucket(word);
+		while (constant_index[slot])
+		{
+			if (fastcmp(word, constant_index[slot]->n))
+				return constant_index[slot];
+			slot = (slot + 1) % INT_CONST_SLOTS;
+		}
+	}
+	return NULL;
+}
+
 static inline int lib_getenum(lua_State *L)
 {
 	const char *word, *p;
@@ -643,11 +703,13 @@ static inline int lib_getenum(lua_State *L)
 		return 0;
 	}
 
-	for (i = 0; INT_CONST[i].n; i++)
-		if (fastcmp(word,INT_CONST[i].n)) {
-			lua_pushinteger(L, INT_CONST[i].v);
-			return 1;
-		}
+	// [ZE]: Replace the full INT_CONST scan. Misses still reach LUA_PushGlobals below.
+	const struct int_const_s *entry = FindConstant(word);
+	if (entry)
+	{
+		lua_pushinteger(L, entry->v);
+		return 1;
+	}
 
 	if (mathlib) return luaL_error(L, "constant '%s' could not be parsed.\n", word);
 
@@ -659,6 +721,14 @@ static inline int lib_getenum(lua_State *L)
 
 int LUA_EnumLib(lua_State *L)
 {
+	// [ZE]: The main thread also opens this library for each SOC expression.
+	// All states use the same immutable INT_CONST table.
+	if (!constant_index_ready)
+	{
+		IndexConstants();
+		constant_index_ready = true;
+	}
+
 	if (lua_gettop(L) == 0)
 		lua_pushboolean(L, 0);
 
