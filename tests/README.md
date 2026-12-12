@@ -748,7 +748,9 @@ Use the CTest filter under Running to select the cases below by name.
   camera passes while paused. Controls add an extra hook, a button query
   with Kickstart, or a forced input angle. It also compares Look Back with
   the game's button helper on 10,000 random ticcmds and checks that a new
-  kart does not inherit its predecessor's steering decision. First-person
+  kart does not inherit its predecessor's steering decision using the reset
+  call from `P_SpawnPlayer`. The test also checks yaw and pitch across a
+  steering takeover and handback on a slope. First-person
   views must follow a game-steered human kart every tic (finish or Lua), while
   driving, replay, bot (outside a benchmark), and missing-object views stay
   unchanged, and a benchmark bot view follows the kart. Chase views run

@@ -50,6 +50,10 @@ void R_TurnOldView(angle_t angdiff) { oldv.angle += angdiff; } // the same one l
 #endif
 @@BASELINE@@
 @@HELPER@@
+static void SpawnView(INT32 playernum)
+{
+@@SPAWN@@
+}
 static void AfterThink(player_t *player)
 {
 @@AFTER@@
@@ -83,6 +87,19 @@ static void SlopePitch()
 	gametic += 10;
 	P_RunChaseCameras();
 	assert(near(P_FirstPersonSlopePitch(0), steep, 4));
+	// A game-steered kart faces downhill even though the player's input still faces up.
+	mo.angle = up + ANGLE_180;
+	steered = true;
+	AfterThink(&players[3]);
+	settle();
+	R_SetupAimingFrame(0);
+	assert(view.angle == (mo.angle & ~UINT16_MAX) && localangle[0] == up);
+	assert(near(P_FirstPersonSlopePitch(0), InvAngle(steep), 4));
+	steered = false;
+	AfterThink(&players[3]);
+	settle();
+	R_SetupAimingFrame(0);
+	assert(view.angle == up && near(P_FirstPersonSlopePitch(0), steep, 4));
 	localangle[0] = up + ANGLE_180;
 	settle();
 	assert(near(P_FirstPersonSlopePitch(0), InvAngle(steep), 4));
@@ -438,7 +455,7 @@ int main()
 	// Reusing a player slot must not reuse the last kart's steering decision.
 	steered = true;
 	AfterThink(&players[3]);
-	P_ResetFirstPersonSteering(3);
+	SpawnView(3);
 	assert(P_FirstPersonAngle(&players[3], 0) == localangle[0]);
 	// Mixed split views use the displayed player, regardless of seat number.
 	r_splitscreen = 3;

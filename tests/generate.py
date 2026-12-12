@@ -1625,6 +1625,8 @@ def generate(engine, output):
     user = Source(engine / "src/p_user.c")
     render(templates / "first_person_angle.cpp.in", {
         "HELPER": user.section("static boolean firstpersonsteered[MAXPLAYERS];", "// First person looks out"),
+        "SPAWN": function_section(Source(engine / "src/p_mobj.c"), "P_SpawnPlayer",
+            "\tP_ResetFirstPersonSteering(playernum);", "\n"),
         "AFTER": function_section(user, "P_PlayerAfterThink",
             "\tconst boolean steered = K_PlayerUsesBotMovement(player);", "\n\tfor (i = 0; i <= r_splitscreen; i++)"),
         "BASELINE": (templates.parent / "fixtures/first-person-baseline.inc").read_text(),
