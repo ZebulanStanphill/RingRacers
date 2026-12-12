@@ -137,8 +137,9 @@ static bool PR_ReadProfilesFile(srb2::ProfilesJson &js)
 				"Check the drive and file permissions, or move the file aside to try its backup.\n\n%s", loaded.error.c_str());
 			return false;
 		case save_file::LoadStatus::kFailed:
-			I_Error("Profiles file is corrupt, and so is its backup (%s.bak).\n\nException: %s\n\nBackup: %s",
-				PROFILESFILE, loaded.error.c_str(), loaded.backuperror.c_str());
+			I_Error("Could not load profiles. To start fresh, move both %s and %s.bak out of %s if present.\n\n"
+				"Profiles: %s\nBackup: %s", PROFILESFILE, PROFILESFILE, srb2home,
+				loaded.error.c_str(), loaded.backuperror.c_str());
 			return false;
 	}
 	return true;

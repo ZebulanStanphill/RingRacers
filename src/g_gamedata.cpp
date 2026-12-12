@@ -431,15 +431,9 @@ static bool G_ReadGamedataFile(GamedataFile &file)
 		case save_file::LoadStatus::kFailed:
 		{
 			const char* gdfolder = G_GameDataFolder();
-			if (loaded.error == kGamedataWrongVersion)
-			{
-				I_Error("Game data is not for Ring Racers v2.0.\nDelete %s (maybe in %s) and try again.", gamedatafilename, gdfolder);
-			}
-			else
-			{
-				I_Error("Game data is corrupt, and so is its backup (%s.bak).\nDelete %s (maybe in %s) and try again.\n\nException: %s\n\nBackup: %s",
-					gamedatafilename, gamedatafilename, gdfolder, loaded.error.c_str(), loaded.backuperror.c_str());
-			}
+			I_Error("Could not load game data. To start fresh, move both %s and %s.bak out of %s if present.\n\n"
+				"Game data: %s\nBackup: %s", gamedatafilename, gamedatafilename, gdfolder,
+				loaded.error.c_str(), loaded.backuperror.c_str());
 			return false;
 		}
 	}
@@ -495,7 +489,9 @@ void srb2::load_ng_gamedata()
 	if (js.tafolderhash != quickncasehash(timeattackfolder, 64))
 	{
 		const char* gdfolder = G_GameDataFolder();
-		I_Error("Game data is corrupt.\nDelete %s (maybe in %s) and try again.", gamedatafilename, gdfolder);
+		// [ZE]: Upstream suggested deleting the primary alone. The backup may be restored on the next launch.
+		I_Error("This game data belongs to another game data folder. To start fresh, move both %s and %s.bak "
+			"out of %s if present.", gamedatafilename, gamedatafilename, gdfolder);
 		return;
 	}
 
