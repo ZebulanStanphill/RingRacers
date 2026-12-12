@@ -26,8 +26,8 @@
 ///   backup is written back to `<path>` (atomically, as above), so the next save copies a good file to the backup
 ///   rather than the broken one.
 ///
-/// On Windows (UWP included) paths are UTF-8, or the ANSI code page when they aren't valid UTF-8, and only file APIs
-/// that UWP apps may call are used: `_wfopen`, `_commit`, `MoveFileExW`, and `DeleteFileW`.
+/// Windows desktop uses the active ANSI code page like the engine's narrow fopen. UWP uses UTF-8 with ANSI
+/// fallback. Both use `_wfopen`, `_commit`, `MoveFileExW`, and `DeleteFileW`.
 ///
 /// Header-only and free of engine types, so that the engine and the native tests (tests/save-file.cpp) share it.
 
@@ -98,9 +98,12 @@ inline std::string ErrnoText(const char* what, const std::string& path, int erro
 #ifdef _WIN32
 inline std::wstring Widen(const std::string& path)
 {
-	// The engine's own paths are UTF-8 on UWP and usually ASCII on Windows; a path that isn't valid UTF-8 is taken to be
-	// in the ANSI code page, as fopen would.
+#ifdef _UWP
 	const UINT pages[] = {CP_UTF8, CP_ACP};
+#else
+	// Even valid UTF-8 byte sequences can name a different file under the desktop CRT.
+	const UINT pages[] = {CP_ACP};
+#endif
 	for (UINT page : pages)
 	{
 		const DWORD flags = page == CP_UTF8 ? MB_ERR_INVALID_CHARS : 0;

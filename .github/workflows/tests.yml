@@ -384,6 +384,13 @@ jobs:
             }
           }
 
+      - name: Check desktop save paths against the Windows CRT
+        shell: pwsh
+        run: |
+          clang-cl /std:c++17 /EHsc tests/save-path-windows.cpp /Fe:save-path-windows.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./save-path-windows.exe
+
       # Full clone: vcpkg.json pins a builtin-baseline commit.
       - name: Set up vcpkg
         shell: pwsh

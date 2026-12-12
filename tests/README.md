@@ -1384,8 +1384,9 @@ untouched padding.
   is ignored for both damaged and missing primary files. A whole primary always wins. Both damaged (or one damaged and
   the other missing) fails, with each file's reason; both missing is a fresh start; a stale `.tmp` is ignored. The
   config's atomic replace (no backup) keeps the old file through a failure at each step, a writer that reports a
-  failure, and a missing folder. Windows (`_wfopen`, `_commit`, `MoveFileExW`, and `DeleteFileW`) and the engine's
-  callers are untested here.
+  failure, and a missing folder. The Windows desktop CI job runs `save-path-windows.cpp`
+  to check that a name containing the bytes C3 A9 (valid UTF-8 and also valid on code page 1252) opens,
+  replaces, and removes the same file as narrow `fopen`. The Xbox path conversion is separate.
 - **Name indexes:** `name_index` compiles the production `src/name_index.hpp`, the hash indexes that replace the linear
   lump-name, PK3 folder, and texture-name scans at startup, under ASan and UBSan with no engine. Randomized differential tests compare
   `HashPositions::FirstFrom` and `LastBelow` with the original forward (`W_CheckNumForNamePwad`) and backward
