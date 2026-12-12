@@ -684,6 +684,23 @@ static void Polyobj_putLink(polymaplink_t *l)
 	bmap_freelist = l;
 }
 
+// [ZE]: Bound every cell linked since the blockmap was created. Unlinking can
+// leave empty cells inside the bounds, never occupied cells outside. Keeping
+// the bounds conservative avoids a scan of all polyobjects on every move.
+static INT32 polyblock_minx, polyblock_maxx, polyblock_miny, polyblock_maxy;
+
+void P_ResetPolyobjBlockBounds(void)
+{
+	polyblock_minx = polyblock_miny = INT32_MAX;
+	polyblock_maxx = polyblock_maxy = INT32_MIN;
+}
+
+boolean P_PolyobjBlockRangeOverlaps(INT32 xl, INT32 xh, INT32 yl, INT32 yh)
+{
+	return !(xh < polyblock_minx || xl > polyblock_maxx
+		|| yh < polyblock_miny || yl > polyblock_maxy);
+}
+
 // Inserts a polyobject into the polyobject blockmap. Unlike, mobj_t's,
 // polyobjects need to be linked into every blockmap cell which their
 // bounding box intersects. This ensures the accurate level of clipping
@@ -720,6 +737,12 @@ static void Polyobj_linkToBlockmap(polyobj_t *po)
 			if (!(x < 0 || y < 0 || x >= bmapwidth || y >= bmapheight))
 			{
 				polymaplink_t  *l = Polyobj_getLink();
+
+				// [ZE]: Use the exact coordinates inserted below, including during save loading.
+				polyblock_minx = min(polyblock_minx, x);
+				polyblock_maxx = max(polyblock_maxx, x);
+				polyblock_miny = min(polyblock_miny, y);
+				polyblock_maxy = max(polyblock_maxy, y);
 
 				l->po = po;
 

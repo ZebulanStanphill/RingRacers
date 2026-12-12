@@ -737,11 +737,65 @@ def generate_thing_dist_bounds(engine, templates, output):
     }, output / "thing_dist_bounds.cpp")
 
 
+def generate_polyobj_bounds(engine, templates, output):
+    # Audit every occurrence, not merely assignments: reject new aliases and
+    # address escapes as well as new writers, even in an otherwise known file.
+    reads = {"src/p_maputl.c": 1, "src/p_map.c": 2, "src/lua_blockmaplib.c": 2}
+    for path in (engine / "src").rglob("*"):
+        if not path.is_file():
+            continue
+        try:
+            code = blank_syntax(path.read_text(encoding="utf-8"))
+        except UnicodeDecodeError:
+            continue
+        if not re.search(r"\bpolyblocklinks\b", code):
+            continue
+        rel = path.relative_to(engine).as_posix()
+        lines = [line.strip() for line in code.splitlines() if re.search(r"\bpolyblocklinks\b", line)]
+        if rel in reads:
+            if len(lines) != reads[rel] or any(line != "plink = polyblocklinks[offset];" for line in lines):
+                raise ValueError("Unaudited polyblocklinks access: " + rel)
+        elif rel == "src/p_polyobj.h":
+            if lines != ["extern polymaplink_t **polyblocklinks;"]:
+                raise ValueError("Unaudited polyblocklinks declaration")
+        elif rel == "src/p_polyobj.c":
+            source = Source(path)
+            for fn in ("Polyobj_linkToBlockmap", "Polyobj_removeFromBlockmap"):
+                code = code.replace(blank_syntax(source.function(fn)).split("\n", 1)[1].strip(), "")
+            if re.findall(r"[^\n]*\bpolyblocklinks\b[^\n]*", code) != ["polymaplink_t **polyblocklinks;"]:
+                raise ValueError("New polyblocklinks writer or alias in p_polyobj.c")
+        elif rel == "src/p_setup.cpp":
+            if len(lines) != 5 or len(re.findall(r"polyblocklinks = .*;\s*P_ResetPolyobjBlockBounds\(\);", code)) != 3:
+                raise ValueError("Each polyblocklinks allocation/reset must reset bounds")
+            for fn, count in (("P_LoadBlockMap", 2), ("P_CreateBlockMap", 2), ("P_FreeLevelState", 1)):
+                body = blank_syntax(Source(path).function(fn))
+                if len(re.findall(r"\bpolyblocklinks\b", body)) != count:
+                    raise ValueError("polyblocklinks writes moved outside audited setup functions")
+        else:
+            raise ValueError("New polyblocklinks reader/writer needs audit: " + rel)
+    poly = Source(engine / "src/p_polyobj.c")
+    production = poly.section("// [ZE]: Bound every cell linked", "// Inserts a polyobject")
+    production += poly.function("Polyobj_linkToBlockmap") + poly.function("Polyobj_removeFromBlockmap")
+    parts = {"REFERENCE": (templates.parent / "fixtures/polyobj-block-bounds-baseline.c").read_text(), "PRODUCTION": production}
+    render(templates / "polyobj_block_bounds.cpp.in", parts, output / "polyobj_block_bounds.cpp")
+    mutations = {
+        "no_link": ("polyblock_maxx = max(polyblock_maxx, x);", "(void)x;"),
+        "forget_others": ("po->linked = false;", "po->linked = false; P_ResetPolyobjBlockBounds();"),
+        "no_reset": ("polyblock_minx = polyblock_miny = INT32_MAX;", "polyblock_minx = polyblock_miny = 0;"),
+        "boundary": ("xh < polyblock_minx", "xh <= polyblock_minx"),
+    }
+    for name, (old, new) in mutations.items():
+        if production.count(old) != 1:
+            raise ValueError("Could not mutate polyobj bounds: " + name)
+        render(templates / "polyobj_block_bounds.cpp.in", {**parts, "PRODUCTION": production.replace(old, new)}, output / ("polyobj_block_bounds_" + name + ".cpp"))
+
+
 def generate(engine, output):
     output.mkdir(parents=True, exist_ok=True)
     templates = Path(__file__).parent / "templates"
     generate_fixture(templates.parent / "fixtures", output)
     generate_title(engine, output, templates, render, function_section)
+    generate_polyobj_bounds(engine, templates, output)
     generate_pathfind(engine, templates, output)
     generate_waypoint_memo(engine, templates, output)
     generate_waypoint_best(engine, templates, output)

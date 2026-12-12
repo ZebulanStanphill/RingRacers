@@ -4306,6 +4306,7 @@ static boolean P_LoadBlockMap(UINT8 *data, size_t count)
 	// haleyjd 2/22/06: setup polyobject blockmap
 	count = sizeof(*polyblocklinks) * bmapwidth * bmapheight;
 	polyblocklinks = static_cast<polymaplink_t**>(Z_Calloc(count, PU_LEVEL, NULL));
+	P_ResetPolyobjBlockBounds(); // [ZE]: Fresh blockmap has no linked polyobjects.
 
 	count = sizeof (*precipblocklinks)* bmapwidth*bmapheight;
 	precipblocklinks = static_cast<precipmobj_t**>(Z_Calloc(count, PU_LEVEL, NULL));
@@ -4564,6 +4565,7 @@ static void P_CreateBlockMap(void)
 		// haleyjd 2/22/06: setup polyobject blockmap
 		count = sizeof(*polyblocklinks) * bmapwidth * bmapheight;
 		polyblocklinks = static_cast<polymaplink_t**>(Z_Calloc(count, PU_LEVEL, NULL));
+		P_ResetPolyobjBlockBounds(); // [ZE]: Fresh blockmap has no linked polyobjects.
 
 		count = sizeof (*precipblocklinks)* bmapwidth*bmapheight;
 		precipblocklinks = static_cast<precipmobj_t**>(Z_Calloc(count, PU_LEVEL, NULL));
@@ -8834,6 +8836,9 @@ void P_FreeLevelState(void)
 	linecells = NULL;
 	linegroups = NULL;
 	sectorlineboxes = NULL; // [ZE]: PU_LEVEL as well.
+	// [ZE]: Polyobject occupancy cannot survive PU_LEVEL reclamation.
+	polyblocklinks = NULL;
+	P_ResetPolyobjBlockBounds();
 	P_ClearSectorActions(); // [ZE]: No summary may outlive its PU_LEVEL bitset.
 	P_BlockLinesDepth = 0;
 

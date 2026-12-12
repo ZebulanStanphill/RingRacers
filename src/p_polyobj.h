@@ -367,6 +367,9 @@ struct polyfadedata_t
 boolean Polyobj_moveXY(polyobj_t *po, fixed_t x, fixed_t y, boolean checkmobjs);
 boolean Polyobj_rotate(polyobj_t *po, angle_t delta, boolean turnplayers, boolean turnothers, boolean checkmobjs);
 polyobj_t *Polyobj_GetForNum(INT32 id);
+// [ZE]: Reject only block ranges with no linked polyobject cells.
+void P_ResetPolyobjBlockBounds(void);
+boolean P_PolyobjBlockRangeOverlaps(INT32 xl, INT32 xh, INT32 yl, INT32 yh);
 void Polyobj_InitLevel(void);
 void Polyobj_MoveOnLoad(polyobj_t *po, angle_t angle, fixed_t x, fixed_t y);
 boolean P_PointInsidePolyobj(polyobj_t *po, fixed_t x, fixed_t y);

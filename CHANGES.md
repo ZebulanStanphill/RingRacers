@@ -6,6 +6,8 @@ Unless stated otherwise, changes apply only to UWP builds (`SRB2_CONFIG_UWP`, wh
 
 Game logic results are unchanged. Optimizations do the same work in less time, preserving replay, netplay, and ghost behavior. The *(works on Xbox)* and *(untested on Xbox)* markers include qualifiers for partial coverage. Confirmation refers to Xbox One X, including features confirmed before the driver replacement and carried forward unchanged. Build, CI, and tools have no Xbox marker.
 
+- **Polyobject block bounds** *(untested on Xbox)*. Collision and camera checks skip areas that no moving piece of the map has occupied since the level loaded.
+
 ## Platform and build
 
 - **Hands-free Xbox auto-benchmark and clean profile flush on exit** *(works on Xbox)*. On UWP, placing a one-shot `<LocalState>\autobench.txt` file (uploadable over Xbox Device Portal) queues a benchmark automatically after startup finishes and deletes the trigger file immediately so it cannot boot-loop. An empty file runs the default suite with `quit`; otherwise the first non-comment line is parsed as `bench` arguments with `quit` enabled unless `noquit` is given (`bench::ParseAutoBench`, covered by CTest `bench_core`). Before exiting on `bench ... quit`, UWP now waits for the sampler thread to finish writing `bench-profile.txt`, and `I_Quit` stops the profiler cleanly (`I_UWPStopProfiler`) so final session profiles flush before globals and logs shut down. Verified on Xbox One X across Builds #324 and #325 (24-step `bench all` runs auto-started, flushed profiles, closed logs, and exited cleanly with zero crashes).

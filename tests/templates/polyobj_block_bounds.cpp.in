@@ -1,0 +1,75 @@
+#include <algorithm>
+#include <cassert>
+#include <cstdlib>
+#undef assert
+#define assert(x) do { if (!(x)) { puts("CHECK FAILED: " #x); std::exit(1); } } while (0)
+#include <cstdio>
+#include <cstring>
+#include <random>
+#include <vector>
+#include "doomdef.h"
+#include "m_bbox.h"
+#include "m_dllist.h"
+using std::min;
+using std::max;
+static constexpr int MAPBLOCKSHIFT = 23;
+struct vertex_t { fixed_t x, y; };
+struct polyobj_t { fixed_t blockbox[4]; bool isBad, linked; size_t numVertices; vertex_t **vertices; };
+struct polymaplink_t { mdllistitem_t link; polyobj_t *po; };
+static polyobj_t storage[4];
+static INT32 bmapwidth = 8, bmapheight = 7;
+static fixed_t bmaporgx, bmaporgy;
+static polymaplink_t *cells[56], **polyblocklinks = cells;
+static polymaplink_t *Polyobj_getLink() { return new polymaplink_t{}; }
+static void Polyobj_putLink(polymaplink_t *l) { delete l; }
+void M_AddToBox(fixed_t *b, fixed_t x, fixed_t y) {
+ b[BOXLEFT]=min(b[BOXLEFT],x); b[BOXRIGHT]=max(b[BOXRIGHT],x);
+ b[BOXBOTTOM]=min(b[BOXBOTTOM],y); b[BOXTOP]=max(b[BOXTOP],y);
+}
+namespace baseline {
+@@REFERENCE@@
+}
+@@PRODUCTION@@
+static std::vector<int> snapshot() {
+ std::vector<int> r;
+ for (auto c: cells) { int mask=0; for (;c;c=(polymaplink_t*)c->link.next) mask |= 1 << (c->po-storage); r.push_back(mask); }
+ return r;
+}
+int main() {
+ std::mt19937 rng(82913);
+ vertex_t vertices[4][2]{}; vertex_t *ptrs[4][2];
+ for (int i=0;i<4;i++) { for(int j=0;j<2;j++) ptrs[i][j]=&vertices[i][j]; storage[i].vertices=ptrs[i]; storage[i].numVertices=2; }
+ P_ResetPolyobjBlockBounds();
+ assert(!P_PolyobjBlockRangeOverlaps(0,7,0,6));
+ int minx=INT32_MAX,maxx=INT32_MIN,miny=INT32_MAX,maxy=INT32_MIN;
+ for(int trial=0;trial<3000;trial++) {
+  int id=rng()%4; auto *po=&storage[id];
+  Polyobj_removeFromBlockmap(po);
+  auto after=snapshot(); baseline::Polyobj_linkToBlockmap(po); baseline::Polyobj_removeFromBlockmap(po); assert(snapshot()==after);
+  // Also exercise negative, partially off-map, fully off-map, and reversed unsigned ranges.
+  int x=int(rng()%13)-2, y=int(rng()%12)-2;
+  vertices[id][0]={x*(1<<23),y*(1<<23)};
+  vertices[id][1]={(x+int(rng()%3))*(1<<23),(y+int(rng()%3))*(1<<23)};
+  baseline::Polyobj_linkToBlockmap(po); auto expected=snapshot(); baseline::Polyobj_removeFromBlockmap(po);
+  Polyobj_linkToBlockmap(po); assert(snapshot()==expected); Polyobj_linkToBlockmap(po); assert(snapshot()==expected);
+  for(int yy=0;yy<7;yy++) for(int xx=0;xx<8;xx++) if(cells[yy*8+xx]) {
+   minx=min(minx,xx); maxx=max(maxx,xx); miny=min(miny,yy); maxy=max(maxy,yy);
+  }
+  assert(polyblock_minx==minx && polyblock_maxx==maxx && polyblock_miny==miny && polyblock_maxy==maxy);
+  if(trial%3==0) Polyobj_removeFromBlockmap(po);
+  if(trial%19==0) {
+   for(auto &p:storage) Polyobj_removeFromBlockmap(&p);
+   P_ResetPolyobjBlockBounds();
+   minx=miny=INT32_MAX; maxx=maxy=INT32_MIN;
+   assert(!P_PolyobjBlockRangeOverlaps(0,7,0,6));
+  }
+  for(int q=0;q<25;q++) {
+   int xl=int(rng()%14)-3,xh=xl+int(rng()%5),yl=int(rng()%13)-3,yh=yl+int(rng()%5);
+   bool occupied=false;
+   for(int yy=max(0,yl);yy<=min(6,yh);yy++) for(int xx=max(0,xl);xx<=min(7,xh);xx++) occupied |= cells[yy*8+xx]!=nullptr;
+   assert(!occupied || P_PolyobjBlockRangeOverlaps(xl,xh,yl,yh));
+  }
+ }
+ for(auto &p:storage) Polyobj_removeFromBlockmap(&p);
+ puts("polyobj_block_bounds: frozen links and randomized queries match");
+}

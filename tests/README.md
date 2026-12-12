@@ -2761,3 +2761,16 @@ installs the pinned packages and configures with `-DRR_REQUIRE_MAP_SWEEP_TESTS=O
 then stops the configuration with the import error instead. Locally the option is off by default. Regenerate the ghost list and schedules from
 a copy of the official `staffghosts.pk3` with `python3 tests/map-sweep/ghosts.py staffghosts.pk3 > ghosts.txt` and
 `--schedules > schedules.json`.
+
+### Polyobject block bounds
+
+`polyobj_block_bounds` extracts the production link, unlink, reset, and bounds
+functions and compares their cell lists with frozen pre-optimization code.
+Directed empty/reset cases and 3,000 seeded moves cover multiple objects,
+unsigned off-map block coordinates, duplicate links, and unlink/relink sequences
+(the same sequence used by save loading). Random rectangles may only be rejected
+when the frozen cell lists are empty throughout the rectangle. The bounds cover every
+cell linked since the last reset. Four negative controls miss a link, forget
+other objects on unlink, break resets, or exclude a boundary. Generation audits every
+`polyblocklinks` occurrence under `src/`, rejecting new aliases and writers,
+and requires a bounds reset immediately after each allocation or pointer reset.

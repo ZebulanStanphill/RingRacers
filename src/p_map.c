@@ -2394,6 +2394,8 @@ boolean P_CheckPosition(mobj_t *thing, fixed_t x, fixed_t y, TryMoveResult_t *re
 	{
 		validcount++;
 
+		// [ZE]: Keep the stamp increment even when every queried cell is empty.
+		if (P_PolyobjBlockRangeOverlaps(xl, xh, yl, yh))
 		for (by = yl; by <= yh; by++)
 		{
 			for (bx = xl; bx <= xh; bx++)
@@ -2672,6 +2674,8 @@ boolean P_CheckCameraPosition(fixed_t x, fixed_t y, camera_t *thiscam)
 	{
 		validcount++;
 
+		// [ZE]: Keep the stamp increment even when every queried cell is empty.
+		if (P_PolyobjBlockRangeOverlaps(xl, xh, yl, yh))
 		for (by = yl; by <= yh; by++)
 			for (bx = xl; bx <= xh; bx++)
 			{
