@@ -836,6 +836,34 @@ def generate_render_plane_verts(engine, templates, output):
         render(templates / "render_plane_verts.cpp.in", {**parts, "PRODUCTION": production.replace(old,new)}, output / ("render_plane_verts_" + name + ".cpp"))
 
 
+def generate_blended_texture(engine, templates, output):
+    color = Source(engine / "src/k_color.c")
+    model = Source(engine / "src/hardware/hw_md2.c")
+    production = model.function("HWR_CreateBlendedTexture")
+    def cpp(text):
+        # Only C-to-C++ pointer conversions; all pixel arithmetic is unmodified.
+        return text.replace("= gpatch->hardware;", "= (GLPatch_t *)gpatch->hardware;").replace("= blendgpatch->hardware;", "= (GLPatch_t *)blendgpatch->hardware;").replace("= hwrPatch->mipmap->data;", "= (RGBA_t *)hwrPatch->mipmap->data;").replace("= hwrBlendPatch->mipmap->data;", "= (RGBA_t *)hwrBlendPatch->mipmap->data;")
+    reference_color = (templates.parent / "fixtures/color-luminance-baseline.c").read_text().replace("K_ColorRelativeLuminance", "FrozenLuminance").replace("K_HitlagColorValue", "FrozenHitlag")
+    reference = (templates.parent / "fixtures/blended-texture-baseline.c").read_text().replace("HWR_CreateBlendedTexture", "FrozenBlend").replace("K_HitlagColorValue", "FrozenHitlag")
+    parts = {
+        "MACRO": model.section("#define BlendLuminance(r, g, b)", "static void HWR_CreateBlendedTexture"),
+        "COLOR": color.section("// [ZE]: Preserve upstream's green-derived blue term", "// [ZE]: End exact luminance terms."),
+        "HITLAG": color.function("K_HitlagColorValue"),
+        "PRODUCTION": cpp(production), "REFERENCE_COLOR": reference_color,
+        "REFERENCE": cpp(reference),
+    }
+    render(templates / "blended_texture_fast.cpp.in", parts, output / "blended_texture_fast.cpp")
+    mutations = {
+        "bad_hitlag_key": ("const UINT16 key = (UINT16)((image->s.red << 8) | image->s.green);", "const UINT16 key = 0;"),
+        "wrong_gradient": ("blendcolor = gradient_lut[brightness];", "blendcolor = gradient_lut[brightness ^ 1];"),
+        "wrong_rainbow": ("colorbright = rainbow_bright[brightness];", "colorbright = 1;"),
+    }
+    for name, (old,new) in mutations.items():
+        if production.count(old) != 1:
+            raise ValueError("Could not mutate blended texture: " + name)
+        render(templates / "blended_texture_fast.cpp.in", {**parts, "PRODUCTION": cpp(production.replace(old,new))}, output / ("blended_texture_fast_" + name + ".cpp"))
+
+
 def generate(engine, output):
     output.mkdir(parents=True, exist_ok=True)
     templates = Path(__file__).parent / "templates"
@@ -844,6 +872,7 @@ def generate(engine, output):
     generate_polyobj_bounds(engine, templates, output)
     generate_secnode_ctx(engine, templates, output)
     generate_render_plane_verts(engine, templates, output)
+    generate_blended_texture(engine, templates, output)
     generate_pathfind(engine, templates, output)
     generate_waypoint_memo(engine, templates, output)
     generate_waypoint_best(engine, templates, output)

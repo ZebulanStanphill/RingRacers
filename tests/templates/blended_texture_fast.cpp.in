@@ -1,0 +1,91 @@
+#include <array>
+#include <cassert>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <vector>
+#include "doomdef.h"
+#include "r_draw.h"
+#include "r_state.h"
+#include "k_color.h"
+#include "hardware/hw_glob.h"
+#include "z_zone.h"
+#undef assert
+#define assert(x) do { if (!(x)) { puts("CHECK FAILED: " #x); std::exit(1); } } while (0)
+#ifndef min
+#define min(a,b) (((a)<(b))?(a):(b))
+#endif
+static RGBA_t palette[256];
+RGBA_t *HWR_GetTexturePalette() { return palette; }
+UINT16 numskincolors = SKINCOLOR_FIRSTFREESLOT;
+skincolor_t skincolors[MAXSKINCOLORS];
+static RGBA_t *allocate(size_t size,void **user) {
+ *user=std::malloc(size?size:1);assert(*user);memset(*user,0xAD,size);return (RGBA_t*)*user;
+}
+#undef Z_Malloc
+#define Z_Malloc(s,t,u) allocate(s,u)
+#undef Z_Free
+#define Z_Free(p) std::free(p)
+@@MACRO@@
+@@COLOR@@
+@@HITLAG@@
+@@PRODUCTION@@
+namespace baseline {
+@@REFERENCE_COLOR@@
+@@REFERENCE@@
+}
+int main() {
+ for(unsigned r=0;r<256;r++) for(unsigned g=0;g<256;g++) {
+  auto expected=baseline::FrozenLuminance(r,g,0);
+  assert(K_ColorRelativeLuminance(r,g,0)==expected);
+  assert(K_ColorRelativeLuminance(r,g,255)==expected);
+ }
+ std::mt19937 rng(194872);
+ constexpr size_t size=1024;
+ std::array<RGBA_t,size> image,blend;
+ constexpr std::array<INT32,9> modes{TC_HITLAG,TC_BOSS,TC_ALLWHITE,TC_BLINK,TC_DASHMODE,TC_RAINBOW,TC_METALSONIC,0,17};
+ for(int trial=0;trial<80;trial++) {
+  for(auto &p:palette) p.rgba=rng();
+  for(unsigned c=0;c<numskincolors;c++) for(unsigned i=0;i<16;i++) {
+   skincolors[c].ramp[i]=trial%4==0?31:trial%4==1?UINT8(i/3*40):UINT8(rng());
+  }
+  // A deterministic grayscale palette includes black, white, and brightness limits.
+  if(trial%5==0) for(int i=0;i<256;i++) palette[i].s={UINT8(i),UINT8(i),UINT8(i),255};
+  for(size_t i=0;i<size;i++) {
+   image[i].rgba=rng();blend[i].rgba=rng();
+   if(i%4==0) image[i].s.alpha=0;
+   if(i%4==1) image[i].s.alpha=255;
+   if(i%7==0) blend[i].s.alpha=0;
+   if(i%7==1) blend[i].s.alpha=255;
+   // Repeat colors and force direct-map collisions, including the empty sentinel key.
+   if(i%11==0) image[i].s={255,255,UINT8(rng()),255};
+   if(i%11==1) image[i].s={0,255,UINT8(rng()),255};
+   if(i%11==2) image[i].s={8,7,UINT8(rng()),255};
+   if(i%11==3) image[i].s={0,0,0,0};
+   if(i%11==4) image[i].s={31,31,31,255};
+   if(i%11==5) image[i].s={126,126,126,255};
+   if(i%11==6) image[i].s={127,127,127,255};
+   if(i%11==7) image[i].s={0,0,64,255};
+   if(i%13==0) blend[i].s={255,255,255,255};
+   if(i%13==1) blend[i].s={0,0,0,255};
+  }
+  for(auto mode:modes) for(int noBlend=0;noBlend<2;noBlend++) for(int noColor=0;noColor<2;noColor++) {
+   GLMipmap_t base{},mask{},ref{},got{};
+   base.data=image.data();mask.data=noBlend?nullptr:blend.data();
+   GLPatch_t hw{},bhw{};hw.mipmap=&base;bhw.mipmap=&mask;
+   patch_t patch{},bpatch{};patch.hardware=&hw;bpatch.hardware=&bhw;patch.width=32;patch.height=32;
+   skincolornum_t color=noColor?SKINCOLOR_NONE:skincolornum_t(1+rng()%(numskincolors-1));
+   // Repeat creation to cover freeing old pixels and already initialized dimensions.
+   for(int repeat=0;repeat<2;repeat++) {
+    baseline::FrozenBlend(&patch,&bpatch,&ref,mode,color);
+    HWR_CreateBlendedTexture(&patch,&bpatch,&got,mode,color);
+    assert(ref.width==got.width && ref.height==got.height && ref.format==got.format && ref.flags==got.flags);
+    assert(memcmp(ref.data,got.data,size*4)==0);
+   }
+   std::free(ref.data);std::free(got.data);
+  }
+ }
+ puts("blended_texture_fast: all 65,536 luminance pairs and 5,760 texture recreations match frozen bytes");
+}
