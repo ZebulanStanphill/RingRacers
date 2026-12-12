@@ -3,6 +3,7 @@
 #include "../doomdef.h"
 
 #if defined(_UWP) && defined(SRB2_PGO_GENERATE)
+#include "../i_uwpdata.h"
 #include <SDL.h>
 #include <chrono>
 #include <cstdio>
@@ -18,7 +19,8 @@ void __llvm_profile_reset_counters(void);
 }
 
 static std::mutex pgoMutex;
-static char pgoFilename[256];
+static char pgoFilename[1024];
+static const char *pgoDirectory;
 static unsigned long long pgoSequence;
 static bool pgoReady;
 
@@ -27,7 +29,7 @@ static void PgoNextFile(void)
 	const auto stamp = std::chrono::duration_cast<std::chrono::nanoseconds>(
 		std::chrono::system_clock::now().time_since_epoch()).count();
 	std::snprintf(pgoFilename, sizeof pgoFilename,
-		"E:\\ringracers\\pgo\\ringracers-%lld-%llu.profraw",
+		"%s\\ringracers-%lld-%llu.profraw", pgoDirectory,
 		static_cast<long long>(stamp), pgoSequence++);
 	__llvm_profile_set_filename(pgoFilename);
 }
@@ -62,8 +64,13 @@ void I_UWPPgoInit(void)
 	std::lock_guard<std::mutex> lock(pgoMutex);
 	if (pgoReady)
 		return;
-	I_mkdir("E:\\ringracers", 0755);
-	I_mkdir("E:\\ringracers\\pgo", 0755);
+	// [UWP]: Unattended training build only. Retrieve the capture through Device Portal.
+	pgoDirectory = I_UWPLogsFolder();
+	if (!pgoDirectory)
+	{
+		I_OutputMsg("PGO: LocalState logs unavailable, cannot record\n");
+		return;
+	}
 	PgoNextFile();
 	pgoReady = true;
 	SDL_AddEventWatch(PgoEventWatch, nullptr);
