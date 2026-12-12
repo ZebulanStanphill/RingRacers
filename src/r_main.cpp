@@ -1436,7 +1436,7 @@ static void R_SetupAimingFrame(int s)
 	{
 		// [ZE]: Adds the slope pitch of a first-person view, so the view follows the slope under the kart.
 		newview->aim = localaiming[s] + P_FirstPersonSlopePitch(s);
-		newview->angle = localangle[s];
+		newview->angle = P_FirstPersonAngle(player, s); // [ZE]: Follow game steering without changing input.
 		R_SetFirstPersonLookback(P_FirstPersonLookback(s)); // [ZE]: Looks back while Look Back is held.
 	}
 	else

@@ -742,7 +742,13 @@ Use the CTest filter under Running to select the cases below by name.
   dispatch, texture IDs, colormaps, and alpha. These tests verify submitted
   geometry, not Xbox visuals or performance.
 - **First-person view after the finish:** `first_person_angle` runs the extracted
-  `P_FirstPersonFollowKart` and full `P_RunChaseCameras` loop. First-person
+  steering decision from `P_PlayerAfterThink`, the full `P_RunChaseCameras`
+  loop, and the view setup. It compares calls to the movement hook, bot
+  update, and chase camera with frozen vanilla code, including repeated
+  camera passes while paused. Controls add an extra hook, a button query
+  with Kickstart, or a forced input angle. It also compares Look Back with
+  the game's button helper on 10,000 random ticcmds and checks that a new
+  kart does not inherit its predecessor's steering decision. First-person
   views must follow a game-steered human kart every tic (finish or Lua), while
   driving, replay, bot (outside a benchmark), and missing-object views stay
   unchanged, and a benchmark bot view follows the kart. Chase views run

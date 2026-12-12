@@ -1624,7 +1624,12 @@ def generate(engine, output):
     }, output / "translucent_wall_light.cpp")
     user = Source(engine / "src/p_user.c")
     render(templates / "first_person_angle.cpp.in", {
-        "HELPER": user.function("P_FirstPersonFollowKart"),
+        "HELPER": user.section("static boolean firstpersonsteered[MAXPLAYERS];", "// First person looks out"),
+        "AFTER": function_section(user, "P_PlayerAfterThink",
+            "\tconst boolean steered = K_PlayerUsesBotMovement(player);", "\n\tfor (i = 0; i <= r_splitscreen; i++)"),
+        "BASELINE": (templates.parent / "fixtures/first-person-baseline.inc").read_text(),
+        "BUTTONS": Source(engine / "src/k_kart.c").section("boolean K_KartKickstart(const player_t *player)\n{",
+            "SINT8 K_GetForwardMove(const player_t *player)"),
         "SLOPE": user.section("static angle_t firstpersonpitch[MAXSPLITSCREENPLAYERS];",
             "boolean P_MoveChaseCamera(player_t *player, camera_t *thiscam, boolean resetcalled)"),
         "LOOKBACK": Source(engine / "src/r_main.cpp").section(

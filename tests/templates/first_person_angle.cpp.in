@@ -21,10 +21,11 @@ INT32 displayplayers[MAXSPLITSCREENPLAYERS];
 int r_splitscreen;
 static bool steered, benching;
 static int asked, forces, chases;
-static angle_t forced;
+static int updates;
 boolean M_BenchIsActive(void) { return benching; }
 boolean K_PlayerUsesBotMovement(const player_t *player) { ++asked; return steered || player->exiting || player->bot; }
-void P_ForceLocalAngle(player_t *, angle_t angle) { ++forces; forced = angle; }
+void P_ForceLocalAngle(player_t *, angle_t) { ++forces; }
+void K_UpdateBotGameplayVars(player_t *) { ++updates; }
 boolean P_MoveChaseCamera(player_t *, camera_t *, boolean) { ++chases; return true; }
 void K_EndCameraGC(void) {}
 tic_t gametic, leveltime, introtime;
@@ -32,8 +33,7 @@ UINT8 modeattacking;
 INT16 gametype;
 gametype_t *gametypes[MAXGAMETYPES+1];
 static gametype_t circuit{};
-static UINT16 held;
-UINT16 K_GetKartButtons(const player_t *player) { return player == &players[3] ? held : 0; }
+@@BUTTONS@@
 enum viewcontext_e viewcontext = VIEWCONTEXT_PLAYER1;
 angle_t localangle[MAXSPLITSCREENPLAYERS];
 INT32 localaiming[MAXSPLITSCREENPLAYERS];
@@ -48,7 +48,12 @@ void R_TurnOldView(angle_t angdiff) { oldv.angle += angdiff; } // the same one l
 #ifdef __USE_C_FIXEDMUL__
 @@FIXED_MUL@@
 #endif
+@@BASELINE@@
 @@HELPER@@
+static void AfterThink(player_t *player)
+{
+@@AFTER@@
+}
 @@SLOPE@@
 @@LOOKBACK@@
 @@AIM@@
@@ -69,6 +74,7 @@ static void SlopePitch()
 	camera[0] = camera_t{};
 	demo.playback = false;
 	steered = false;
+	P_ResetFirstPersonSteering(3);
 	const auto settle = [&] { for (int i = 0; i < 100; ++i) { ++gametic; P_RunChaseCameras(); } };
 
 	// The first tic in first person takes the slope as it is; the view then looks up it, down it, or level across it
@@ -185,6 +191,7 @@ static void LookBack()
 	steered = false;
 	gametypes[0] = &circuit;
 	gametype = 0;
+	auto &held = players[3].cmd.buttons;
 	held = 0;
 	leveltime = 1000; introtime = 100; modeattacking = false;
 	gametic += 10;
@@ -343,9 +350,42 @@ static void LookBack()
 	localangle[0] = 0; localaiming[0] = 0;
 	puts("first person: Look Back turns the view round");
 }
+// Compare the gameplay calls at the end of the tic and through repeated camera
+// passes with vanilla. A Lua hook is observable even when it returns false.
+static void CheckCamera(bool missing, bool paused)
+{
+	player_t *p = &players[3];
+	asked = forces = chases = updates = 0;
+	if (!missing && !paused)
+		VanillaAfterThink(p);
+	VanillaCameras();
+	const int queries = asked, changes = updates, moves = chases;
+	asked = forces = chases = updates = 0;
+	const angle_t input = localangle[0];
+	if (!missing && !paused)
+		AfterThink(p);
+	P_RunChaseCameras();
+	if (!missing)
+		R_SetupAimingFrame(0);
+#ifdef EXTRA_HOOK
+	(void)K_PlayerUsesBotMovement(p);
+#elif defined(KICKSTART_HOOK)
+	(void)K_GetKartButtons(p);
+#elif defined(FORCE_ANGLE)
+	P_ForceLocalAngle(p, 0);
+#endif
+	if (asked != queries || updates != changes || chases != moves || forces || localangle[0] != input)
+	{
+		puts("camera changed gameplay");
+		std::exit(1);
+	}
+}
+
 int main()
 {
 	mobj_t mo{};
+	gametypes[0] = &circuit;
+	leveltime = 1000;
 	for (bool chase : {false, true})
 	for (bool playback : {false, true})
 	for (bool bot : {false, true})
@@ -353,11 +393,14 @@ int main()
 	for (bool exiting : {false, true})
 	for (bool lua : {false, true})
 	for (bool missing : {false, true})
+	for (bool kickstart : {false, true})
 	{
 		players[3] = player_t{};
 		players[3].mo = missing ? nullptr : &mo;
 		players[3].bot = bot;
 		players[3].exiting = exiting;
+		if (kickstart)
+			players[3].pflags |= PF_KICKSTARTACCEL;
 		camera[0] = camera_t{};
 		camera[0].chase = chase;
 		displayplayers[0] = 3;
@@ -365,22 +408,39 @@ int main()
 		demo.playback = playback;
 		steered = lua;
 		benching = bench;
-		asked = forces = chases = 0;
-		const bool eligible = !chase && !playback && (!bot || bench) && !missing;
+		localangle[0] = 123;
 		for (int tic = 1; tic <= 2; ++tic)
 		{
 			mo.angle = tic * 0x12345678;
-			P_RunChaseCameras();
-			assert(forces == (eligible && (exiting || lua || bot) ? tic : 0));
-			assert(asked == (eligible ? tic : 0));
-			assert(chases == (chase ? tic : 0));
-			if (forces) assert(forced == mo.angle);
+			CheckCamera(missing, false);
+			CheckCamera(missing, true);
+			if (!chase && !missing)
+			{
+				const bool follow = (!bot || bench) && (exiting || lua || bot);
+				assert(view.angle == (playback ? mo.angle : follow ? (mo.angle & ~UINT16_MAX) : localangle[0]));
+			}
 		}
 	}
-	benching = false;
-	// Mixed split views must use the displayed player, not the view index.
-	demo.playback = false;
+	benching = demo.playback = false;
+	camera[0].chase = false;
+	players[3].mo = &mo;
+	players[3].bot = players[3].exiting = false;
+	unsigned seed = 17;
+	for (int i = 0; i < 10000; ++i)
+	{
+		seed = seed * 1664525u + 1013904223u;
+		steered = seed & 1;
+		players[3].cmd.buttons = seed >> 16;
+		mo.angle = seed;
+		CheckCamera(false, false);
+		assert(P_FirstPersonLookback(0) == !!(K_GetKartButtons(&players[3]) & BT_LOOKBACK));
+	}
+	// Reusing a player slot must not reuse the last kart's steering decision.
 	steered = true;
+	AfterThink(&players[3]);
+	P_ResetFirstPersonSteering(3);
+	assert(P_FirstPersonAngle(&players[3], 0) == localangle[0]);
+	// Mixed split views use the displayed player, regardless of seat number.
 	r_splitscreen = 3;
 	for (int i = 0; i < 4; ++i)
 	{
@@ -389,11 +449,18 @@ int main()
 		players[7 - i].mo = &mo;
 		camera[i] = camera_t{};
 		camera[i].chase = i % 2;
+		steered = i == 2;
+		AfterThink(&players[7 - i]);
+		localangle[i] = i;
 	}
 	asked = forces = chases = 0;
 	P_RunChaseCameras();
-	assert(forces == 2 && asked == 2 && chases == 2);
-	puts("first person: per-tic local angle follows game steering");
+	assert(!forces && !asked && chases == 2);
+	R_SetupAimingFrame(0);
+	assert(view.angle == 0);
+	R_SetupAimingFrame(2);
+	assert(view.angle == (mo.angle & ~UINT16_MAX));
+	puts("first person: view follows game steering without changing input or calling Lua");
 	SlopePitch();
 	LookBack();
 }

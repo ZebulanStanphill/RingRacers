@@ -13082,6 +13082,7 @@ void P_SpawnPlayer(INT32 playernum)
 
 	mobj->player = p;
 	P_SetTarget(&p->mo, mobj);
+	P_ResetFirstPersonSteering(playernum); // [ZE]: A new kart has no steering decision yet.
 
 	mobj->angle = mobj->old_angle = 0;
 

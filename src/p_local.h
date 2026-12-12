@@ -163,7 +163,8 @@ boolean P_TryCameraMove(fixed_t x, fixed_t y, camera_t *thiscam);
 void P_SlideCameraMove(camera_t *thiscam);
 void P_DemoCameraMovement(camera_t *cam, UINT8 num);
 // [ZE]: First-person camera helpers, which keep the view angle and pitch following the kart and the slope under it.
-void P_FirstPersonFollowKart(player_t *player, camera_t *thiscam);
+void P_ResetFirstPersonSteering(INT32 playernum);
+angle_t P_FirstPersonAngle(const player_t *player, UINT8 num);
 void P_FirstPersonFollowLookback(player_t *player, camera_t *thiscam);
 void P_FirstPersonFollowSlope(player_t *player, camera_t *thiscam);
 boolean P_FirstPersonLookback(UINT8 num);

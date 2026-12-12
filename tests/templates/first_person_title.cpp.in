@@ -23,7 +23,9 @@ static void Check(const char *name, gamestate_t state, bool kart, bool spectator
 	player_t player{}; mobj_t mo{}; camera_t cam{};
 	player.mo = kart ? &mo : nullptr; player.spectator = spectator;
 	cam.chase = wasChasing; gamestate = state;
+	resets = 0;
 	const bool camera = Setup(&player, &cam, setting);
+	assert(resets == (wantCamera && !wasChasing));
 	// Whatever is chosen, first person must never be left looking through a missing kart.
 	if (camera != wantCamera || (!camera && !player.mo)) {
 		fprintf(stderr, "%s: camera=%d expected %d (kart=%d)\n", name, camera, wantCamera, kart);

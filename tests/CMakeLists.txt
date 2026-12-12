@@ -20,7 +20,7 @@ file(GLOB_RECURSE smoke_sources CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/a
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     ${smoke_sources} addons/shader-smoke/build.py addons/shader-smoke/D_ShaderSmoke_v1.pk3
     ${templates} fixtures/sprite-rotation-baseline.c source.py generate.py title_replay.py title_fixture.py title-shifts.ignorelist fixtures/title-map.json fixtures/title-znodes.bin fixtures/rhi_glsl_fragment_postimg.glsl fixtures/water-palace-horizons.json fixtures/water-palace-water.json
-    fixtures/sector-actions-baseline.c fixtures/block-lines-baseline.c fixtures/sector-lines-baseline.c fixtures/batch-sort-baseline.c fixtures/batch-pass-baseline.c fixtures/sprite-sort-baseline.c fixtures/sprite-draw-baseline.c fixtures/pathfind-baseline.c
+    fixtures/first-person-baseline.inc fixtures/sector-actions-baseline.c fixtures/block-lines-baseline.c fixtures/sector-lines-baseline.c fixtures/batch-sort-baseline.c fixtures/batch-pass-baseline.c fixtures/sprite-sort-baseline.c fixtures/sprite-draw-baseline.c fixtures/pathfind-baseline.c
     fixtures/mapped-patch-baseline.c fixtures/thing-check-order-baseline.inc fixtures/thing-walk-baseline.c fixtures/node-walk-baseline.inc fixtures/sight-lines-baseline.c fixtures/sight-nodewalk-baseline.c fixtures/waypoint-best-baseline.inc fixtures/fixed-hypot-baseline.c fixtures/angle-fixed-baseline.c fixtures/fixed-angle-baseline.c fixtures/line-opening-baseline.c fixtures/thing-dist-baseline.c fixtures/scroll-baseline.c fixtures/texture-anim-baseline.c
     "${RR_SOURCE_DIR}/src/p_setup.cpp"
     "${RR_SOURCE_DIR}/src/r_defs.h"
@@ -89,6 +89,7 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     "${RR_SOURCE_DIR}/src/r_picformats.c"
     "${RR_SOURCE_DIR}/src/p_mobj.c"
     "${RR_SOURCE_DIR}/src/p_user.c"
+    "${RR_SOURCE_DIR}/src/k_kart.c"
     "${RR_SOURCE_DIR}/src/p_tick.c"
     "${RR_SOURCE_DIR}/src/hardware/r_viberant/shaders.hlsl")
 execute_process(
@@ -321,6 +322,10 @@ regression(translucent_wall_light translucent_wall_light _UWP HWRENDER)
 regression(video_fullscreen video_fullscreen HAVE_SDL)
 regression(video_fullscreen_uwp video_fullscreen HAVE_SDL _UWP)
 regression(first_person_angle first_person_angle)
+foreach(control EXTRA_HOOK KICKSTART_HOOK FORCE_ANGLE)
+    regression(first_person_angle_${control} first_person_angle ${control})
+    set_tests_properties(first_person_angle_${control} PROPERTIES PASS_REGULAR_EXPRESSION "camera changed gameplay")
+endforeach()
 regression(camera_position camera_position)
 regression(first_person_title first_person_title)
 regression(custom_shader_dispatch custom_dispatch _UWP HWRENDER)

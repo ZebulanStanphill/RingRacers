@@ -3255,16 +3255,21 @@ void P_ResetCamera(player_t *player, camera_t *thiscam)
 	while (!P_MoveChaseCamera(player,thiscam,true) && ++tries < 2*TICRATE);
 }
 
-// [ZE]: Keep first-person aim with game-steered karts and ease view pitch over slopes.
-// First person shows the local angle, which only the player's own steering moves.
-// P_RunChaseCameras syncs it each tic when the game steers the kart instead
-// (finish, podium or Lua). First-person cameras do not run P_MoveChaseCamera
-// each tic, so doing this there would only sync during a camera reset.
-void P_FirstPersonFollowKart(player_t *player, camera_t *thiscam)
+// [ZE]: Observe the game's steering decision in P_PlayerAfterThink. Asking again in
+// the camera would run a Lua hook, even while paused. Only the view follows the kart.
+// P_ForceLocalAngle would also reset the local steering and pending ticcmd angles.
+static boolean firstpersonsteered[MAXPLAYERS];
+
+void P_ResetFirstPersonSteering(INT32 playernum)
 {
-	if (player->mo && !demo.playback && !thiscam->chase
-		&& (!player->bot || M_BenchIsActive()) && K_PlayerUsesBotMovement(player))
-		P_ForceLocalAngle(player, player->mo->angle);
+	firstpersonsteered[playernum] = false;
+}
+
+angle_t P_FirstPersonAngle(const player_t *player, UINT8 num)
+{
+	if (player->mo && firstpersonsteered[player - players] && (!player->bot || M_BenchIsActive()))
+		return player->mo->angle & ~UINT16_MAX;
+	return localangle[num];
 }
 
 // First person looks out of the kart, so its view pitches with the ground the kart stands on: by the slope's angle in
@@ -3298,7 +3303,9 @@ void P_FirstPersonFollowLookback(player_t *player, camera_t *thiscam)
 
 	// The chase camera's own cases that win over looking back: the time-over camera, the intro, and the finish
 	// (its loop zoom doesn't apply to first person)
-	if (player->mo && player->playerstate != PST_DEAD && (K_GetKartButtons(player) & BT_LOOKBACK)
+	if (player->mo && player->playerstate != PST_DEAD && (player->cmd.buttons & BT_LOOKBACK)
+		// [ZE]: Match the respawn mask without K_GetKartButtons' kickstart Lua hook.
+		&& (player->cmd.buttons & BT_RESPAWNMASK) != BT_RESPAWNMASK
 		&& !((player->pflags & PF_NOCONTEST) && (gametyperules & GTR_CIRCUIT) && player->karthud[khud_timeovercam] != 0)
 		&& !(leveltime < introtime && !(modeattacking && !demo.playback))
 		&& !player->exiting)
@@ -3319,7 +3326,7 @@ void P_FirstPersonFollowSlope(player_t *player, camera_t *thiscam)
 	if (mo && mo->standingslope)
 	{
 		// The angle R_SetupFrame gives a first-person view
-		angle_t facing = (!demo.playback && player->playerstate != PST_DEAD) ? localangle[num] : mo->angle;
+		angle_t facing = (!demo.playback && player->playerstate != PST_DEAD) ? P_FirstPersonAngle(player, num) : mo->angle;
 		if (P_FirstPersonLookback(num)) // [ZE]: Looking back faces the other way along the slope.
 			facing += ANGLE_180;
 		pitch = (angle_t)FixedMul(FINECOSINE(((facing - mo->standingslope->xydirection) >> ANGLETOFINESHIFT) & FINEMASK),
@@ -4968,7 +4975,10 @@ void P_PlayerAfterThink(player_t *player)
 		player->timeshit = 0;
 	}
 
-	if (K_PlayerUsesBotMovement(player))
+	// [ZE]: Save only the result of upstream's call for the first-person view.
+	const boolean steered = K_PlayerUsesBotMovement(player);
+	firstpersonsteered[player - players] = steered;
+	if (steered)
 	{
 		K_UpdateBotGameplayVars(player);
 	}
