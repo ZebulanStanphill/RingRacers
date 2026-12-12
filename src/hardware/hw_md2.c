@@ -790,7 +790,7 @@ static void HWR_CreateBlendedTexture(patch_t *gpatch, patch_t *blendgpatch, GLMi
 	}
 
 	cur = Z_Malloc(size*4, PU_HWRMODELTEXTURE, &grMipmap->data);
-	memset(cur, 0x00, size*4);
+	// [ZE]: Every pixel path writes all RGBA channels; upstream's clear was dead.
 
 	image = hwrPatch->mipmap->data;
 	blendimage = hwrBlendPatch->mipmap->data;
@@ -880,14 +880,128 @@ static void HWR_CreateBlendedTexture(patch_t *gpatch, patch_t *blendgpatch, GLMi
 		// [ZE]: As above, for the blink color.
 		blendcolor = HWR_GetColor(skincolors[color].ramp[3]);
 
+	// [ZE]: Memoize exact hitlag values by all of their inputs (red and green).
+	if (skinnum == TC_HITLAG)
+	{
+		UINT16 hitlag_keys[512];
+		UINT8 hitlag_vals[512];
+		memset(hitlag_keys, 0xFF, sizeof(hitlag_keys));
+		while (size--)
+		{
+			const UINT16 key = (UINT16)((image->s.red << 8) | image->s.green);
+			const UINT32 slot = (image->s.red * 31u + image->s.green) & 511u;
+			// [ZE]: 0xFFFF is also a valid key, so it must miss the empty sentinel.
+			if (key == UINT16_MAX || hitlag_keys[slot] != key)
+			{
+				hitlag_keys[slot] = key;
+				hitlag_vals[slot] = K_HitlagColorValue(*image);
+			}
+			cur->s.red = cur->s.green = cur->s.blue = hitlag_vals[slot];
+			cur->s.alpha = image->s.alpha;
+			cur++; image++;
+		}
+		return;
+	}
+
+	// [ZE]: Each gradient depends only on brightness and the translation fixed above.
+	RGBA_t gradient_lut[256];
+	UINT16 rainbow_bright[256];
+	if (blendimage != NULL && translen > 0 && skinnum != TC_BOSS
+		&& skinnum != TC_ALLWHITE && skinnum != TC_BLINK && skinnum != TC_DASHMODE)
+	{
+		UINT16 brightness;
+		for (brightness = 0; brightness < 256; brightness++)
+		{
+			if (skinnum == TC_RAINBOW && (brightness > 253 || brightness < 2))
+				continue; // [ZE]: These pixels take upstream's unchanged early-out below.
+			// [ZE]: Build the original integer gradient for each possible brightness.
+			{
+				RGBA_t nextcolor;
+				UINT8 firsti, secondi, mul, mulmax;
+				INT32 r, g, b;
+
+				// Rainbow needs to find the closest match to the textures themselves, instead of matching brightnesses to other colors.
+				// Ensue horrible mess.
+				if (skinnum == TC_RAINBOW)
+				{
+					INT32 m, d;
+
+					firsti = 0;
+					mul = 0;
+					mulmax = 1;
+					firsti = color_match_lookup[brightness];
+
+					secondi = firsti+1; // next color in line
+
+					m = (INT16)brightness - (INT16)colorbrightnesses[secondi];
+					d = (INT16)colorbrightnesses[firsti] - (INT16)colorbrightnesses[secondi];
+
+					if (m >= d)
+						m = d-1;
+
+					mulmax = 16;
+
+					// calculate the "gradient" multiplier based on how close this color is to the one next in line
+					if (m <= 0 || d <= 0)
+						mul = 0;
+					else
+						mul = (mulmax-1) - ((m * mulmax) / d);
+				}
+				else
+				{
+					// Just convert brightness to a skincolor value, use distance to next position to find the gradient multipler
+					firsti = 0;
+
+					for (i = 1; i < translen; i++)
+					{
+						if (brightness >= cutoff[i])
+							break;
+						firsti = i;
+					}
+
+					secondi = firsti+1;
+
+					mulmax = cutoff[firsti] - cutoff[secondi];
+					mul = cutoff[firsti] - brightness;
+				}
+
+				// [ZE]: As above, for the first gradient color.
+				blendcolor = HWR_GetColor(translation[firsti]);
+
+				if (mul > 0) // If it's 0, then we only need the first color.
+				{
+					// [ZE]: As above, for the next gradient color.
+					nextcolor = HWR_GetColor(translation[secondi]);
+
+					// Find difference between points
+					r = (INT32)(nextcolor.s.red - blendcolor.s.red);
+					g = (INT32)(nextcolor.s.green - blendcolor.s.green);
+					b = (INT32)(nextcolor.s.blue - blendcolor.s.blue);
+
+					// Find the gradient of the two points
+					r = ((mul * r) / mulmax);
+					g = ((mul * g) / mulmax);
+					b = ((mul * b) / mulmax);
+
+					// Add gradient value to color
+					blendcolor.s.red += r;
+					blendcolor.s.green += g;
+					blendcolor.s.blue += b;
+				}
+			}
+			gradient_lut[brightness] = blendcolor;
+			if (skinnum == TC_RAINBOW)
+			{
+				UINT16 bright = BlendLuminance(blendcolor.s.red, blendcolor.s.green, blendcolor.s.blue);
+				rainbow_bright[brightness] = bright == 0 ? 1 : bright;
+			}
+		}
+	}
+
 	while (size--)
 	{
-		if (skinnum == TC_HITLAG)
-		{
-			cur->s.red = cur->s.green = cur->s.blue = K_HitlagColorValue(*image);
-			cur->s.alpha = image->s.alpha;
-		}
-		else if (skinnum == TC_BOSS)
+		// [ZE]: The hitlag loop above has already handled its entire image.
+		if (skinnum == TC_BOSS)
 		{
 			// Turn everything below a certain threshold white
 			if ((image->s.red == image->s.green) && (image->s.green == image->s.blue) && image->s.blue < 127)
@@ -1001,117 +1115,22 @@ static void HWR_CreateBlendedTexture(patch_t *gpatch, patch_t *blendgpatch, GLMi
 					}
 				}
 
-				// Calculate a sort of "gradient" for the skincolor
-				// (Me splitting this into a function didn't work, so I had to ruin this entire function's groove...)
+				// [ZE]: Keep upstream's extreme-brightness skip before the LUT read.
+				if (skinnum == TC_RAINBOW && (brightness > 253 || brightness < 2))
 				{
-					RGBA_t nextcolor;
-					UINT8 firsti, secondi, mul, mulmax;
-					INT32 r, g, b;
-
-					// Rainbow needs to find the closest match to the textures themselves, instead of matching brightnesses to other colors.
-					// Ensue horrible mess.
-					if (skinnum == TC_RAINBOW)
-					{
-						//UINT16 brightdif = 256;
-						INT32 /*compare,*/ m, d;
-
-						// Ignore pure white & pitch black
-						if (brightness > 253 || brightness < 2)
-						{
-							cur->rgba = image->rgba;
-							cur++; image++; blendimage++;
-							continue;
-						}
-
-						firsti = 0;
-						mul = 0;
-						mulmax = 1;
-
-						/*for (i = 0; i < translen; i++)
-						{
-							if (brightness > colorbrightnesses[i]) // don't allow greater matches (because calculating a makeshift gradient for this is already a huge mess as is)
-								continue;
-
-							compare = abs((INT16)(colorbrightnesses[i]) - (INT16)(brightness));
-
-							if (compare < brightdif)
-							{
-								brightdif = (UINT16)compare;
-								firsti = i; // best matching color that's equal brightness or darker
-							}
-						}*/
-						firsti = color_match_lookup[brightness];
-
-						secondi = firsti+1; // next color in line
-
-						m = (INT16)brightness - (INT16)colorbrightnesses[secondi];
-						d = (INT16)colorbrightnesses[firsti] - (INT16)colorbrightnesses[secondi];
-
-						if (m >= d)
-							m = d-1;
-
-						mulmax = 16;
-
-						// calculate the "gradient" multiplier based on how close this color is to the one next in line
-						if (m <= 0 || d <= 0)
-							mul = 0;
-						else
-							mul = (mulmax-1) - ((m * mulmax) / d);
-					}
-					else
-					{
-						// Just convert brightness to a skincolor value, use distance to next position to find the gradient multipler
-						firsti = 0;
-
-						for (i = 1; i < translen; i++)
-						{
-							if (brightness >= cutoff[i])
-								break;
-							firsti = i;
-						}
-
-						secondi = firsti+1;
-
-						mulmax = cutoff[firsti] - cutoff[secondi];
-						mul = cutoff[firsti] - brightness;
-					}
-
-					// [ZE]: As above, for the first gradient color.
-					blendcolor = HWR_GetColor(translation[firsti]);
-
-					if (mul > 0) // If it's 0, then we only need the first color.
-					{
-						// [ZE]: As above, for the next gradient color.
-						nextcolor = HWR_GetColor(translation[secondi]);
-
-						// Find difference between points
-						r = (INT32)(nextcolor.s.red - blendcolor.s.red);
-						g = (INT32)(nextcolor.s.green - blendcolor.s.green);
-						b = (INT32)(nextcolor.s.blue - blendcolor.s.blue);
-
-						// Find the gradient of the two points
-						r = ((mul * r) / mulmax);
-						g = ((mul * g) / mulmax);
-						b = ((mul * b) / mulmax);
-
-						// Add gradient value to color
-						blendcolor.s.red += r;
-						blendcolor.s.green += g;
-						blendcolor.s.blue += b;
-					}
+					cur->rgba = image->rgba;
+					cur++; image++; blendimage++;
+					continue;
 				}
+				blendcolor = gradient_lut[brightness]; // [ZE]: Use the original gradient computed for this brightness.
 
 				if (skinnum == TC_RAINBOW)
 				{
 					UINT32 tempcolor;
 					UINT16 colorbright;
 
-					colorbright = BlendLuminance(blendcolor.s.red, blendcolor.s.green, blendcolor.s.blue);
-
-					if (colorbright == 0)
-					{
-						colorbright = 1; // no dividing by 0 please
-					}
+					// [ZE]: Includes upstream's zero-luminance guard.
+					colorbright = rainbow_bright[brightness];
 
 					tempcolor = (brightness * blendcolor.s.red) / colorbright;
 					tempcolor = min(255, tempcolor);

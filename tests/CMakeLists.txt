@@ -649,3 +649,15 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
     target_compile_options(render_plane_verts_contract_unsafe PRIVATE -mfma)
     target_compile_definitions(render_plane_verts_contract_unsafe PRIVATE RR_TEST_FMA)
 endif()
+
+regression(blended_texture_fast blended_texture_fast HWRENDER)
+foreach(control bad_hitlag_key wrong_gradient wrong_rainbow)
+    regression(blended_texture_fast_${control} blended_texture_fast_${control} HWRENDER)
+    set_tests_properties(blended_texture_fast_${control} PROPERTIES WILL_FAIL TRUE)
+endforeach()
+# The intentionally broken rainbow read leaves its populated LUT unread.
+foreach(variant blended_texture_fast blended_texture_fast_bad_hitlag_key blended_texture_fast_wrong_gradient blended_texture_fast_wrong_rainbow)
+    target_compile_options(${variant} PRIVATE -Wno-unused-but-set-variable)
+endforeach()
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${RR_SOURCE_DIR}/src/k_color.c" "${RR_SOURCE_DIR}/src/hardware/hw_md2.c")

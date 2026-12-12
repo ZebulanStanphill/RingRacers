@@ -2786,3 +2786,17 @@ once where upstream's divide-plus-scroll rounded twice.
 The contraction control removes that barrier and must differ from the frozen
 vertices on FMA hardware; older x86 CPUs skip these two contraction cases.
 Reference-coordinate and scroll scales use the same rounding barrier.
+
+`blended_texture_fast` compares every one of the 65,536 red/green luminance
+pairs with the frozen formula, including both blue endpoints (upstream's
+formula ignores blue). Red, green, and green-derived blue terms stay separate
+so the sum retains its original left association. It then compares complete
+model texture bytes and metadata across hitlag, boss, all-white, blink, dash,
+rainbow, Metal Sonic, and ordinary translations. Eighty seeded palettes and
+ramps include repeated colors, black, white, transparent pixels, opaque pixels,
+missing blend pixels, and absent translations. Recreating each texture also
+checks replacement of existing storage. The allocator poisons pixels instead
+of clearing them, exposing any path that reads an unwritten output channel.
+Controls break the hitlag key, gradient index, and rainbow luminance. A valid
+white/white hitlag key equals the empty sentinel, so production forces it to
+miss before reading the cached value. Direct-map collisions compare full keys.

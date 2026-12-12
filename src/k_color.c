@@ -25,21 +25,37 @@
 
 		See header file for description.
 --------------------------------------------------*/
+// [ZE]: Preserve upstream's green-derived blue term and left-associated sum exactly.
+// Palette conversion runs on the game/render thread; initialize these immutable terms once.
+static boolean luminance_tables_ready = false;
+static double red_lum_table[256], green_lum_table[256], blue_lum_table[256];
+
+static void K_InitLuminanceTables(void)
+{
+	INT32 i;
+	for (i = 0; i < 256; i++)
+	{
+		double w = (i * 1.0) / UINT8_MAX;
+		double pw = pow(w, 2.2);
+		double gw = pw * 0.7152;
+		red_lum_table[i] = pw * 0.2126;
+		green_lum_table[i] = gw;
+		blue_lum_table[i] = pow(gw, 2.2) * 0.0722;
+	}
+	luminance_tables_ready = true;
+}
+
 UINT8 K_ColorRelativeLuminance(UINT8 r, UINT8 g, UINT8 b)
 {
-	double redWeight = ((r * 1.0) / UINT8_MAX);
-	double greenWeight = ((g * 1.0) / UINT8_MAX);
-	double blueWeight = ((b * 1.0) / UINT8_MAX);
-	double brightness = 0.5;
-
-	redWeight = pow(redWeight, 2.2) * 0.2126;
-	greenWeight = pow(greenWeight, 2.2) * 0.7152;
-	blueWeight = pow(greenWeight, 2.2) * 0.0722;
-
-	brightness = pow(redWeight + greenWeight + blueWeight, 1.0 / 2.2);
-
+	double brightness;
+	(void)b; // [ZE]: Upstream overwrites blueWeight with a term depending only on greenWeight.
+	if (!luminance_tables_ready)
+		K_InitLuminanceTables();
+	brightness = pow((red_lum_table[r] + green_lum_table[g]) + blue_lum_table[g], 1.0 / 2.2);
 	return (UINT8)(brightness * UINT8_MAX);
 }
+// [ZE]: End exact luminance terms.
+
 
 /*--------------------------------------------------
 	UINT16 K_RainbowColor(tic_t time)
