@@ -2775,7 +2775,9 @@ same exact real value; all other dimensions retain division. Rotations retain
 the original double intermediates, and all float additions retain their grouping.
 `plane_batch_polygon` and its six controls continue checking batch ownership
 and the text between the reserve and commit calls. Horizon vertices retain the
-original general macro.
+original general macro. The test also extracts the dimension declarations,
+texture assignments, and reciprocal selection from `HWR_RenderPlane` to
+verify that signed texture sizes keep their original divisors.
 
 `render_plane_verts_contract` repeats the byte comparison with floating-point
 contraction enabled (and FMA on supported x86 CPUs). The reciprocal scale helper

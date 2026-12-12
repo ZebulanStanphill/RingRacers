@@ -741,6 +741,10 @@ def generate_render_plane_verts(engine, templates, output):
     main = Source(engine / "src/hardware/hw_main.c")
     production = main.function("HWR_PlaneScale") + main.function("HWR_FillPlaneVerts")
     parts = {"PRODUCTION": production, "REFERENCE": (templates.parent / "fixtures/render-plane-verts-baseline.c").read_text()}
+    # The real assignment chain must preserve signed texture dimensions before the fast-path test.
+    parts["DIM_DECL"] = function_section(main, "HWR_RenderPlane", "float fflatwidth =", "INT32 flatflag")
+    parts["DIM_LOAD"] = function_section(main, "HWR_RenderPlane", "fflatwidth = flatw = textures", "\n\t\t\t}")
+    parts["DIM_SCALE"] = function_section(main, "HWR_RenderPlane", "const boolean pow2_dims =", "if (!texflat)")
     render(templates / "render_plane_verts.cpp.in", parts, output / "render_plane_verts.cpp")
     mutations = {
         "wrong_t": ("-(HWR_PlaneScale(vy, invh))", "(HWR_PlaneScale(vy, invh))", 1),

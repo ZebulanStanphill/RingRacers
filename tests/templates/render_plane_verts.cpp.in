@@ -8,6 +8,8 @@
 #include <limits>
 #include "hardware/hw_glob.h"
 #include "p_slopes.h"
+#include "r_textures.h"
+#include "p_setup.h"
 #undef assert
 #define assert(x) do { if (!(x)) { puts("CHECK FAILED: " #x); std::exit(1); } } while (0)
 fixed_t P_GetSlopeZAt(const pslope_t *,fixed_t x,fixed_t y) { return fixed_t((INT64(x)+INT64(y))/7); }
@@ -22,10 +24,32 @@ static void fill(FOutVector *v3d,const polyvertex_t *pv,INT32 nrPlaneVerts,float
 }
 #undef SETUP3DVERT
 }
+static void texture_dimensions(INT16 width, INT16 height, bool fast)
+{
+ texture_t texture{};
+ texture.width = width;
+ texture.height = height;
+ texture_t *textures[] = {&texture};
+ levelflat_t flat{};
+ flat.u.texture.num = 0;
+ const levelflat_t *levelflat = &flat;
+@@DIM_DECL@@
+@@DIM_LOAD@@
+@@DIM_SCALE@@
+ assert(fflatwidth == float(width) && fflatheight == float(height));
+ assert(bool(pow2_dims) == fast);
+ assert(invw == (fast ? 1.0f / width : 0.0f));
+ assert(invh == (fast ? 1.0f / height : 0.0f));
+}
 int main() {
 #ifdef RR_TEST_FMA
  if(!__builtin_cpu_supports("fma")) { puts("FMA unavailable; contraction case skipped");return 77; }
 #endif
+ texture_dimensions(-1, 64, false);
+ texture_dimensions(128, INT16_MIN, false);
+ texture_dimensions(0, 64, false);
+ texture_dimensions(63, 256, false);
+ texture_dimensions(64, 256, true);
  std::mt19937 rng(993018); pslope_t slope{};
  constexpr std::array<INT32,14> dims{1,2,4,16,64,256,1024,32768,3,63,100,257,-64,-32768};
  constexpr std::array<float,14> edges{0.0f,-0.0f,1.0f,-1.0f,64.0f,-64.0f,32767.0f,-32767.0f,0.00001f,-0.00001f,1e-35f,-1e-35f,128.25f,-512.875f};
