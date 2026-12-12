@@ -790,12 +790,41 @@ def generate_polyobj_bounds(engine, templates, output):
         render(templates / "polyobj_block_bounds.cpp.in", {**parts, "PRODUCTION": production.replace(old, new)}, output / ("polyobj_block_bounds_" + name + ".cpp"))
 
 
+def generate_secnode_ctx(engine, templates, output):
+    game = Source(engine / "src/p_map.c")
+    names = ("PIT_GetSectors", "PIT_GetPrecipSectors", "P_CreateSecNodeList", "P_CreatePrecipSecNodeList")
+    lists = "\n".join(game.function(n) for n in ("P_GetSecnode", "P_GetPrecipSecnode", "P_PutSecnode", "P_PutPrecipSecnode", "P_AddSecnode", "P_AddPrecipSecnode", "P_DelSecnode", "P_DelPrecipSecnode"))
+    lists = lists.replace("return Z_LevelPoolCalloc(sizeof(msecnode_t))", "return (msecnode_t *)Z_LevelPoolCalloc(sizeof(msecnode_t))").replace("return Z_LevelPoolCalloc(sizeof(mprecipsecnode_t))", "return (mprecipsecnode_t *)Z_LevelPoolCalloc(sizeof(mprecipsecnode_t))")
+    # Every collision-state reference in the private walks must have disappeared.
+    # The shared traversal and list/geometry helpers must remain independent too.
+    checked = lists
+    utl = Source(engine / "src/p_maputl.c")
+    for n in ("P_BlockLinesBatchStart", "P_BlockLinesBatchCell", "P_BlockLinesIteratorInternal", "P_BlockLinesPolyobjs", "P_BlockLinesBatchResolve", "P_BlockLinesBatchChanged", "P_BlockLinesCall", "P_SkipLineBox", "P_BoxMissesBox", "P_BoxOnLineSide", "P_PointOnLineSide"):
+        checked += utl.function(n)
+    if re.search(r"\bg_tm\b", blank_syntax(checked + "".join(game.function(n) for n in names))):
+        raise ValueError("Sector-list call chain now uses collision state")
+    ctx = game.section("// [ZE]: Sector-list walks have no script callbacks", "static inline BlockItReturn_t PIT_GetSectors")
+    production = game.function("P_ClearRemovedTMTargets") + ctx + "\n".join(game.function(n) for n in names)
+    parts = {"LISTS": lists, "REFERENCE": (templates.parent / "fixtures/secnode-list-baseline.c").read_text().replace("P_RestoreTMStruct", "FrozenRestoreTMStruct"), "PRODUCTION": production}
+    render(templates / "secnode_list_ctx.cpp.in", parts, output / "secnode_list_ctx.cpp")
+    mutations = {
+        "no_cleanup": ("P_ClearRemovedTMTargets();", "(void)0;", 2),
+        "wrong_bbox": ("bbox[BOXRIGHT] = x +", "bbox[BOXRIGHT] = x -", 2),
+        "stale_ctx": ("g_secnode_ctx.thing = thing;", "g_secnode_ctx.thing = g_tm.thing;", 1),
+    }
+    for name, (old, new, count) in mutations.items():
+        if production.count(old) != count:
+            raise ValueError("Could not mutate sector-list context: " + name)
+        render(templates / "secnode_list_ctx.cpp.in", {**parts, "PRODUCTION": production.replace(old,new)}, output / ("secnode_list_ctx_" + name + ".cpp"))
+
+
 def generate(engine, output):
     output.mkdir(parents=True, exist_ok=True)
     templates = Path(__file__).parent / "templates"
     generate_fixture(templates.parent / "fixtures", output)
     generate_title(engine, output, templates, render, function_section)
     generate_polyobj_bounds(engine, templates, output)
+    generate_secnode_ctx(engine, templates, output)
     generate_pathfind(engine, templates, output)
     generate_waypoint_memo(engine, templates, output)
     generate_waypoint_best(engine, templates, output)
@@ -1013,8 +1042,8 @@ def generate(engine, output):
     # The test supplies its own query box and mover, so it can't see what the game's three walks pass. Each must
     # pass the box its callback tests, and only PIT_CheckLine, which reads through g_tm.thing first, a mover.
     for call in ("P_BlockLinesBatchStart(&linebatch, g_tm.bbox, &g_tm.thing);",
-                 "P_BlockLinesBatchStart(&linebatch, g_tm.bbox, NULL);",
-                 "P_BlockLinesBatchStart(&linebatch, g_tm.precipbbox, NULL);"):
+                 "P_BlockLinesBatchStart(&linebatch, g_secnode_ctx.bbox, NULL);",
+                 "P_BlockLinesBatchStart(&linebatch, g_precip_secnode_ctx.bbox, NULL);"):
         if game_map.text.count(call) != 1:
             raise ValueError("p_map.c no longer has exactly one call: " + call)
     for call in ("P_BlockLinesBatchCell(&linebatch, bx, by, PIT_CheckLine);",

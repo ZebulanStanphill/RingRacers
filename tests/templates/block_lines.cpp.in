@@ -65,6 +65,7 @@ static struct
 	Box bbox, precipbbox;
 	Thing *thing;
 } g_tm;
+static struct { Box bbox; } g_secnode_ctx, g_precip_secnode_ctx;
 
 // P_BuildLineCells allocates from the level's zone, which a test frees after each run.
 #define PU_LEVEL 0
@@ -292,7 +293,8 @@ static Result *result;
 
 static Box &Query()
 {
-	return callback == Callback::Precip ? g_tm.precipbbox : g_tm.bbox;
+	return callback == Callback::Precip ? g_precip_secnode_ctx.bbox
+		: callback == Callback::Sectors ? g_secnode_ctx.bbox : g_tm.bbox;
 }
 
 static Observation Observe(const line_t *ld)
@@ -364,8 +366,9 @@ static BlockItReturn_t ReferenceCall(line_t *ld, bool generic)
 	switch (callback)
 	{
 		case Callback::Check: return ReferenceCheckLine(ld);
-		case Callback::Sectors: return ReferenceGetSectors(ld);
-		case Callback::Precip: return ReferenceGetPrecipSectors(ld);
+		// Frozen callbacks used g_tm boxes; feed them the same independent query.
+		case Callback::Sectors: g_tm.bbox = Query(); return ReferenceGetSectors(ld);
+		case Callback::Precip: g_tm.precipbbox = Query(); return ReferenceGetPrecipSectors(ld);
 	}
 	std::abort();
 }
@@ -418,6 +421,7 @@ static Result Run(const Scenario &input, Callback mode, const Impl *walk, bool g
 	result = &output;
 	// An empty, remote box catches accidental use of the other query.
 	g_tm = {{-1000, -1000, -1000, -1000}, {-1000, -1000, -1000, -1000}, &thing};
+	g_secnode_ctx.bbox = g_precip_secnode_ctx.bbox = {-1000, -1000, -1000, -1000};
 	Query() = input.query;
 
 	for (size_t i = 0; i < Lines; ++i)

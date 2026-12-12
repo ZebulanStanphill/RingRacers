@@ -2783,3 +2783,14 @@ and callbacks that change query coordinates, replace movers, and resize movers.
 Nine controls include omitted coordinate/radius refreshes and an incorrect
 collidable mask. Generation compares the entire callback opening through the
 flags check with a frozen audit, so new side effects require a fresh proof.
+
+`secnode_list_ctx` extracts both production sector-list builders, callbacks,
+and list-node operations and compares them with frozen builders and restore
+validation. Two thousand seeded worlds retain lists across twelve moves each,
+checking list order, target references, validcount, and every byte of `tm_t`.
+Entry targets include independently removed things, floor things, and hit
+things. Controls omit cleanup, invert a box edge, and use the stale collision
+thing as the context. Generation rejects `g_tm` accesses in the sector-list
+callbacks, builders, and shared traversal/geometry/list helper functions.
+The traversal stand-in enumerates stamped lines; `block_lines` separately
+checks the real traversal and its context arguments.

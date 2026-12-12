@@ -1,0 +1,112 @@
+#include <array>
+#include <cassert>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <vector>
+#include "doomdef.h"
+#include "r_defs.h"
+#include "r_state.h"
+#include "p_local.h"
+#include "p_maputl.h"
+#include "p_tick.h"
+#include "m_bbox.h"
+#undef assert
+#define assert(x) do { if (!(x)) { puts("CHECK FAILED: " #x); std::exit(1); } } while (0)
+tm_t g_tm;
+msecnode_t *sector_list;
+mprecipsecnode_t *precipsector_list;
+static line_t line_storage[12];
+line_t *lines = line_storage;
+size_t numlines = 12, validcount;
+static linecheck_t checks[12];
+linecheck_t *linechecks = checks;
+fixed_t bmaporgx, bmaporgy;
+INT32 bmapwidth = 4, bmapheight = 4;
+static sector_t secs[4];
+static subsector_t sub;
+static mobj_t objects[4];
+static precipmobj_t precip;
+boolean P_MobjWasRemoved(const mobj_t *m) { return m->health < 0; }
+void I_Error(const char *,...) { std::exit(1); }
+mobj_t *P_SetTarget2(mobj_t **p, mobj_t *m
+#ifdef PARANOIA
+ ,const char *, int
+#endif
+) {
+ if(*p) (*p)->thinker.references--; if(m) m->thinker.references++; *p=m; return m;
+}
+static void *Z_LevelPoolCalloc(size_t n) { return std::calloc(1,n); }
+static void Z_LevelPoolFree(void *p,size_t) { std::free(p); }
+// A deterministic stand-in for geometric side classification, shared by both
+// versions; the real line walk is covered separately by block_lines.
+INT32 P_BoxOnLineSide(const fixed_t *b,const line_t *l) {
+ return b[BOXLEFT] < l->v1->x && b[BOXRIGHT] > l->v1->x ? -1 : 0;
+}
+void P_BlockLinesBatchStart(blocklinesbatch_t *b,const fixed_t *box,mobj_t *const *) { b->bbox=box; }
+boolean P_BlockLinesBatchCell(blocklinesbatch_t *,INT32 x,INT32 y,BlockItReturn_t (*f)(line_t *)) {
+ if(x<0 || y<0 || x>=bmapwidth || y>=bmapheight) return true;
+ for(size_t i=0;i<numlines;i++) if(checks[i].validcount != validcount) {
+  checks[i].validcount=validcount; assert(f(&lines[i])==BMIT_CONTINUE);
+ }
+ return true;
+}
+@@LISTS@@
+namespace baseline {
+@@REFERENCE@@
+}
+@@PRODUCTION@@
+struct Outcome {
+ tm_t tm;
+ std::array<unsigned,4> refs;
+ std::vector<int> nodes;
+ size_t count;
+};
+static void clear() {
+ while(sector_list) sector_list=P_DelSecnode(sector_list);
+ while(precipsector_list) precipsector_list=P_DelPrecipSecnode(precipsector_list);
+}
+static Outcome run(bool reference,int seed) {
+ clear(); std::mt19937 rng(seed);
+ memset(secs,0,sizeof(secs)); memset(objects,0,sizeof(objects)); memset(&precip,0,sizeof(precip));
+ memset(&g_tm,0,sizeof(g_tm)); memset(checks,0,sizeof(checks)); validcount=0;
+ for(auto &o:objects) { o.health=rng()%2 ? 1:-1; o.radius=(1+rng()%35)*FRACUNIT; o.thinker.references=10; o.subsector=&sub; }
+ sub.sector=&secs[rng()%4]; precip.subsector=&sub;
+ g_tm.thing=&objects[1];g_tm.floorthing=&objects[2];g_tm.hitthing=&objects[3];
+ g_tm.x=int(rng()); g_tm.y=int(rng()); g_tm.flags=int(rng());
+ for(int i=0;i<4;i++) { g_tm.bbox[i]=int(rng()); g_tm.precipbbox[i]=int(rng()); }
+ g_tm.precipthing=&precip;g_tm.floatok=true;g_tm.blocking=true;g_tm.sweep=true;
+ g_tm.floorz=123;g_tm.ceilingz=456;g_tm.dropoffz=-7;g_tm.drpoffceilz=89;
+ g_tm.floorpic=12;g_tm.ceilingpic=13;g_tm.floorstep=14;g_tm.ceilingstep=15;g_tm.maxstep=16;
+ g_tm.floorrover=reinterpret_cast<ffloor_t*>(&secs[0]);g_tm.ceilingrover=reinterpret_cast<ffloor_t*>(&secs[1]);
+ g_tm.floorslope=reinterpret_cast<pslope_t*>(&secs[2]);g_tm.ceilingslope=reinterpret_cast<pslope_t*>(&secs[3]);g_tm.ceilingline=lines;
+ for(size_t i=0;i<numlines;i++) {
+  static vertex_t vertices[12]; vertices[i].x=(int(rng()%300)+1)*FRACUNIT; lines[i].v1=&vertices[i];
+  lines[i].frontsector=&secs[rng()%4];lines[i].backsector=rng()%2?&secs[rng()%4]:nullptr;
+  lines[i].polyobj=rng()%4?nullptr:reinterpret_cast<polyobj_t*>(1);
+  checks[i].bbox[BOXLEFT]=vertices[i].x;checks[i].bbox[BOXRIGHT]=vertices[i].x;
+  checks[i].bbox[BOXBOTTOM]=0; checks[i].bbox[BOXTOP]=512*FRACUNIT;
+ }
+ Outcome o{};
+ for(int step=0;step<12;step++) {
+  fixed_t x=(1+rng()%400)*FRACUNIT,y=(1+rng()%400)*FRACUNIT;
+  // Keep lists across calls to exercise reuse, removal, and changed contexts.
+  if(reference) { baseline::P_CreateSecNodeList(&objects[0],x,y); baseline::P_CreatePrecipSecNodeList(&precip,x,y); }
+  else { P_CreateSecNodeList(&objects[0],x,y); P_CreatePrecipSecNodeList(&precip,x,y); }
+  for(auto *n=sector_list;n;n=n->m_sectorlist_next) { assert(n->m_thing==&objects[0]);o.nodes.push_back(int(n->m_sector-secs)); }
+  o.nodes.push_back(-1);
+  for(auto *n=precipsector_list;n;n=n->m_sectorlist_next) { assert(n->m_thing==&precip);o.nodes.push_back(int(n->m_sector-secs)); }
+  o.nodes.push_back(-2);
+ }
+ o.tm=g_tm;o.count=validcount;
+ for(int i=0;i<4;i++) o.refs[i]=objects[i].thinker.references;
+ return o;
+}
+int main() {
+ for(int seed=0;seed<2000;seed++) {
+  auto a=run(true,seed),b=run(false,seed);
+  assert(memcmp(&a.tm,&b.tm,sizeof(tm_t))==0); assert(a.refs==b.refs);assert(a.nodes==b.nodes);assert(a.count==b.count);
+ }
+ clear(); puts("secnode_list_ctx: lists, g_tm, and references match frozen builders");
+}

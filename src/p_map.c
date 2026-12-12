@@ -50,17 +50,9 @@
 
 tm_t g_tm = {0};
 
-void P_RestoreTMStruct(tm_t tmrestore)
+// [ZE]: Preserve P_RestoreTMStruct's validation even when a caller need not copy g_tm.
+static void P_ClearRemovedTMTargets(void)
 {
-	// Reference count management
-	// These are effectively a no-op if mobj remains the same
-	P_SetTarget(&g_tm.thing, tmrestore.thing);
-	P_SetTarget(&g_tm.floorthing, tmrestore.floorthing);
-	P_SetTarget(&g_tm.hitthing, tmrestore.hitthing);
-
-	// Restore state
-	g_tm = tmrestore;
-
 	// Validation
 	if (g_tm.thing && P_MobjWasRemoved(g_tm.thing) == true)
 	{
@@ -76,6 +68,21 @@ void P_RestoreTMStruct(tm_t tmrestore)
 	{
 		P_SetTarget(&g_tm.hitthing, NULL);
 	}
+}
+
+void P_RestoreTMStruct(tm_t tmrestore)
+{
+	// Reference count management
+	// These are effectively a no-op if mobj remains the same
+	P_SetTarget(&g_tm.thing, tmrestore.thing);
+	P_SetTarget(&g_tm.floorthing, tmrestore.floorthing);
+	P_SetTarget(&g_tm.hitthing, tmrestore.hitthing);
+
+	// Restore state
+	g_tm = tmrestore;
+
+	// [ZE]: The same validation is also needed by the sector-list builders.
+	P_ClearRemovedTMTargets();
 }
 
 
@@ -5093,16 +5100,22 @@ void P_DelPrecipSeclist(mprecipsecnode_t *node)
 // at this location, so don't bother with checking impassable or
 // blocking lines.
 
+// [ZE]: Sector-list walks have no script callbacks or nested sector-list builders.
+// Their box and thing are independent of the collision state, which stays untouched.
+static struct { mobj_t *thing; fixed_t bbox[4]; } g_secnode_ctx;
+static struct { precipmobj_t *thing; fixed_t bbox[4]; } g_precip_secnode_ctx;
+
 static inline BlockItReturn_t PIT_GetSectors(line_t *ld)
 {
 	const fixed_t *linebox = P_LineBox(ld); // [ZE]
-	if (g_tm.bbox[BOXRIGHT] <= linebox[BOXLEFT] ||
-		g_tm.bbox[BOXLEFT] >= linebox[BOXRIGHT] ||
-		g_tm.bbox[BOXTOP] <= linebox[BOXBOTTOM] ||
-		g_tm.bbox[BOXBOTTOM] >= linebox[BOXTOP])
+	// [ZE]: Read the sector walk box, leaving g_tm untouched.
+	if (g_secnode_ctx.bbox[BOXRIGHT] <= linebox[BOXLEFT] ||
+		g_secnode_ctx.bbox[BOXLEFT] >= linebox[BOXRIGHT] ||
+		g_secnode_ctx.bbox[BOXTOP] <= linebox[BOXBOTTOM] ||
+		g_secnode_ctx.bbox[BOXBOTTOM] >= linebox[BOXTOP]) // [ZE]: Independent sector-list context.
 	return BMIT_CONTINUE;
 
-	if (P_BoxOnLineSide(g_tm.bbox, ld) != -1)
+	if (P_BoxOnLineSide(g_secnode_ctx.bbox, ld) != -1) // [ZE]: Independent sector-list context.
 		return BMIT_CONTINUE;
 
 	if (ld->polyobj) // line belongs to a polyobject, don't add it
@@ -5115,7 +5128,7 @@ static inline BlockItReturn_t PIT_GetSectors(line_t *ld)
 	// allowed to move to this position, then the sector_list
 	// will be attached to the Thing's mobj_t at touching_sectorlist.
 
-	sector_list = P_AddSecnode(ld->frontsector,g_tm.thing,sector_list);
+	sector_list = P_AddSecnode(ld->frontsector,g_secnode_ctx.thing,sector_list); // [ZE]: Independent sector-list context.
 
 	// Don't assume all lines are 2-sided, since some Things
 	// like MT_TFOG are allowed regardless of whether their radius takes
@@ -5123,7 +5136,7 @@ static inline BlockItReturn_t PIT_GetSectors(line_t *ld)
 
 	// Use sidedefs instead of 2s flag to determine two-sidedness.
 	if (ld->backsector)
-		sector_list = P_AddSecnode(ld->backsector, g_tm.thing, sector_list);
+		sector_list = P_AddSecnode(ld->backsector, g_secnode_ctx.thing, sector_list); // [ZE]: Independent sector-list context.
 
 	return BMIT_CONTINUE;
 }
@@ -5132,13 +5145,14 @@ static inline BlockItReturn_t PIT_GetSectors(line_t *ld)
 static inline BlockItReturn_t PIT_GetPrecipSectors(line_t *ld)
 {
 	const fixed_t *linebox = P_LineBox(ld); // [ZE]
-	if (g_tm.precipbbox[BOXRIGHT] <= linebox[BOXLEFT] ||
-		g_tm.precipbbox[BOXLEFT] >= linebox[BOXRIGHT] ||
-		g_tm.precipbbox[BOXTOP] <= linebox[BOXBOTTOM] ||
-		g_tm.precipbbox[BOXBOTTOM] >= linebox[BOXTOP])
+	// [ZE]: Read the sector walk box, leaving g_tm untouched.
+	if (g_precip_secnode_ctx.bbox[BOXRIGHT] <= linebox[BOXLEFT] ||
+		g_precip_secnode_ctx.bbox[BOXLEFT] >= linebox[BOXRIGHT] ||
+		g_precip_secnode_ctx.bbox[BOXTOP] <= linebox[BOXBOTTOM] ||
+		g_precip_secnode_ctx.bbox[BOXBOTTOM] >= linebox[BOXTOP]) // [ZE]: Independent sector-list context.
 	return BMIT_CONTINUE;
 
-	if (P_BoxOnLineSide(g_tm.precipbbox, ld) != -1)
+	if (P_BoxOnLineSide(g_precip_secnode_ctx.bbox, ld) != -1) // [ZE]: Independent sector-list context.
 		return BMIT_CONTINUE;
 
 	if (ld->polyobj) // line belongs to a polyobject, don't add it
@@ -5151,7 +5165,7 @@ static inline BlockItReturn_t PIT_GetPrecipSectors(line_t *ld)
 	// allowed to move to this position, then the sector_list
 	// will be attached to the Thing's mobj_t at touching_sectorlist.
 
-	precipsector_list = P_AddPrecipSecnode(ld->frontsector, g_tm.precipthing, precipsector_list);
+	precipsector_list = P_AddPrecipSecnode(ld->frontsector, g_precip_secnode_ctx.thing, precipsector_list); // [ZE]: Independent sector-list context.
 
 	// Don't assume all lines are 2-sided, since some Things
 	// like MT_TFOG are allowed regardless of whether their radius takes
@@ -5159,7 +5173,7 @@ static inline BlockItReturn_t PIT_GetPrecipSectors(line_t *ld)
 
 	// Use sidedefs instead of 2s flag to determine two-sidedness.
 	if (ld->backsector)
-		precipsector_list = P_AddPrecipSecnode(ld->backsector, g_tm.precipthing, precipsector_list);
+		precipsector_list = P_AddPrecipSecnode(ld->backsector, g_precip_secnode_ctx.thing, precipsector_list); // [ZE]: Independent sector-list context.
 
 	return BMIT_CONTINUE;
 }
@@ -5172,7 +5186,7 @@ void P_CreateSecNodeList(mobj_t *thing, fixed_t x, fixed_t y)
 	INT32 xl, xh, yl, yh, bx, by;
 	msecnode_t *node = sector_list;
 	blocklinesbatch_t linebatch; // [ZE]: The line walk's state.
-	tm_t ptm = g_tm; /* cph - see comment at func end */
+	// [ZE]: Upstream copied all of g_tm; this walk now owns only its box and thing.
 
 	// First, clear out the existing m_thing fields. As each node is
 	// added or verified as needed, m_thing will be set properly. When
@@ -5185,27 +5199,24 @@ void P_CreateSecNodeList(mobj_t *thing, fixed_t x, fixed_t y)
 		node = node->m_sectorlist_next;
 	}
 
-	P_SetTarget(&g_tm.thing, thing);
-	g_tm.flags = thing->flags;
+	// [ZE]: No reference churn: the collision targets are never replaced here.
+	g_secnode_ctx.thing = thing; // [ZE]: Independent sector-list context.
 
-	g_tm.x = x;
-	g_tm.y = y;
-
-	g_tm.bbox[BOXTOP] = y + g_tm.thing->radius;
-	g_tm.bbox[BOXBOTTOM] = y - g_tm.thing->radius;
-	g_tm.bbox[BOXRIGHT] = x + g_tm.thing->radius;
-	g_tm.bbox[BOXLEFT] = x - g_tm.thing->radius;
+	g_secnode_ctx.bbox[BOXTOP] = y + g_secnode_ctx.thing->radius; // [ZE]: Independent sector-list context.
+	g_secnode_ctx.bbox[BOXBOTTOM] = y - g_secnode_ctx.thing->radius; // [ZE]: Independent sector-list context.
+	g_secnode_ctx.bbox[BOXRIGHT] = x + g_secnode_ctx.thing->radius; // [ZE]: Independent sector-list context.
+	g_secnode_ctx.bbox[BOXLEFT] = x - g_secnode_ctx.thing->radius; // [ZE]: Independent sector-list context.
 
 	validcount++; // used to make sure we only process a line once
 
-	xl = (unsigned)(g_tm.bbox[BOXLEFT] - bmaporgx)>>MAPBLOCKSHIFT;
-	xh = (unsigned)(g_tm.bbox[BOXRIGHT] - bmaporgx)>>MAPBLOCKSHIFT;
-	yl = (unsigned)(g_tm.bbox[BOXBOTTOM] - bmaporgy)>>MAPBLOCKSHIFT;
-	yh = (unsigned)(g_tm.bbox[BOXTOP] - bmaporgy)>>MAPBLOCKSHIFT;
+	xl = (unsigned)(g_secnode_ctx.bbox[BOXLEFT] - bmaporgx)>>MAPBLOCKSHIFT; // [ZE]: Independent sector-list context.
+	xh = (unsigned)(g_secnode_ctx.bbox[BOXRIGHT] - bmaporgx)>>MAPBLOCKSHIFT; // [ZE]: Independent sector-list context.
+	yl = (unsigned)(g_secnode_ctx.bbox[BOXBOTTOM] - bmaporgy)>>MAPBLOCKSHIFT; // [ZE]: Independent sector-list context.
+	yh = (unsigned)(g_secnode_ctx.bbox[BOXTOP] - bmaporgy)>>MAPBLOCKSHIFT; // [ZE]: Independent sector-list context.
 
 	BMBOUNDFIX(xl, xh, yl, yh);
 
-	P_BlockLinesBatchStart(&linebatch, g_tm.bbox, NULL); // [ZE]: Skip side-effect-free box rejections.
+	P_BlockLinesBatchStart(&linebatch, g_secnode_ctx.bbox, NULL); // [ZE]: Skip side-effect-free box rejections.
 
 	for (bx = xl; bx <= xh; bx++)
 		for (by = yl; by <= yh; by++)
@@ -5229,15 +5240,8 @@ void P_CreateSecNodeList(mobj_t *thing, fixed_t x, fixed_t y)
 			node = node->m_sectorlist_next;
 	}
 
-	/* cph -
-	* This is the strife we get into for using global variables. g_tm.thing
-	*  is being used by several different functions calling
-	*  P_BlockThingIterator, including functions that can be called *from*
-	*  P_BlockThingIterator. Using a global g_tm.thing is not reentrant.
-	* OTOH for Boom/MBF demos we have to preserve the buggy behavior.
-	*  Fun. We restore its previous value unless we're in a Boom/MBF demo.
-	*/
-	P_RestoreTMStruct(ptm);
+	// [ZE]: Upstream restore also clears removed targets that were present on entry.
+	P_ClearRemovedTMTargets();
 }
 
 // More crazy crap Tails 08-25-2002
@@ -5246,7 +5250,7 @@ void P_CreatePrecipSecNodeList(precipmobj_t *thing,fixed_t x,fixed_t y)
 	INT32 xl, xh, yl, yh, bx, by;
 	mprecipsecnode_t *node = precipsector_list;
 	blocklinesbatch_t linebatch; // [ZE]: The line walk's state.
-	tm_t ptm = g_tm; /* cph - see comment at func end */
+	// [ZE]: Upstream copied all of g_tm; this walk now owns only its box and thing.
 
 	// First, clear out the existing m_thing fields. As each node is
 	// added or verified as needed, m_thing will be set properly. When
@@ -5259,23 +5263,23 @@ void P_CreatePrecipSecNodeList(precipmobj_t *thing,fixed_t x,fixed_t y)
 		node = node->m_sectorlist_next;
 	}
 
-	g_tm.precipthing = thing;
+	g_precip_secnode_ctx.thing = thing; // [ZE]: Independent sector-list context.
 
-	g_tm.precipbbox[BOXTOP] = y + 2*FRACUNIT;
-	g_tm.precipbbox[BOXBOTTOM] = y - 2*FRACUNIT;
-	g_tm.precipbbox[BOXRIGHT] = x + 2*FRACUNIT;
-	g_tm.precipbbox[BOXLEFT] = x - 2*FRACUNIT;
+	g_precip_secnode_ctx.bbox[BOXTOP] = y + 2*FRACUNIT; // [ZE]: Independent sector-list context.
+	g_precip_secnode_ctx.bbox[BOXBOTTOM] = y - 2*FRACUNIT; // [ZE]: Independent sector-list context.
+	g_precip_secnode_ctx.bbox[BOXRIGHT] = x + 2*FRACUNIT; // [ZE]: Independent sector-list context.
+	g_precip_secnode_ctx.bbox[BOXLEFT] = x - 2*FRACUNIT; // [ZE]: Independent sector-list context.
 
 	validcount++; // used to make sure we only process a line once
 
-	xl = (unsigned)(g_tm.precipbbox[BOXLEFT] - bmaporgx)>>MAPBLOCKSHIFT;
-	xh = (unsigned)(g_tm.precipbbox[BOXRIGHT] - bmaporgx)>>MAPBLOCKSHIFT;
-	yl = (unsigned)(g_tm.precipbbox[BOXBOTTOM] - bmaporgy)>>MAPBLOCKSHIFT;
-	yh = (unsigned)(g_tm.precipbbox[BOXTOP] - bmaporgy)>>MAPBLOCKSHIFT;
+	xl = (unsigned)(g_precip_secnode_ctx.bbox[BOXLEFT] - bmaporgx)>>MAPBLOCKSHIFT; // [ZE]: Independent sector-list context.
+	xh = (unsigned)(g_precip_secnode_ctx.bbox[BOXRIGHT] - bmaporgx)>>MAPBLOCKSHIFT; // [ZE]: Independent sector-list context.
+	yl = (unsigned)(g_precip_secnode_ctx.bbox[BOXBOTTOM] - bmaporgy)>>MAPBLOCKSHIFT; // [ZE]: Independent sector-list context.
+	yh = (unsigned)(g_precip_secnode_ctx.bbox[BOXTOP] - bmaporgy)>>MAPBLOCKSHIFT; // [ZE]: Independent sector-list context.
 
 	BMBOUNDFIX(xl, xh, yl, yh);
 
-	P_BlockLinesBatchStart(&linebatch, g_tm.precipbbox, NULL); // [ZE]: Skip side-effect-free box rejections.
+	P_BlockLinesBatchStart(&linebatch, g_precip_secnode_ctx.bbox, NULL); // [ZE]: Skip side-effect-free box rejections.
 
 	for (bx = xl; bx <= xh; bx++)
 		for (by = yl; by <= yh; by++)
@@ -5299,15 +5303,8 @@ void P_CreatePrecipSecNodeList(precipmobj_t *thing,fixed_t x,fixed_t y)
 			node = node->m_sectorlist_next;
 	}
 
-	/* cph -
-	* This is the strife we get into for using global variables. g_tm.thing
-	*  is being used by several different functions calling
-	*  P_BlockThingIterator, including functions that can be called *from*
-	*  P_BlockThingIterator. Using a global g_tm.thing is not reentrant.
-	* OTOH for Boom/MBF demos we have to preserve the buggy behavior.
-	*  Fun. We restore its previous value unless we're in a Boom/MBF demo.
-	*/
-	P_RestoreTMStruct(ptm);
+	// [ZE]: Upstream restore also clears removed targets that were present on entry.
+	P_ClearRemovedTMTargets();
 }
 
 /* cphipps 2004/08/30 -
