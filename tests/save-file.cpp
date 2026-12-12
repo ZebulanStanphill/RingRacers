@@ -427,6 +427,32 @@ static int TestUnreadablePrimary()
 	return 0;
 }
 
+static int TestForeignBackup()
+{
+	const std::string path = Fresh("foreign.sav");
+	const Bytes foreign = MakeSave("other folder"), ours = MakeSave("current folder"), bad(12, 0);
+	bool matches = false;
+	const auto load = [&]() {
+		return LoadWithBackup(path, [&](const unsigned char* data, size_t size, std::string& error) {
+			matches = Bytes(data, data + size) == ours;
+			return ValidSave(data, size, error);
+		}, [&]() { return matches; });
+	};
+	Write(BackupPath(path), foreign);
+	CHECK(load().status == LoadStatus::kNotFound && !Exists(path));
+	Write(path, bad);
+	CHECK(load().status == LoadStatus::kFailed && Read(path) == bad);
+	CHECK(Read(BackupPath(path)) == foreign && NoTemps(path));
+	Write(BackupPath(path), ours);
+	CHECK(load().status == LoadStatus::kRecovered && Read(path) == ours);
+	// A whole foreign primary must reach the engine's original error without falling back.
+	Write(path, foreign);
+	CHECK(load().status == LoadStatus::kLoaded && Read(path) == foreign);
+	CHECK(Read(BackupPath(path)) == ours && NoTemps(path));
+	Clean(path);
+	return 0;
+}
+
 static int TestFailuresAndMissing()
 {
 	const std::string path = Fresh("broken.sav");
@@ -522,6 +548,7 @@ int main()
 	RUN(TestDamagedNeverBackedUp);
 	RUN(TestRestoreFails);
 	RUN(TestUnreadablePrimary);
+	RUN(TestForeignBackup);
 	RUN(TestFailuresAndMissing);
 	RUN(TestWriteAtomic);
 

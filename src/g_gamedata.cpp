@@ -395,7 +395,7 @@ static const char *G_GameDataFolder(void)
 // [ZE]: Upstream read ringdata.dat alone: a damaged file ended the game, a missing one started fresh even beside a whole
 // ringdata.dat.bak, and a short one loaded nothing and stopped saving. A damaged or missing file is now replaced by
 // ringdata.dat.bak when that one is whole, with a warning. A read error stops loading without replacing anything.
-// False when neither file exists.
+// False when there is no primary and the backup is missing or belongs to another folder.
 static bool G_ReadGamedataFile(GamedataFile &file)
 {
 	const std::string path = srb2::format("{}/{}", srb2home, gamedatafilename).c_str();
@@ -403,6 +403,11 @@ static bool G_ReadGamedataFile(GamedataFile &file)
 		[&file](const unsigned char *data, size_t size, std::string &error)
 		{
 			return G_ParseGamedataFile(data, size, file, error);
+		},
+		[&file]()
+		{
+			// [ZE]: A mod and -gamedata can share a filename but use different time attack folders.
+			return file.js.tafolderhash == quickncasehash(timeattackfolder, 64);
 		});
 	switch (loaded.status)
 	{

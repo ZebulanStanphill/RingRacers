@@ -457,8 +457,10 @@ struct LoadResult
 };
 
 // Loads path, or path.bak if path is missing or damaged; validate decides what is whole (and may parse the bytes as it
-// does). A save recovered from the backup is written back to path.
-inline LoadResult LoadWithBackup(const std::string& path, const Validator& validate)
+// does). After validation, acceptBackup can exclude a whole backup belonging to a different game. Only a
+// matching backup is written back. A whole primary always goes to the caller for its normal checks.
+inline LoadResult LoadWithBackup(const std::string& path, const Validator& validate,
+	const std::function<bool()>& acceptBackup = {})
 {
 	LoadResult result;
 	bool anyexists = false;
@@ -495,9 +497,13 @@ inline LoadResult LoadWithBackup(const std::string& path, const Validator& valid
 			anyexists = true;
 			break;
 		case detail::ReadState::kRead:
-			anyexists = true;
 			if (detail::Validate(validate, bytes, result.backuperror))
 			{
+				if (acceptBackup && !acceptBackup())
+				{
+					result.backuperror = "The backup belongs to a different game data folder";
+					break; // Like a missing backup. Only the primary counts.
+				}
 				result.status = LoadStatus::kRecovered;
 				result.data = std::move(bytes);
 				result.backuperror.clear();
@@ -508,6 +514,7 @@ inline LoadResult LoadWithBackup(const std::string& path, const Validator& valid
 				}
 				return result;
 			}
+			anyexists = true;
 			break;
 	}
 
