@@ -1378,7 +1378,9 @@ untouched padding.
   of a save, the files on the disk include a whole save, which is what a power cut at that moment would leave. A save
   that is damaged (a bad header, zero-filled at its full size as NTFS leaves unflushed data, truncated, a bad
   checksum, empty) or missing loads from `.bak`, is written back so the next save keeps a whole backup, and a damaged
-  save is never copied over the backup. A failed write-back still loads the backup. Both damaged (or one damaged and
+  save is never copied over the backup. A failed write-back still loads the backup. An unreadable primary (a symlink loop
+  or a directory) stops recovery and leaves both directory entries intact, even with a usable backup. A save
+  blocked by the symlink loop also leaves both files alone. Both damaged (or one damaged and
   the other missing) fails, with each file's reason; both missing is a fresh start; a stale `.tmp` is ignored. The
   config's atomic replace (no backup) keeps the old file through a failure at each step, a writer that reports a
   failure, and a missing folder. Windows (`_wfopen`, `_commit`, `MoveFileExW`, and `DeleteFileW`) and the engine's

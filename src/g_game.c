@@ -5408,6 +5408,10 @@ void G_DirtyGameData(void)
 	if (gamedata)
 		gamedata->evercrashed = true;
 
+	// [ZE]: I_Error can get here during a failed load. Leave the file we could not load untouched.
+	if (gamedata && !gamedata->loaded)
+		return;
+
 	//if (FIL_WriteFileOK(name))
 		handle = fopen(va(pandf, srb2home, gamedatafilename), "r+b");
 

@@ -107,8 +107,8 @@ static void PR_WriteProfilesFile(const srb2::Vector<std::byte> &ubjson)
 }
 
 // Upstream read ringprofiles.prf alone and ended the game if it was damaged. A damaged or missing file is now replaced
-// by ringprofiles.prf.bak when that one is whole, with a warning; only when neither is whole does loading stop with an
-// error. False when neither file exists.
+// by ringprofiles.prf.bak when that one is whole, with a warning. A read error stops loading without replacing anything.
+// False when neither file exists.
 static bool PR_ReadProfilesFile(srb2::ProfilesJson &js)
 {
 	const std::string path = srb2::format("{}/{}", srb2home, PROFILESFILE).c_str();
@@ -131,6 +131,10 @@ static bool PR_ReadProfilesFile(srb2::ProfilesJson &js)
 			}
 			break;
 		case save_file::LoadStatus::kNotFound:
+			return false;
+		case save_file::LoadStatus::kUnreadable:
+			I_Error("Could not read the profiles. The file was not replaced.\n"
+				"Check the drive and file permissions, or move the file aside to try its backup.\n\n%s", loaded.error.c_str());
 			return false;
 		case save_file::LoadStatus::kFailed:
 			I_Error("Profiles file is corrupt, and so is its backup (%s.bak).\n\nException: %s\n\nBackup: %s",

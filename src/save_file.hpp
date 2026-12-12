@@ -21,7 +21,8 @@
 ///   the validator when there is one, so a corrupt save never replaces a good backup), renames it over `<path>.bak`,
 ///   and then renames `<path>.tmp` over `<path>`. At every moment a complete save is on the disk under `<path>` or
 ///   `<path>.bak`.
-/// - LoadWithBackup reads and validates `<path>`, and when that fails reads `<path>.bak`. A save recovered from the
+/// - LoadWithBackup tries the backup only when the primary is missing or fails validation. An I/O error leaves
+///   the contents unknown, so it stops the load and keeps both files. A save recovered from the
 ///   backup is written back to `<path>` (atomically, as above), so the next save copies a good file to the backup
 ///   rather than the broken one.
 ///
@@ -240,9 +241,12 @@ inline ReadState ReadAll(const std::string& path, Bytes& out, std::string& error
 		return ReadState::kFailed;
 	}
 	unsigned char chunk[65536];
+	int readerror = 0;
 	for (;;)
 	{
+		errno = 0;
 		const size_t got = std::fread(chunk, 1, sizeof chunk, file);
+		readerror = errno;
 		out.insert(out.end(), chunk, chunk + got);
 		if (got < sizeof chunk)
 		{
@@ -254,7 +258,7 @@ inline ReadState ReadAll(const std::string& path, Bytes& out, std::string& error
 	if (failed)
 	{
 		out.clear();
-		error = "Couldn't read " + path;
+		error = ErrnoText("Couldn't read", path, readerror);
 		return ReadState::kFailed;
 	}
 	return ReadState::kRead;
@@ -400,8 +404,10 @@ inline SaveResult SaveWithBackup(const std::string& path, const void* data, size
 		case detail::ReadState::kMissing:
 			break;
 		case detail::ReadState::kFailed:
-			result.warning = readerror + "; kept the previous backup";
-			break;
+			// An access failure does not tell us whether this save is safe to replace.
+			detail::Remove(temp);
+			result.error = readerror;
+			return result;
 		case detail::ReadState::kRead:
 		{
 			std::string invalid;
@@ -437,6 +443,7 @@ enum class LoadStatus
 	kLoaded, // path was whole
 	kRecovered, // path was missing or damaged, and path.bak was whole
 	kNotFound, // neither file exists
+	kUnreadable, // primary I/O error, so we cannot safely replace it
 	kFailed, // at least one exists, and neither is whole
 };
 
@@ -444,7 +451,7 @@ struct LoadResult
 {
 	LoadStatus status = LoadStatus::kNotFound;
 	Bytes data; // the accepted file's bytes, with kLoaded or kRecovered
-	std::string error; // what was wrong with path, with kRecovered or kFailed
+	std::string error; // what was wrong with path, except when loaded or both missing
 	std::string backuperror; // what was wrong with path.bak, with kFailed
 	std::string restoreerror; // with kRecovered, why the backup couldn't be written back to path (empty if it was)
 };
@@ -463,8 +470,9 @@ inline LoadResult LoadWithBackup(const std::string& path, const Validator& valid
 			result.error = "The file " + path + " is missing";
 			break;
 		case detail::ReadState::kFailed:
-			anyexists = true;
-			break;
+			// Falling back here would overwrite a potentially newer file on recovery or the next save.
+			result.status = LoadStatus::kUnreadable;
+			return result;
 		case detail::ReadState::kRead:
 			anyexists = true;
 			if (detail::Validate(validate, bytes, result.error))

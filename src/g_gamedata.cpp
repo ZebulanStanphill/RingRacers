@@ -394,7 +394,7 @@ static const char *G_GameDataFolder(void)
 
 // [ZE]: Upstream read ringdata.dat alone: a damaged file ended the game, a missing one started fresh even beside a whole
 // ringdata.dat.bak, and a short one loaded nothing and stopped saving. A damaged or missing file is now replaced by
-// ringdata.dat.bak when that one is whole, with a warning; only when neither is whole does loading stop with an error.
+// ringdata.dat.bak when that one is whole, with a warning. A read error stops loading without replacing anything.
 // False when neither file exists.
 static bool G_ReadGamedataFile(GamedataFile &file)
 {
@@ -418,6 +418,10 @@ static bool G_ReadGamedataFile(GamedataFile &file)
 			}
 			break;
 		case save_file::LoadStatus::kNotFound:
+			return false;
+		case save_file::LoadStatus::kUnreadable:
+			I_Error("Could not read the game data. The file was not replaced.\n"
+				"Check the drive and file permissions, or move the file aside to try its backup.\n\n%s", loaded.error.c_str());
 			return false;
 		case save_file::LoadStatus::kFailed:
 		{

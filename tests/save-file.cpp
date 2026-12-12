@@ -400,6 +400,33 @@ static int TestRestoreFails()
 	return 0;
 }
 
+static int TestUnreadablePrimary()
+{
+	// ELOOP, even when running as root. A rename could still overwrite this entry.
+	const std::string path = Fresh("unreadable.sav");
+	const Bytes older = MakeSave("older");
+	Write(BackupPath(path), older);
+	CHECK(::symlink(path.c_str(), path.c_str()) == 0);
+	const LoadResult loaded = LoadWithBackup(path, kValidator);
+	CHECK(loaded.status == LoadStatus::kUnreadable && loaded.data.empty());
+	CHECK(!loaded.error.empty() && loaded.backuperror.empty() && loaded.restoreerror.empty());
+	struct stat st {};
+	CHECK(::lstat(path.c_str(), &st) == 0 && S_ISLNK(st.st_mode));
+	CHECK(!Save(path, MakeSave("new")).ok);
+	CHECK(::lstat(path.c_str(), &st) == 0 && S_ISLNK(st.st_mode));
+	CHECK(Read(BackupPath(path)) == older && NoTemps(path));
+	CHECK(::unlink(path.c_str()) == 0);
+
+	// On POSIX a directory can open for reading but fread fails.
+	CHECK(::mkdir(path.c_str(), 0700) == 0);
+	const LoadResult failed = LoadWithBackup(path, kValidator);
+	CHECK(failed.status == LoadStatus::kUnreadable && !failed.error.empty() && failed.data.empty());
+	CHECK(::rmdir(path.c_str()) == 0);
+	CHECK(Read(BackupPath(path)) == older && NoTemps(path));
+	Clean(path);
+	return 0;
+}
+
 static int TestFailuresAndMissing()
 {
 	const std::string path = Fresh("broken.sav");
@@ -494,6 +521,7 @@ int main()
 	RUN(TestRecovery);
 	RUN(TestDamagedNeverBackedUp);
 	RUN(TestRestoreFails);
+	RUN(TestUnreadablePrimary);
 	RUN(TestFailuresAndMissing);
 	RUN(TestWriteAtomic);
 
