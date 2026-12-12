@@ -2774,3 +2774,12 @@ cell linked since the last reset. Four negative controls miss a link, forget
 other objects on unlink, break resets, or exclude a boundary. Generation audits every
 `polyblocklinks` occurrence under `src/`, rejecting new aliases and writers,
 and requires a bounds reset immediately after each allocation or pointer reset.
+
+`thing_check_order` extracts both the explicit-input distance helper and its
+`g_tm` wrapper, checking signed overflow boundaries and 100,000 seeded cases.
+Its strict-edge and unchecked-radius controls mutate that production helper.
+`thing_walk` also checks nearby non-collidable effects, every collidable flag,
+and callbacks that change query coordinates, replace movers, and resize movers.
+Nine controls include omitted coordinate/radius refreshes and an incorrect
+collidable mask. Generation compares the entire callback opening through the
+flags check with a frozen audit, so new side effects require a fresh proof.

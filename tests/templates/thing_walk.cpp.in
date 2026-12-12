@@ -12,11 +12,14 @@
 using fixed_t = std::int32_t;
 using INT32 = std::int32_t;
 using INT64 = std::int64_t;
+using UINT64 = std::uint64_t;
 using boolean = bool;
 using std::abs;
 
 @@TYPES@@
 
+enum : unsigned { MF_NOCLIPTHING=1, MF_SOLID=2, MF_SPECIAL=4, MF_PAIN=8, MF_SHOOTABLE=16, MF_SPRING=32 };
+struct player_t { bool spectator; };
 // Only what the extracted walk and pre-filter read.
 struct mobj_t
 {
@@ -25,6 +28,9 @@ struct mobj_t
 	mobj_t *bnext = nullptr;
 	int references = 0;
 	int id = 0;
+	unsigned flags = MF_SOLID;
+	player_t *player = nullptr;
+	bool frozen = false;
 };
 
 // A script hook can leave g_tm.thing NULL in the middle of a walk, and reading through it faults in the game.
@@ -70,12 +76,14 @@ static mobj_t *P_SetTarget(mobj_t **mop, mobj_t *targ)
 	return targ;
 }
 
+static bool P_MobjIsFrozen(const mobj_t *thing) { return thing->frozen; }
+
 @@PREFILTER@@
 
 // What a callback does to the walk's world, chosen per thing by the scenario.
 enum Action
 {
-	Nothing, Stop, Abort, RemoveNext, RemoveSelf, ClearMover, RemoveMover, UnlinkNext, MoveQuery, SwitchMover, Retarget,
+	Nothing, Stop, Abort, RemoveNext, RemoveSelf, ClearMover, RemoveMover, UnlinkNext, MoveQuery, SwitchMover, Retarget, ScaleMover,
 	ActionCount,
 };
 
@@ -146,6 +154,9 @@ static BlockItReturn_t PIT_CheckThing(mobj_t *thing)
 			g_tm.x += argument[thing->id] % 41 - 20;
 			g_tm.y -= argument[thing->id] % 37 - 18;
 			break;
+		case ScaleMover:
+			if (g_tm.thing.p) g_tm.thing->radius = argument[thing->id];
+			break;
 		case SwitchMover:
 			g_tm.thing = other;
 			break;
@@ -173,6 +184,9 @@ static inline void P_PrefetchBlockThing(const mobj_t *next)
 @@NO_RELEASE_ON_REMOVED_NEXT@@
 @@NO_MOVER_REFRESH@@
 @@ASSUME_HEAD_ALIVE@@
+@@NO_BOUNDS_REFRESH@@
+@@NO_RADIUS_REFRESH@@
+@@WRONG_MASK@@
 
 struct Outcome
 {
@@ -274,6 +288,7 @@ static Scenario RandomScenario()
 		t.radius = 1 + static_cast<fixed_t>(rng() % 20);
 		t.removed = rng() % 7 == 0;
 		t.references = static_cast<int>(rng() % 3);
+		t.flags = rng() % 64;
 	}
 	s.next.assign(count, -1);
 	s.heads.fill(-1);
@@ -341,16 +356,30 @@ static std::vector<Scenario> DirectedScenarios()
 		invalid.mover = mover;
 		scenes.push_back(invalid);
 	}
+	for (Action action : {MoveQuery, ScaleMover}) {
+		Scenario changed = s;
+		changed.script[1] = action; changed.argument[1] = 40;
+		changed.things[2].x = 30;
+		scenes.push_back(changed);
+	}
+	// Nearby effects must skip without refcount churn; every collidable flag must still reach the callback.
+	for (unsigned flags : std::array<unsigned,7>{0u, MF_NOCLIPTHING|MF_SOLID, MF_SOLID, MF_SPECIAL, MF_PAIN, MF_SHOOTABLE, MF_SPRING}) {
+		Scenario changed = s; changed.things[1].flags = flags;
+		scenes.push_back(changed);
+	}
 	return scenes;
 }
 
-static const std::array<std::pair<const char *, Walk>, 6> controls{{
+static const std::array<std::pair<const char *, Walk>, 9> controls{{
 	{"missing g_tm.thing test", NoMoverTestWalk},
 	{"missing removed next thing test", NoRemovedNextWalk},
 	{"reference kept at the end of the chain", NoReleaseAtEndWalk},
 	{"reference kept when a removed next thing ends the walk", NoReleaseOnRemovedNextWalk},
 	{"mover validity not refreshed after a callback", NoMoverRefreshWalk},
 	{"cell head assumed alive", AssumeHeadAliveWalk},
+	{"query coordinates not refreshed", NoBoundsRefreshWalk},
+	{"mover radius not refreshed", NoRadiusRefreshWalk},
+	{"incorrect collidable mask", WrongMaskWalk},
 }};
 
 int main()

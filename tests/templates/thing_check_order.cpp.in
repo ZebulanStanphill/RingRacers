@@ -8,6 +8,7 @@
 
 using fixed_t = std::int32_t;
 using INT64 = std::int64_t;
+using UINT64 = std::uint64_t;
 using UINT32 = std::uint32_t;
 using boolean = bool;
 using std::abs;
@@ -73,6 +74,7 @@ static bool P_MobjIsReappearing(const mobj_t *thing)
 }
 
 @@PREFILTER@@
+@@FROZEN_PREFILTER@@
 @@STRICT_PREFILTER@@
 @@UNCHECKED_RADII@@
 
@@ -189,6 +191,7 @@ static bool PrefilterMatches(const Scenario &s, const WideDistance &d, Prefilter
 
 static void ComparePrefilter(const Scenario &s, const WideDistance &d)
 {
+	assert(RunPrefilter(s, P_ThingSurelyOutOfReach) == RunPrefilter(s, FrozenPrefilter));
 	++prefilterComparisons;
 	undefinedDistances += !d.Defined();
 	if (!PrefilterMatches(s, d, P_ThingSurelyOutOfReach))

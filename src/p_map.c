@@ -523,17 +523,32 @@ static void P_DoFanAndGasJet(mobj_t *spring, mobj_t *object)
 // [ZE]: True only when upstream's distance test in PIT_CheckThing would be well defined (no signed overflow in the
 // radius sum or the differences, and no abs(INT32_MIN)) and would skip the thing. Computed in 64 bits, so it has no
 // undefined behavior of its own; it reads positions and radii only.
-static boolean P_ThingSurelyOutOfReach(const mobj_t *thing)
+// [ZE]: Hoist mover inputs across skips; refresh them after every callback.
+static inline boolean P_ThingSurelyOutOfReachAt(const mobj_t *thing, INT64 tm_x, INT64 tm_y, INT64 tm_radius)
 {
-	const INT64 blockdist = (INT64)thing->radius + g_tm.thing->radius;
-	const INT64 dx = (INT64)thing->x - g_tm.x;
-	const INT64 dy = (INT64)thing->y - g_tm.y;
+	const INT64 blockdist = (INT64)thing->radius + tm_radius;
+	const INT64 dx = (INT64)thing->x - tm_x;
+	const INT64 dy = (INT64)thing->y - tm_y;
+	const INT64 adx = dx < 0 ? -dx : dx;
+	const INT64 ady = dy < 0 ? -dy : dy;
 
-	if (blockdist > INT32_MAX || blockdist < INT32_MIN
-		|| dx <= INT32_MIN || dx > INT32_MAX || dy <= INT32_MIN || dy > INT32_MAX)
+	// [ZE]: abs(delta) < 2^31 excludes both INT32_MIN and overflowing differences.
+	// Shifting the biased radius sum rejects precisely sums outside signed 32 bits.
+	if ((((UINT64)(adx | ady)) >> 31) | (((UINT64)(blockdist + 0x80000000LL)) >> 32))
 		return false; // Leave it to upstream's own test.
 
-	return (dx < 0 ? -dx : dx) >= blockdist || (dy < 0 ? -dy : dy) >= blockdist;
+	return adx >= blockdist || ady >= blockdist;
+}
+
+static boolean P_ThingSurelyOutOfReach(const mobj_t *thing)
+{
+	return P_ThingSurelyOutOfReachAt(thing, g_tm.x, g_tm.y, g_tm.thing->radius);
+}
+
+// [ZE]: These read-only flag tests also return CONTINUE before any collision side effect.
+static inline boolean P_ThingNotCollidable(const mobj_t *thing)
+{
+	return ((thing->flags & MF_NOCLIPTHING) || !(thing->flags & (MF_SOLID|MF_SPECIAL|MF_PAIN|MF_SHOOTABLE|MF_SPRING))) != 0;
 }
 
 //
@@ -1784,7 +1799,8 @@ static BlockItReturn_t PIT_CheckThing(mobj_t *thing)
 // thing that PIT_CheckThing would return BMIT_CONTINUE for at its first tests. Why the result is upstream's:
 // 1. The skip test is those tests, read-only and in PIT_CheckThing's order: g_tm.thing is NULL or removed (then
 //    PIT_CheckThing returns BMIT_STOP, so we call it), the thing was removed, the thing is g_tm.thing, or the
-//    distance pre-filter. Mover validity is checked on entry and refreshed after every callback, the only code
+//    distance pre-filter, followed by the read-only collidable flags test. Spectator and frozen tests before
+//    those flags only read and return CONTINUE. Mover validity and bounds refresh after every callback, the only code
 //    that can change it. The cell head is unverified; both advances check the next thing for removal before using
 //    it, with no intervening mutator, so later things need no duplicate removal check. A skipped thing's call
 //    would have returned BMIT_CONTINUE and written nothing.
@@ -1821,6 +1837,14 @@ static boolean P_BlockThingsIteratorCheck(INT32 x, INT32 y)
 	mobj = blocklinks[y*bmapwidth + x];
 	boolean mover_valid = (g_tm.thing != NULL && !P_MobjWasRemoved(g_tm.thing));
 	boolean mobj_alive = false;
+	// [ZE]: No callbacks run between skips; all three inputs remain current.
+	INT64 tm_x = 0, tm_y = 0, tm_radius = 0;
+	if (mover_valid)
+	{
+		tm_x = g_tm.x;
+		tm_y = g_tm.y;
+		tm_radius = g_tm.thing->radius;
+	}
 
 	while (mobj)
 	{
@@ -1831,7 +1855,10 @@ static boolean P_BlockThingsIteratorCheck(INT32 x, INT32 y)
 			mobj_t *next = mobj->bnext;
 			P_PrefetchBlockThing(next);
 
-			if ((!mobj_alive && P_MobjWasRemoved(mobj)) || mobj == g_tm.thing || P_ThingSurelyOutOfReach(mobj))
+			if ((!mobj_alive && P_MobjWasRemoved(mobj)) || mobj == g_tm.thing
+				// [ZE]: Read flags only after the position/radius cache line rejects distant things.
+				|| P_ThingSurelyOutOfReachAt(mobj, tm_x, tm_y, tm_radius)
+				|| P_ThingNotCollidable(mobj))
 			{
 				// [ZE]: Skipped: no call or reference update; both this advance and the called path verify the next thing.
 				if (next && P_MobjWasRemoved(next))
@@ -1864,6 +1891,13 @@ static boolean P_BlockThingsIteratorCheck(INT32 x, INT32 y)
 
 		// [ZE]: A callback can clear, remove, or replace the mover. Recheck it before another skip decision.
 		mover_valid = (g_tm.thing != NULL && !P_MobjWasRemoved(g_tm.thing));
+		// [ZE]: Reentrant collision calls and Lua can also change coordinates and radius.
+		if (mover_valid)
+		{
+			tm_x = g_tm.x;
+			tm_y = g_tm.y;
+			tm_radius = g_tm.thing->radius;
+		}
 		mobj = bnext;
 		mobj_alive = true;
 	}

@@ -825,10 +825,10 @@ def generate(engine, output):
     game_map = Source(engine / "src/p_map.c")
     thing_guards = function_section(game_map, "PIT_CheckThing",
                                     "\t// don't clip against self", "\tif (thing->flags & MF_PAPERCOLLISION)")
-    prefilter = game_map.function("P_ThingSurelyOutOfReach")
+    prefilter = game_map.function("P_ThingSurelyOutOfReachAt") + game_map.function("P_ThingSurelyOutOfReach")
     respawn_guard = "\tif (P_MobjIsReappearing(thing))\n\t\treturn BMIT_CONTINUE;"
-    touching_edge = ") >= blockdist"
-    sum_range = "blockdist > INT32_MAX || blockdist < INT32_MIN\n\t\t|| "
+    touching_edge = ">= blockdist"
+    sum_range = " | (((UINT64)(blockdist + 0x80000000LL)) >> 32)"
     if (thing_guards.count(respawn_guard) != 1 or prefilter.count(touching_edge) != 2
             or prefilter.count(sum_range) != 1):
         raise ValueError("Could not inject the thing check order negative controls")
@@ -837,14 +837,18 @@ def generate(engine, output):
         "PRODUCTION": thing_guards,
         "REFERENCE": (templates.parent / "fixtures/thing-check-order-baseline.inc").read_text(encoding="utf-8"),
         "NO_RESPAWN": thing_guards.replace(respawn_guard, "\n"),
+        "FROZEN_PREFILTER": (templates.parent / "fixtures/thing-prefilter-baseline.c").read_text(),
         "STRICT_PREFILTER": prefilter.replace("P_ThingSurelyOutOfReach", "StrictPrefilter")
-            .replace(touching_edge, ") > blockdist"),
+            .replace(touching_edge, "> blockdist"),
         "UNCHECKED_RADII": prefilter.replace("P_ThingSurelyOutOfReach", "UncheckedRadiiPrefilter")
-            .replace(sum_range, "\n\t\t"),
+            .replace(sum_range, ""),
     }, output / "thing_check_order.cpp")
     thing_walk = game_map.function("P_BlockThingsIteratorCheck")
-    opening = function_section(game_map, "PIT_CheckThing", "\tif (g_tm.thing == NULL", "\t// Ignore spectators")
-    if opening.count("return BMIT_STOP;") != 1 or opening.count("return BMIT_CONTINUE;") != 3:
+    opening = function_section(game_map, "PIT_CheckThing", "\tif (g_tm.thing == NULL", "\t// Thing is respawning")
+    frozen_opening = (templates.parent / "fixtures/thing-walk-opening-baseline.inc").read_text()
+    if re.sub(r"\s+", "", blank_syntax(re.sub(r"(?m)^#line.*$", "", opening))) != re.sub(r"\s+", "", blank_syntax(frozen_opening)):
+        raise ValueError("PIT_CheckThing before its flags test changed; re-audit every test for side effects")
+    if opening.count("return BMIT_STOP;") != 1 or opening.count("return BMIT_CONTINUE;") != 6:
         raise ValueError("PIT_CheckThing's opening tests are not the ones the thing walk's skip test mirrors")
     skip_mover = "g_tm.thing != NULL && !P_MobjWasRemoved(g_tm.thing)"
     mover_refresh = "\t\tmover_valid = (" + skip_mover + ");\n"
@@ -861,7 +865,7 @@ def generate(engine, output):
         return thing_walk.replace("P_BlockThingsIteratorCheck", name).replace(old, new)
     render(templates / "thing_walk.cpp.in", {
         "TYPES": Source(engine / "src/p_maputl.h").enum("BlockItReturn_t"),
-        "PREFILTER": prefilter,
+        "PREFILTER": prefilter + game_map.function("P_ThingNotCollidable"),
         "OPENING": opening,
         "REFERENCE": (templates.parent / "fixtures/thing-walk-baseline.c").read_text(encoding="utf-8"),
         "PRODUCTION": thing_walk,
@@ -870,6 +874,9 @@ def generate(engine, output):
         "NO_RELEASE_AT_END": thing_walk_control("NoReleaseAtEndWalk", release_end, ""),
         "NO_RELEASE_ON_REMOVED_NEXT": thing_walk_control("NoReleaseOnRemovedNextWalk", release_skip, "\t\t\t\t\treturn true;"),
         "NO_MOVER_REFRESH": thing_walk_control("NoMoverRefreshWalk", mover_refresh, ""),
+        "NO_BOUNDS_REFRESH": thing_walk_control("NoBoundsRefreshWalk", "\t\t\ttm_x = g_tm.x;\n\t\t\ttm_y = g_tm.y;", ""),
+        "NO_RADIUS_REFRESH": thing_walk_control("NoRadiusRefreshWalk", "\t\t\ttm_radius = g_tm.thing->radius;", ""),
+        "WRONG_MASK": thing_walk_control("WrongMaskWalk", "P_ThingNotCollidable(mobj)", "!(mobj->flags & MF_SPRING)"),
         "ASSUME_HEAD_ALIVE": thing_walk_control("AssumeHeadAliveWalk", head_alive, "boolean mobj_alive = true;"),
     }, output / "thing_walk.cpp")
     spec_source = Source(engine / "src/p_spec.c")
