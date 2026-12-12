@@ -1099,15 +1099,87 @@ static void HWR_RenderSkyClaim(subsector_t *subsector, extrasubsector_t *xsub, f
 // -----------------+
 // HWR_RenderPlane  : Render a floor or ceiling convex polygon
 // -----------------+
+// [ZE]: Round the reciprocal product before adding offsets, as division did.
+// Prevent a compiler from contracting it with an outer addition into an FMA.
+static inline float HWR_PlaneScale(float value, float reciprocal)
+{
+#if defined(__clang__)
+#pragma clang fp contract(off)
+	return value * reciprocal;
+#elif defined(__GNUC__) && __GNUC__ >= 12
+	return __builtin_assoc_barrier(value * reciprocal);
+#else
+	volatile float rounded = value * reciprocal;
+	return rounded;
+#endif
+}
+
+// [ZE]: Dispatch plane invariants once; each emitted loop retains upstream's float
+// grouping and double rotation, and only exact power-of-two divisors use reciprocals.
+static void HWR_FillPlaneVerts(FOutVector *v3d, const polyvertex_t *pv, INT32 nrPlaneVerts,
+	float height, boolean texflat, angle_t angle, pslope_t *slope, boolean pow2_dims,
+	float fflatwidth, float fflatheight, float invw, float invh,
+	float flatxref, float flatyref, float scrollx, float scrolly, double anglecos, double anglesin)
+{
+	INT32 i;
+#define PLANE_LOOP(S, T, ROTATE, HEIGHT) do { \
+	for (i = 0; i < nrPlaneVerts; i++, v3d++, pv++) \
+	{ \
+		const float vx = pv->x, vy = pv->y; \
+		v3d->s = (S); \
+		v3d->t = (T); \
+		ROTATE; \
+		v3d->x = vx; \
+		v3d->y = (HEIGHT); \
+		v3d->z = vy; \
+	} \
+} while (0)
+#define PLANE_HEIGHT(S, T, ROTATE) do { \
+	if (slope) \
+		PLANE_LOOP(S, T, ROTATE, FIXED_TO_FLOAT(P_GetSlopeZAt(slope, FLOAT_TO_FIXED(vx), FLOAT_TO_FIXED(vy)))); \
+	else \
+		PLANE_LOOP(S, T, ROTATE, height); \
+} while (0)
+#define PLANE_ROTATION(S, T) do { \
+	if (angle) \
+		PLANE_HEIGHT(S, T, { \
+			const float tempxsow = v3d->s; \
+			const float tempytow = v3d->t; \
+			v3d->s = (tempxsow * anglecos) - (tempytow * anglesin); \
+			v3d->t = (tempxsow * anglesin) + (tempytow * anglecos); \
+		}); \
+	else \
+		PLANE_HEIGHT(S, T, (void)0); \
+} while (0)
+	if (pow2_dims)
+	{
+		if (texflat)
+			PLANE_ROTATION(HWR_PlaneScale(vx, invw) + scrollx, -(HWR_PlaneScale(vy, invh)) + scrolly);
+		else
+			PLANE_ROTATION((HWR_PlaneScale(vx, invw)) - flatxref + scrollx, flatyref - (HWR_PlaneScale(vy, invh)) + scrolly);
+	}
+	else
+	{
+		if (texflat)
+			PLANE_ROTATION(vx / fflatwidth + scrollx, -(vy / fflatheight) + scrolly);
+		else
+			PLANE_ROTATION((vx / fflatwidth) - flatxref + scrollx, flatyref - (vy / fflatheight) + scrolly);
+	}
+#undef PLANE_ROTATION
+#undef PLANE_HEIGHT
+#undef PLANE_LOOP
+}
+
 static void HWR_RenderPlane(subsector_t *subsector, extrasubsector_t *xsub, boolean isceiling, fixed_t fixedheight, FBITFIELD PolyFlags, INT32 lightlevel, levelflat_t *levelflat, sector_t *FOFsector, UINT8 alpha, extracolormap_t *planecolormap)
 {
 	polyvertex_t *  pv;
 	float           height; //constant y for all points on the convex flat polygon
-	FOutVector      *v3d;
+	// [ZE]: Plane-loop write pointers now live in HWR_FillPlaneVerts.
 	INT32             nrPlaneVerts;   //verts original define of convex flat polygon
 	INT32             i;
-	float           flatxref,flatyref;
+	float           flatxref = 0.0f, flatyref = 0.0f; // [ZE]: Unused for texture flats.
 	float fflatwidth = 64.0f, fflatheight = 64.0f;
+	INT32 flatw = 64, flath = 64; // [ZE]: Exact dimensions decide whether reciprocals are exact.
 	INT32 flatflag = 63;
 	boolean texflat = false;
 	float scrollx = 0.0f, scrolly = 0.0f, anglef = 0.0f;
@@ -1166,7 +1238,10 @@ static void HWR_RenderPlane(subsector_t *subsector, extrasubsector_t *xsub, bool
 	}
 #endif
 
-	// Allocate plane-vertex buffer if we need to
+	// [ZE]: Batched planes use their own storage. Keep the buffer for the optional lighting pass.
+#ifndef ALAM_LIGHTING
+	if (!currently_batching)
+#endif
 	if (!planeVerts || nrPlaneVerts > numAllocedPlaneVerts)
 	{
 		numAllocedPlaneVerts = (UINT16)nrPlaneVerts;
@@ -1181,6 +1256,7 @@ static void HWR_RenderPlane(subsector_t *subsector, extrasubsector_t *xsub, bool
 		{
 			size_t len = W_LumpLength(levelflat->u.flat.lumpnum);
 			size_t sflatsize = R_FlatDimensionsFromLumpSize(len);
+			flatw = flath = (INT32)sflatsize; // [ZE]: Keep the integer dimensions too.
 			fflatwidth = fflatheight = (double)sflatsize;
 			flatflag = sflatsize-1;
 		}
@@ -1188,13 +1264,13 @@ static void HWR_RenderPlane(subsector_t *subsector, extrasubsector_t *xsub, bool
 		{
 			if (levelflat->type == LEVELFLAT_TEXTURE)
 			{
-				fflatwidth = textures[levelflat->u.texture.num]->width;
-				fflatheight = textures[levelflat->u.texture.num]->height;
+				fflatwidth = flatw = textures[levelflat->u.texture.num]->width; // [ZE]: Exact dimension.
+				fflatheight = flath = textures[levelflat->u.texture.num]->height; // [ZE]: Exact dimension.
 			}
 			else if (levelflat->type == LEVELFLAT_PATCH || levelflat->type == LEVELFLAT_PNG)
 			{
-				fflatwidth = levelflat->width;
-				fflatheight = levelflat->height;
+				fflatwidth = flatw = levelflat->width; // [ZE]: Exact dimension.
+				fflatheight = flath = levelflat->height; // [ZE]: Exact dimension.
 			}
 			texflat = true;
 		}
@@ -1202,23 +1278,36 @@ static void HWR_RenderPlane(subsector_t *subsector, extrasubsector_t *xsub, bool
 	else // set no texture
 		HWR_SetCurrentTexture(NULL);
 
-	// reference point for flat texture coord for each vertex around the polygon
-	flatxref = (float)(((fixed_t)pv->x & (~flatflag)) / fflatwidth);
-	flatyref = (float)(((fixed_t)pv->y & (~flatflag)) / fflatheight);
+	// [ZE]: Multiplying by these reciprocals is exact only for positive power-of-two dimensions.
+	const boolean pow2_dims = flatw > 0 && (flatw & (flatw - 1)) == 0
+		&& flath > 0 && (flath & (flath - 1)) == 0;
+	const float invw = pow2_dims ? 1.0f / fflatwidth : 0.0f;
+	const float invh = pow2_dims ? 1.0f / fflatheight : 0.0f;
+	if (!texflat)
+	{
+		flatxref = pow2_dims ? HWR_PlaneScale((float)((fixed_t)pv->x & (~flatflag)), invw)
+			: ((fixed_t)pv->x & (~flatflag)) / fflatwidth;
+		flatyref = pow2_dims ? HWR_PlaneScale((float)((fixed_t)pv->y & (~flatflag)), invh)
+			: ((fixed_t)pv->y & (~flatflag)) / fflatheight;
+	}
 
 	// transform
 	if (FOFsector != NULL)
 	{
 		if (!isceiling) // it's a floor
 		{
-			scrollx = FIXED_TO_FLOAT(FOFsector->floor_xoffs)/fflatwidth;
-			scrolly = FIXED_TO_FLOAT(FOFsector->floor_yoffs)/fflatheight;
+			scrollx = pow2_dims ? HWR_PlaneScale(FIXED_TO_FLOAT(FOFsector->floor_xoffs), invw)
+				: FIXED_TO_FLOAT(FOFsector->floor_xoffs) / fflatwidth; // [ZE]: Exact reciprocal only.
+			scrolly = pow2_dims ? HWR_PlaneScale(FIXED_TO_FLOAT(FOFsector->floor_yoffs), invh)
+				: FIXED_TO_FLOAT(FOFsector->floor_yoffs) / fflatheight; // [ZE]: Exact reciprocal only.
 			angle = FOFsector->floorpic_angle;
 		}
 		else // it's a ceiling
 		{
-			scrollx = FIXED_TO_FLOAT(FOFsector->ceiling_xoffs)/fflatwidth;
-			scrolly = FIXED_TO_FLOAT(FOFsector->ceiling_yoffs)/fflatheight;
+			scrollx = pow2_dims ? HWR_PlaneScale(FIXED_TO_FLOAT(FOFsector->ceiling_xoffs), invw)
+				: FIXED_TO_FLOAT(FOFsector->ceiling_xoffs) / fflatwidth; // [ZE]: Exact reciprocal only.
+			scrolly = pow2_dims ? HWR_PlaneScale(FIXED_TO_FLOAT(FOFsector->ceiling_yoffs), invh)
+				: FIXED_TO_FLOAT(FOFsector->ceiling_yoffs) / fflatheight; // [ZE]: Exact reciprocal only.
 			angle = FOFsector->ceilingpic_angle;
 		}
 	}
@@ -1226,14 +1315,18 @@ static void HWR_RenderPlane(subsector_t *subsector, extrasubsector_t *xsub, bool
 	{
 		if (!isceiling) // it's a floor
 		{
-			scrollx = FIXED_TO_FLOAT(gl_frontsector->floor_xoffs)/fflatwidth;
-			scrolly = FIXED_TO_FLOAT(gl_frontsector->floor_yoffs)/fflatheight;
+			scrollx = pow2_dims ? HWR_PlaneScale(FIXED_TO_FLOAT(gl_frontsector->floor_xoffs), invw)
+				: FIXED_TO_FLOAT(gl_frontsector->floor_xoffs) / fflatwidth; // [ZE]: Exact reciprocal only.
+			scrolly = pow2_dims ? HWR_PlaneScale(FIXED_TO_FLOAT(gl_frontsector->floor_yoffs), invh)
+				: FIXED_TO_FLOAT(gl_frontsector->floor_yoffs) / fflatheight; // [ZE]: Exact reciprocal only.
 			angle = gl_frontsector->floorpic_angle;
 		}
 		else // it's a ceiling
 		{
-			scrollx = FIXED_TO_FLOAT(gl_frontsector->ceiling_xoffs)/fflatwidth;
-			scrolly = FIXED_TO_FLOAT(gl_frontsector->ceiling_yoffs)/fflatheight;
+			scrollx = pow2_dims ? HWR_PlaneScale(FIXED_TO_FLOAT(gl_frontsector->ceiling_xoffs), invw)
+				: FIXED_TO_FLOAT(gl_frontsector->ceiling_xoffs) / fflatwidth; // [ZE]: Exact reciprocal only.
+			scrolly = pow2_dims ? HWR_PlaneScale(FIXED_TO_FLOAT(gl_frontsector->ceiling_yoffs), invh)
+				: FIXED_TO_FLOAT(gl_frontsector->ceiling_yoffs) / fflatheight; // [ZE]: Exact reciprocal only.
 			angle = gl_frontsector->ceilingpic_angle;
 		}
 	}
@@ -1241,66 +1334,32 @@ static void HWR_RenderPlane(subsector_t *subsector, extrasubsector_t *xsub, bool
 
 	if (angle) // Only needs to be done if there's an altered angle
 	{
-		tempxsow = flatxref;
-		tempytow = flatyref;
+		// [ZE]: Texture flats never read the reference coordinates.
+		if (!texflat)
+		{
+			tempxsow = flatxref;
+			tempytow = flatyref;
+		}
 
 		anglef = ANG2RAD(InvAngle(angle));
 		// [ZE]: Compute the two rotation factors once after converting the angle to radians.
 		anglecos = cos(anglef);
 		anglesin = sin(anglef);
 
-		// [ZE]: Reuse the rotation factors for the flat's reference coordinates.
-		flatxref = (tempxsow * anglecos) - (tempytow * anglesin);
-		flatyref = (tempxsow * anglesin) + (tempytow * anglecos);
+		// [ZE]: Only classic flats consume these reference coordinates.
+		if (!texflat)
+		{
+			flatxref = (tempxsow * anglecos) - (tempytow * anglesin);
+			flatyref = (tempxsow * anglesin) + (tempytow * anglecos);
+		}
 	}
 
-#define SETUP3DVERT(vert, vx, vy) {\
-		/* Hurdler: add scrolling texture on floor/ceiling */\
-		if (texflat)\
-		{\
-			vert->s = (float)((vx) / fflatwidth) + scrollx;\
-			vert->t = -(float)((vy) / fflatheight) + scrolly;\
-		}\
-		else\
-		{\
-			vert->s = (float)(((vx) / fflatwidth) - flatxref + scrollx);\
-			vert->t = (float)(flatyref - ((vy) / fflatheight) + scrolly);\
-		}\
-\
-		/* Need to rotate before translate */\
-		if (angle) /* Only needs to be done if there's an altered angle */\
-		{\
-			tempxsow = vert->s;\
-			tempytow = vert->t;\
-			/* [ZE]: Reuse the rotation factors for each vertex to avoid repeated trigonometry. */ vert->s = (tempxsow * anglecos) - (tempytow * anglesin);\
-			vert->t = (tempxsow * anglesin) + (tempytow * anglecos);\
-		}\
-\
-		vert->x = (vx);\
-		vert->y = height;\
-		vert->z = (vy);\
-\
-		if (slope)\
-		{\
-			fixedheight = P_GetSlopeZAt(slope, FLOAT_TO_FIXED((vx)), FLOAT_TO_FIXED((vy)));\
-			vert->y = FIXED_TO_FLOAT(fixedheight);\
-		}\
-}
-
-	// [ZE]: While batching, write the vertices where HWR_ProcessPolygon would have copied them to (the batch's own
-	// array) instead of into planeVerts. Nothing between here and HWR_CommitBatchPolygon adds a polygon or touches the
-	// batch (tests/README.md, plane_batch_polygon checks that).
+	// [ZE]: Upstream's SETUP3DVERT loop now dispatches its invariant branches once.
 	if (currently_batching)
-	{
 		batchverts = HWR_BeginBatchPolygon(nrPlaneVerts);
-		for (i = 0, v3d = batchverts; i < nrPlaneVerts; i++,v3d++,pv++)
-			SETUP3DVERT(v3d, pv->x, pv->y);
-	}
-	else
-	{
-		for (i = 0, v3d = planeVerts; i < nrPlaneVerts; i++,v3d++,pv++)
-			SETUP3DVERT(v3d, pv->x, pv->y);
-	}
+	HWR_FillPlaneVerts(currently_batching ? batchverts : planeVerts, pv, nrPlaneVerts,
+		height, texflat, angle, slope, pow2_dims, fflatwidth, fflatheight, invw, invh,
+		flatxref, flatyref, scrollx, scrolly, anglecos, anglesin);
 
 	if (!(PolyFlags & PF_Fog))
 		lightlevel = HWR_CalcSlopeLight(lightlevel, slope, gl_frontsector, (FOFsector != NULL) != isceiling); // [ZE]: a 3D floor's top is its control sector's ceiling
@@ -1345,6 +1404,40 @@ static void HWR_RenderPlane(subsector_t *subsector, extrasubsector_t *xsub, bool
 		HWR_CommitBatchPolygon(&Surf, nrPlaneVerts, PolyFlags, shader, false);
 	else
 		HWR_ProcessPolygon(&Surf, planeVerts, nrPlaneVerts, PolyFlags, shader, false);
+
+// [ZE]: Horizon quads retain upstream's general setup macro.
+#define SETUP3DVERT(vert, vx, vy) {\
+		/* Hurdler: add scrolling texture on floor/ceiling */\
+		if (texflat)\
+		{\
+			vert->s = (float)((vx) / fflatwidth) + scrollx;\
+			vert->t = -(float)((vy) / fflatheight) + scrolly;\
+		}\
+		else\
+		{\
+			vert->s = (float)(((vx) / fflatwidth) - flatxref + scrollx);\
+			vert->t = (float)(flatyref - ((vy) / fflatheight) + scrolly);\
+		}\
+\
+		/* Need to rotate before translate */\
+		if (angle) /* Only needs to be done if there's an altered angle */\
+		{\
+			tempxsow = vert->s;\
+			tempytow = vert->t;\
+			/* [ZE]: Reuse the rotation factors for each vertex to avoid repeated trigonometry. */ vert->s = (tempxsow * anglecos) - (tempytow * anglesin);\
+			vert->t = (tempxsow * anglesin) + (tempytow * anglecos);\
+		}\
+\
+		vert->x = (vx);\
+		vert->y = height;\
+		vert->z = (vy);\
+\
+		if (slope)\
+		{\
+			fixedheight = P_GetSlopeZAt(slope, FLOAT_TO_FIXED((vx)), FLOAT_TO_FIXED((vy)));\
+			vert->y = FIXED_TO_FLOAT(fixedheight);\
+		}\
+}
 
 	// [ZE]: Skip the per-edge scan on the active driver when the subsector has no horizon lines.
 	if (subsector
