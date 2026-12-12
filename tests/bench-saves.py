@@ -44,11 +44,29 @@ with tempfile.TemporaryDirectory() as tmp:
     save = home / ".ringracers"
     run(home, "+maxplayers", "9", "+gr_models", "on", "+quit")
     config = save / "ringconfig.cfg"
-    for interrupted in (False, True):
-        if interrupted:
-            run(home, "+bench", "bots", "RR_DEATHEGG", "off", "tics=100000", interrupt=True)
+    paths = [save / "ringdata.dat", save / "ringprofiles.prf"]
+
+    def check_settings():
         expected = {'maxplayers "9"', 'gr_models "On"'}
         missing = expected.difference(config.read_text().splitlines())
         if missing:
             raise RuntimeError(f"Unexpected config, missing {missing}")
-    print("Benchmark settings restored on interruption")
+
+    def visited():
+        # The stock UBJSON record begins with the visited flags.
+        entry = paths[0].read_bytes().split(b"RR_DEATHEGG", 1)[1]
+        return entry.split(b"visited", 2)[2][:1]
+
+    check_settings()
+    if visited() != b"F":
+        raise RuntimeError("Expected an unvisited map in the fresh home")
+    result = run(home, "+bench", "bots", "RR_DEATHEGG", "off", "tics=35", "quit")
+    if b"BENCH: finished after 1 of 1 steps" not in result or visited() != b"F":
+        raise RuntimeError("Benchmark failed or marked Death Egg visited")
+    check_settings()
+    before = [path.read_bytes() for path in paths]
+    run(home, "+bench", "bots", "RR_DEATHEGG", "off", "tics=100000", interrupt=True)
+    check_settings()
+    if before != [path.read_bytes() for path in paths]:
+        raise RuntimeError("Interrupted benchmark changed progress")
+    print("Benchmark progress and settings preserved")

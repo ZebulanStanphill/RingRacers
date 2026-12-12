@@ -1463,7 +1463,8 @@ untouched padding.
 - **Benchmark settings:** From the game data directory on Linux, run
   `python3 /path/to/tests/bench-saves.py /path/to/ringracers` with a Vulkan build, a display, and the standard
   game assets. It starts in a temporary home, interrupts a models-off bot race with SIGTERM, and checks that the
-  original player limit and model setting survive a clean shutdown.
+  original player limit and model setting survive a clean shutdown. It also completes a 35-tic Death Egg run,
+  checks that the track stays unvisited, and checks both save files byte for byte across the interrupted run.
 - **Benchmark:** `bench_core` (`tests/bench-core.cpp`) compiles the production `src/m_bench_core.hpp`, which
   includes nothing of the engine: the order replays run in (by name ignoring case, then exact name, only `.lmp` files),
   the steps of a run (replays and bot races, models on, off, or both, map by map, and one step each without a models

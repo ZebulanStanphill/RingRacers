@@ -10,6 +10,7 @@
 
 // [ZE]: Include save_file.hpp before engine headers so Windows SDK headers precede doomtype.h's boolean macro.
 #include "save_file.hpp"
+#include "m_bench.h" // [ZE]: Benchmark races use temporary progress.
 
 #include "g_gamedata.h"
 
@@ -366,6 +367,14 @@ void srb2::save_ng_gamedata()
 // Saves the main data file, which stores information such as emblems found, etc.
 void G_SaveGameData(void)
 {
+	// [ZE]: Never write the benchmark's temporary progress, including on quit.
+	if (M_BenchIsActive())
+	{
+		if (gamedata && gamedata->loaded)
+			gamedata->deferredsave = false;
+		return;
+	}
+
 	try
 	{
 		srb2::save_ng_gamedata();
@@ -999,6 +1008,10 @@ void srb2::load_ng_gamedata()
 // Loads the main data file, which stores information such as emblems found, etc.
 void G_LoadGameData(void)
 {
+	// [ZE]: End the temporary session before an add-on replaces the current game data.
+	if (M_BenchIsActive())
+		M_BenchAbort();
+
 	try
 	{
 		srb2::load_ng_gamedata();

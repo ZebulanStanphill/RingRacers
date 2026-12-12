@@ -24,6 +24,7 @@
 #include <cstring>
 #include <ctime>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -42,6 +43,9 @@
 #include "i_time.h"
 #include "i_video.h"
 #include "k_menu.h"
+#include "k_profiles.h"
+#include "m_cond.h"
+#include "r_skins.h"
 #include "m_bench.h"
 #include "m_bench_core.hpp"
 #include "m_misc.h"
@@ -73,8 +77,83 @@ constexpr double kRaceStartTimeoutSeconds = 90.0; // for a bot race's level to l
 constexpr INT32 kBotLevel = 6; // Lv.6: a middling level, in the range the Play menu offers for a Match Race
 constexpr UINT8 kBotRacers = MAXPLAYERS; // the racers a bot race fills the grid with, counting the local player
 
+// Bot steps are real Match Races. Let the game track them normally in memory, but
+// retain the player's progress, including changes made since the last disk save.
+// The three owned arrays are zone allocations without user pointers. Only copies
+// are exposed to the run, which may freely resize or release them.
+struct BenchProgress
+{
+	gamedata_t original;
+	boolean net[MAXUNLOCKABLES];
+	std::vector<recorddata_t> maps;
+	std::vector<skinrecord_t> racers;
+	std::vector<UINT16> cans;
+	struct Profile
+	{
+		profile_t* owner;
+		UINT32 wins, rounds;
+	};
+	std::vector<Profile> profiles;
+
+	template <typename T>
+	static T* Duplicate(const T* data, size_t count)
+	{
+		if (!data || !count)
+			return nullptr;
+		auto* copy = static_cast<T*>(Z_Malloc(count * sizeof(T), PU_STATIC, nullptr));
+		std::memcpy(copy, data, count * sizeof(T));
+		return copy;
+	}
+
+	BenchProgress() : original(*gamedata)
+	{
+		std::memcpy(net, netUnlocked, sizeof net);
+		for (size_t i = 0; i < nummapheaders; ++i)
+			maps.push_back(mapheaderinfo[i] ? mapheaderinfo[i]->records : recorddata_t{});
+		for (INT32 i = 0; i < numskins; ++i)
+			racers.push_back(skins[i]->records);
+		for (UINT16 i = 0; i < numskincolors; ++i)
+			cans.push_back(skincolors[i].cache_spraycan);
+		for (INT32 i = 0; i < PR_GetNumProfiles(); ++i)
+		{
+			auto* p = PR_GetProfile(i);
+			profiles.push_back({p, p ? p->wins : 0u, p ? p->rounds : 0u});
+		}
+
+		gamedata->spraycans = Duplicate(original.spraycans, original.numspraycans);
+		gamedata->prisoneggpickups = Duplicate(original.prisoneggpickups, original.numprisoneggpickups);
+		gamedata->challengegrid = Duplicate(original.challengegrid, original.challengegridwidth * CHALLENGEGRIDHEIGHT);
+	}
+
+	void Restore() const
+	{
+		Z_Free(gamedata->spraycans);
+		Z_Free(gamedata->prisoneggpickups);
+		Z_Free(gamedata->challengegrid);
+		*gamedata = original;
+		std::memcpy(netUnlocked, net, sizeof net);
+		for (size_t i = 0; i < maps.size() && i < nummapheaders; ++i)
+			if (mapheaderinfo[i])
+				mapheaderinfo[i]->records = maps[i];
+		for (size_t i = 0; i < racers.size() && i < static_cast<size_t>(numskins); ++i)
+			skins[i]->records = racers[i];
+		for (size_t i = 0; i < cans.size() && i < numskincolors; ++i)
+			skincolors[i].cache_spraycan = cans[i];
+		for (size_t i = 0; i < profiles.size(); ++i)
+		{
+			auto* p = PR_GetProfile(static_cast<INT32>(i));
+			if (p && p == profiles[i].owner)
+			{
+				p->wins = profiles[i].wins;
+				p->rounds = profiles[i].rounds;
+			}
+		}
+	}
+};
+
 struct Run
 {
+	std::unique_ptr<BenchProgress> progress;
 	bool active = false;
 	bool transitioning = false; // between stopping one step's replay and starting the next
 	bool quit = false; // when finished
@@ -454,6 +533,11 @@ void RecordStep()
 // Ends the run: puts the settings back and writes the table. What happens next is up to the caller.
 void FinishRun(bool stoppedEarly)
 {
+	if (g_run.progress)
+	{
+		g_run.progress->Restore();
+		g_run.progress.reset();
+	}
 	g_run.active = false;
 	g_run.issued = false;
 	g_run.ready = false;
@@ -771,6 +855,8 @@ bool Start(const bench::Request& request)
 	remember(cv_maxplayers);
 	remember(cv_kartbot);
 	remember(cv_kartspeed);
+	if (gamedata)
+		g_run.progress = std::make_unique<BenchProgress>();
 	g_run.active = true;
 
 	ClearBenchFile(HomePath("bench-results.csv"));

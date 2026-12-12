@@ -13,6 +13,7 @@
 
 // [ZE]: Include save_file.hpp before engine headers so Windows SDK headers precede doomtype.h's boolean macro.
 #include "save_file.hpp"
+#include "m_bench.h" // [ZE]: Benchmark races use temporary progress.
 
 #include <algorithm>
 #include <filesystem>
@@ -361,6 +362,10 @@ void PR_InitNewProfile(void)
 
 void PR_SaveProfiles(void)
 {
+	// [ZE]: A bot can finish a race for the local profile during a benchmark.
+	if (M_BenchIsActive())
+		return;
+
 	namespace fs = std::filesystem;
 	using namespace srb2;
 	namespace io = srb2::io;
