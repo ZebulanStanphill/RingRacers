@@ -1,0 +1,192 @@
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <string>
+#include <vector>
+
+#include "doomtype.h"
+#include "fastcmp.h"
+
+@@TABLE@@
+
+enum class ValueKind { String, Number, Missing, Nil, Boolean, Table };
+enum class Api { CheckString, OptString };
+struct Call
+{
+	Api api;
+	int argument;
+	const char *def;
+	bool operator==(const Call &other) const
+	{
+		return api == other.api && argument == other.argument && def == other.def;
+	}
+};
+struct lua_State
+{
+	ValueKind kind = ValueKind::String;
+	const char *name = "";
+	std::vector<Call> calls;
+};
+struct LuaError {};
+
+static void Check(bool ok, const char *what, const char *name = "")
+{
+	if (!ok)
+	{
+		std::fprintf(stderr, "CHECK FAILED: %s [%s]\n", what, name);
+		std::exit(1);
+	}
+}
+
+// Lua owns type checks and number conversion. Stand-ins expose which API the
+// resolver calls, its argument index, its default pointer, and its error path.
+static const char *StringArgument(lua_State *L, int argument)
+{
+	Check(argument == 2, "field argument must be stack slot 2");
+	if (L->kind != ValueKind::String && L->kind != ValueKind::Number)
+		throw LuaError{};
+	return L->name;
+}
+static const char *luaL_checkstring(lua_State *L, int argument)
+{
+	L->calls.push_back({Api::CheckString, argument, nullptr});
+	return StringArgument(L, argument);
+}
+static const char *luaL_optstring(lua_State *L, int argument, const char *def)
+{
+	L->calls.push_back({Api::OptString, argument, def});
+	Check(argument == 2, "optional field argument must be stack slot 2");
+	if (L->kind == ValueKind::Missing || L->kind == ValueKind::Nil)
+		return def;
+	return StringArgument(L, argument);
+}
+
+@@INDEX@@
+
+@@BASELINE@@
+
+static void Compare(const char *name, ValueKind kind = ValueKind::String)
+{
+	// Exercise the getter and setter defaults, and a non-built-in default.
+	for (const char *def : {static_cast<const char *>(nullptr), mobj_opt[0], "custom_default"})
+	{
+		lua_State actual, expected;
+		actual.kind = expected.kind = kind;
+		actual.name = expected.name = name;
+		bool actualError = false, expectedError = false;
+		int actualIndex = -2, expectedIndex = -2;
+		try { actualIndex = MobjField(&actual, def); }
+		catch (const LuaError &) { actualError = true; }
+		try { expectedIndex = FrozenLuaOptoption(&expected, 2, def, mobj_opt); }
+		catch (const LuaError &) { expectedError = true; }
+		Check(actualIndex == expectedIndex && actualError == expectedError,
+			"resolver differs from the frozen linear scan", name);
+		Check(actual.calls == expected.calls, "Lua API calls or arguments differ", name);
+		Check(actual.name == name && actual.kind == kind, "resolver changed its input", name);
+	}
+}
+
+// Execute the real initializer. The first registration must already be able to
+// resolve all built-in names; a removed or delayed initialization is observable.
+static unsigned registrations;
+static int luaL_newmetatable(lua_State *, const char *)
+{
+	++registrations;
+	for (int i = 0; mobj_opt[i]; ++i)
+	{
+		lua_State field;
+		field.name = mobj_opt[i];
+		Check(MobjField(&field, nullptr) == i, "index ready before registration", field.name);
+	}
+	return 1;
+}
+static void lua_pushcfunction(lua_State *, int (*)(lua_State *)) {}
+static void lua_setfield(lua_State *, int, const char *) {}
+static void lua_pop(lua_State *, int) {}
+static void lua_newuserdata(lua_State *, size_t) {}
+static void lua_createtable(lua_State *, int, int) {}
+static void lua_setmetatable(lua_State *, int) {}
+static void lua_setglobal(lua_State *, const char *) {}
+static int mobj_get(lua_State *) { return 0; }
+static int mobj_set(lua_State *) { return 0; }
+static int thingargs_get(lua_State *) { return 0; }
+static int thingargs_len(lua_State *) { return 0; }
+static int thingstringargs_get(lua_State *) { return 0; }
+static int thingstringargs_len(lua_State *) { return 0; }
+static int mapthing_get(lua_State *) { return 0; }
+static int mapthing_num(lua_State *) { return 0; }
+static int lib_getMapthing(lua_State *) { return 0; }
+static int lib_nummapthings(lua_State *) { return 0; }
+#define META_MOBJ "mobj_t"
+#define META_THINGARGS "thingargs_t"
+#define META_THINGSTRINGARGS "thingstringargs_t"
+#define META_MAPTHING "mapthing_t"
+
+@@INSTALL@@
+
+int main()
+{
+	lua_State first;
+	Check(LUA_MobjLib(&first) == 0 && registrations == 4, "first library installation");
+	lua_State second;
+	Check(LUA_MobjLib(&second) == 0 && registrations == 8, "second library installation");
+
+	unsigned collidingEntries = 0;
+	for (int i = 0; mobj_opt[i]; ++i)
+	{
+		const std::string name = mobj_opt[i];
+		Compare(name.c_str());
+		Compare((name + '_').c_str());
+		Compare(("_" + name).c_str());
+		Compare(name.substr(0, name.size() - 1).c_str());
+		std::string upper = name;
+		for (char &byte : upper)
+			if (byte >= 'a' && byte <= 'z') byte -= 'a' - 'A';
+		Compare(upper.c_str());
+		Compare((name + '\0' + "ignored suffix").c_str());
+		for (int j = 0; j < i; ++j)
+			if (MobjFieldBucket(mobj_opt[j]) == MobjFieldBucket(mobj_opt[i]))
+			{
+				++collidingEntries;
+				break;
+			}
+	}
+	Check(collidingEntries != 0, "real field names exercise probe collisions");
+	for (const char *name : {"", "custom", "custom_field", "leveltime", "validity", "X", "VALID", "valid\0suffix"})
+		Compare(name);
+	for (ValueKind kind : {ValueKind::Missing, ValueKind::Nil, ValueKind::Boolean, ValueKind::Table})
+		Compare("unused", kind);
+	for (const char *number : {"0", "1", "-1", "1.5", "1e+20"})
+		Compare(number, ValueKind::Number);
+
+	// Long custom keys share the first eight bytes with a real name. They must
+	// still miss after entering that built-in field's probe chain.
+	unsigned sameBucketMisses = 0;
+	for (int i = 0; mobj_opt[i]; ++i)
+	{
+		const std::string name = mobj_opt[i];
+		if (name.size() < 8) continue;
+		const std::string custom = name + std::string(4096, 'x');
+		Check(MobjFieldBucket(custom.c_str()) == MobjFieldBucket(name.c_str()), "long-key collision fixture");
+		Compare(custom.c_str());
+		++sameBucketMisses;
+	}
+	Check(sameBucketMisses != 0, "long-key collision fixtures exist");
+
+	std::mt19937 random(941);
+	for (int trial = 0; trial < 60000; ++trial)
+	{
+		std::string name(random() % 128, '\0');
+		for (char &byte : name)
+			byte = static_cast<char>(random() & 255u);
+		Compare(name.c_str());
+	}
+
+	// Rebuilding the immutable index after use must preserve every answer.
+	lua_State third;
+	Check(LUA_MobjLib(&third) == 0 && registrations == 12, "repeated library installation");
+	for (int i = 0; mobj_opt[i]; ++i)
+		Compare(mobj_opt[i]);
+}

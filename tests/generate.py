@@ -140,6 +140,47 @@ def generate_lua_constants(engine, templates, output):
                output / f"lua_constants_{name}.cpp")
 
 
+def generate_mobj_fields(engine, templates, output):
+    mobj = Source(engine / "src/lua_mobjlib.c")
+    for name, default, top in [("mobj_get", r"NULL", 2), ("mobj_set", r"mobj_opt\s*\[\s*0\s*\]", 3)]:
+        code = blank_syntax(mobj.function(name))
+        call = re.search(rf"\benum\s+mobj_e\s+field\s*=\s*MobjField\s*\(\s*L\s*,\s*{default}\s*\)\s*;", code)
+        settop = re.search(rf"\blua_settop\s*\(\s*L\s*,\s*{top}\s*\)\s*;", code)
+        if not call or not settop or call.end() > settop.start() \
+                or len(re.findall(r"\bMobjField\s*\(", code)) != 1 \
+                or re.search(r"\bLua_optoption\s*\(", code):
+            raise ValueError(name + " must resolve its original field/default before changing the Lua stack")
+    install = mobj.function("LUA_MobjLib")
+    code = blank_syntax(install)
+    initialize = re.search(r"\bIndexMobjFields\s*\(\s*\)\s*;", code)
+    registration = re.search(r"\bluaL_newmetatable\s*\(", code)
+    if not initialize or not registration or initialize.end() > registration.start() \
+            or len(re.findall(r"\bIndexMobjFields\s*\(", code)) != 1:
+        raise ValueError("LUA_MobjLib must initialize the field index before registering metatables")
+
+    parts = {
+        "TABLE": mobj.section("static const char *const mobj_opt[]", "#define MOBJ_FIELD_SLOTS"),
+        "INDEX": mobj.section("#define MOBJ_FIELD_SLOTS", "#define UNIMPLEMENTED").replace("_Static_assert", "static_assert"),
+        "BASELINE": (templates.parent / "fixtures/mobj-fields-baseline.c").read_text(encoding="utf-8"),
+        "INSTALL": install,
+    }
+    template = templates / "mobj_fields.cpp.in"
+    render(template, parts, output / "mobj_fields.cpp")
+    mutations = {
+        "first_bucket": ("INDEX", "if (fastcmp(mobj_opt[index], name))", "if (true)"),
+        "wrong_index": ("INDEX", "return index;", "return index + 1;"),
+        "wrong_default": ("INDEX", "def ? luaL_optstring(L, 2, def) : luaL_checkstring(L, 2)",
+                          "((void)def, luaL_checkstring(L, 2))"),
+        "wrong_argument": ("INDEX", "luaL_checkstring(L, 2)", "luaL_checkstring(L, 1)"),
+        "missing_init": ("INSTALL", "IndexMobjFields();", ""),
+    }
+    for name, (part, original, replacement) in mutations.items():
+        if parts[part].count(original) != 1:
+            raise ValueError("Could not mutate the mobj field lookup: " + name)
+        render(template, {**parts, part: parts[part].replace(original, replacement)},
+               output / f"mobj_fields_{name}.cpp")
+
+
 def generate_pathfind(engine, templates, output):
     def implementation(source, first):
         start = source.text.index(first)
@@ -824,6 +865,7 @@ def generate(engine, output):
     generate_render_plane_verts(engine, templates, output)
     generate_blended_texture(engine, templates, output)
     generate_lua_constants(engine, templates, output)
+    generate_mobj_fields(engine, templates, output)
     generate_pathfind(engine, templates, output)
     generate_waypoint_memo(engine, templates, output)
     generate_waypoint_best(engine, templates, output)

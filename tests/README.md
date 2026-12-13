@@ -89,6 +89,22 @@ Use the CTest filter under Running to select the cases below by name.
   controls break duplicate handling, collision handling, full-table fallback,
   slot clearing, dynamic lookup, and initialization.
 
+- **Lua mobj field names.** `mobj_fields` compares the production field index
+  with the frozen `Lua_optoption` scan in `fixtures/mobj-fields-baseline.c`.
+  Every built-in name, case changes, prefixes, suffixes, embedded NUL bytes,
+  custom names, and 60,000 seeded random byte strings must return the same
+  original index or `-1`. Real field collisions and long custom keys sharing
+  a built-in's bucket exercise probing and full-name comparison. Lua API
+  stand-ins compare the string-check call, stack argument, default pointer,
+  and error outcome for strings, converted numbers, missing arguments, nil,
+  booleans, and tables. The production library initializer must make all
+  names available before registering a metatable, including on repeated
+  installations. Generation also checks the getter and setter call sites
+  and their original defaults. Five negative controls break collision
+  comparison, returned indices, defaults, argument selection, and
+  initialization. The test covers field-name resolution. The getter and setter
+  operations on game objects and custom variables are outside its scope.
+
 - **Waypoint pathfinding.** `pathfind` compares the production A* search with
   the frozen copy in `fixtures/pathfind-baseline.c`. Both use the production
   binary heap, extracted by `generate.py` along with the search. It checks the return

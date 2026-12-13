@@ -91,6 +91,7 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     "${RR_SOURCE_DIR}/src/r_picformats.c"
     "${RR_SOURCE_DIR}/src/p_mobj.c"
     "${RR_SOURCE_DIR}/src/lua_playerlib.c" fixtures/player-reads.inc
+    "${RR_SOURCE_DIR}/src/lua_mobjlib.c" fixtures/mobj-fields-baseline.c
     "${RR_SOURCE_DIR}/src/p_user.c"
     "${RR_SOURCE_DIR}/src/k_kart.c"
     "${RR_SOURCE_DIR}/src/p_tick.c"
@@ -233,6 +234,13 @@ foreach(control ${lua_constants_controls})
     get_filename_component(control_name "${control}" NAME_WE)
     regression(${control_name}_control ${control_name})
     target_compile_options(${control_name}_control PRIVATE -Wno-c++11-narrowing)
+    set_tests_properties(${control_name}_control PROPERTIES PASS_REGULAR_EXPRESSION "CHECK FAILED:")
+endforeach()
+regression(mobj_fields mobj_fields)
+file(GLOB mobj_fields_controls "${CMAKE_CURRENT_BINARY_DIR}/generated/mobj_fields_*.cpp")
+foreach(control ${mobj_fields_controls})
+    get_filename_component(control_name "${control}" NAME_WE)
+    regression(${control_name}_control ${control_name})
     set_tests_properties(${control_name}_control PROPERTIES PASS_REGULAR_EXPRESSION "CHECK FAILED:")
 endforeach()
 regression(waypoint_memo waypoint_memo)

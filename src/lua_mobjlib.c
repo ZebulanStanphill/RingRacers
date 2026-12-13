@@ -217,12 +217,54 @@ static const char *const mobj_opt[] = {
 	"owner",
 	NULL};
 
+// [ZE]: Index the immutable mobj_opt names. Store index + 1 so zero ends
+// a probe. Even if every entry is unique, the sentinel leaves a free slot.
+#define MOBJ_FIELD_SLOTS 256
+_Static_assert(sizeof mobj_opt / sizeof *mobj_opt <= MOBJ_FIELD_SLOTS,
+	"mobj field indices must fit in a byte");
+static UINT8 mobj_fields[MOBJ_FIELD_SLOTS];
+
+static UINT32 MobjFieldBucket(const char *name)
+{
+	UINT32 hash = 5381;
+	// Bound the work on long custom keys. Matches still compare the whole name.
+	for (int i = 0; i < 8 && name[i]; ++i)
+		hash = 33u * hash + (UINT8)name[i];
+	return hash % MOBJ_FIELD_SLOTS;
+}
+
+static void IndexMobjFields(void)
+{
+	memset(mobj_fields, 0, sizeof mobj_fields);
+	for (int i = 0; mobj_opt[i]; ++i)
+	{
+		UINT32 slot = MobjFieldBucket(mobj_opt[i]);
+		while (mobj_fields[slot])
+			slot = (slot + 1) % MOBJ_FIELD_SLOTS;
+		mobj_fields[slot] = (UINT8)(i + 1);
+	}
+}
+
+static int MobjField(lua_State *L, const char *def)
+{
+	const char *name = def ? luaL_optstring(L, 2, def) : luaL_checkstring(L, 2);
+	UINT32 slot = MobjFieldBucket(name);
+	while (mobj_fields[slot])
+	{
+		const int index = mobj_fields[slot] - 1;
+		if (fastcmp(mobj_opt[index], name))
+			return index;
+		slot = (slot + 1) % MOBJ_FIELD_SLOTS;
+	}
+	return -1;
+}
+
 #define UNIMPLEMENTED luaL_error(L, LUA_QL("mobj_t") " field " LUA_QS " is not implemented for Lua and cannot be accessed.", mobj_opt[field])
 
 static int mobj_get(lua_State *L)
 {
 	mobj_t *mo = *((mobj_t **)luaL_checkudata(L, 1, META_MOBJ));
-	enum mobj_e field = Lua_optoption(L, 2, NULL, mobj_opt);
+	enum mobj_e field = MobjField(L, NULL); // [ZE]: Indexed Lua_optoption for mobj_opt.
 	lua_settop(L, 2);
 
 	if (!mo || !ISINLEVEL) {
@@ -577,7 +619,7 @@ static int mobj_get(lua_State *L)
 static int mobj_set(lua_State *L)
 {
 	mobj_t *mo = *((mobj_t **)luaL_checkudata(L, 1, META_MOBJ));
-	enum mobj_e field = Lua_optoption(L, 2, mobj_opt[0], mobj_opt);
+	enum mobj_e field = MobjField(L, mobj_opt[0]); // [ZE]: Indexed Lua_optoption for mobj_opt.
 	lua_settop(L, 3);
 
 	INLEVEL
@@ -1180,6 +1222,7 @@ static int lib_nummapthings(lua_State *L)
 
 int LUA_MobjLib(lua_State *L)
 {
+	IndexMobjFields(); // [ZE]: Build before registering either accessor.
 	luaL_newmetatable(L, META_MOBJ);
 		lua_pushcfunction(L, mobj_get);
 		lua_setfield(L, -2, "__index");
