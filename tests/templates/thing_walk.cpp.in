@@ -12,8 +12,24 @@
 using fixed_t = std::int32_t;
 using INT32 = std::int32_t;
 using INT64 = std::int64_t;
+using UINT32 = std::uint32_t;
 using boolean = bool;
 using std::abs;
+
+enum : UINT32
+{
+	MF_SPECIAL = 1u << 0,
+	MF_SOLID = 1u << 1,
+	MF_SHOOTABLE = 1u << 2,
+	MF_PAIN = 1u << 16,
+	MF_SPRING = 1u << 22,
+	MF_NOCLIPTHING = 1u << 25,
+};
+
+struct player_t
+{
+	bool spectator = false;
+};
 
 @@TYPES@@
 
@@ -21,6 +37,10 @@ using std::abs;
 struct mobj_t
 {
 	fixed_t x, y, radius;
+	UINT32 flags = MF_SOLID;
+	bool spectator = false;
+	bool frozen = false;
+	player_t *player = nullptr;
 	bool removed = false;
 	mobj_t *bnext = nullptr;
 	int references = 0;
@@ -59,6 +79,11 @@ static bool P_MobjWasRemoved(const mobj_t *thing)
 	return !thing || thing->removed;
 }
 
+static bool P_MobjIsFrozen(const mobj_t *thing)
+{
+	return thing && thing->frozen;
+}
+
 // The build's reference update, in any of its forms: the count moves and nothing else reacts.
 static mobj_t *P_SetTarget(mobj_t **mop, mobj_t *targ)
 {
@@ -71,6 +96,7 @@ static mobj_t *P_SetTarget(mobj_t **mop, mobj_t *targ)
 }
 
 @@PREFILTER@@
+@@WALK_SKIP@@
 
 // What a callback does to the walk's world, chosen per thing by the scenario.
 enum Action
@@ -173,6 +199,8 @@ static inline void P_PrefetchBlockThing(const mobj_t *next)
 @@NO_RELEASE_ON_REMOVED_NEXT@@
 @@NO_MOVER_REFRESH@@
 @@ASSUME_HEAD_ALIVE@@
+@@DROP_SPRING_FLAG@@
+@@IGNORE_NOCLIP_FLAG@@
 
 struct Outcome
 {
@@ -211,13 +239,18 @@ static boolean UpstreamWalk(INT32 x, INT32 y)
 	return P_BlockThingsIterator(x, y, PIT_CheckThing);
 }
 
+static std::vector<player_t> players;
+
 static Outcome Run(const Scenario &s, Walk walk)
 {
 	things = s.things;
+	players.resize(things.size());
 	for (size_t i = 0; i < things.size(); ++i)
 	{
 		things[i].id = static_cast<int>(i);
 		things[i].bnext = nullptr;
+		players[i].spectator = things[i].spectator;
+		things[i].player = things[i].spectator ? &players[i] : nullptr;
 	}
 	script = s.script;
 	argument = s.argument;
@@ -267,11 +300,24 @@ static Scenario RandomScenario()
 	const size_t count = 1 + rng() % 12;
 	s.things.resize(count);
 	const bool near = rng() % 2;
+	static constexpr std::array<UINT32, 8> flagPool{
+		0u,
+		MF_SOLID,
+		MF_SPECIAL,
+		MF_PAIN,
+		MF_SHOOTABLE,
+		MF_SPRING,
+		MF_SOLID | MF_NOCLIPTHING,
+		MF_SPECIAL | MF_SOLID,
+	};
 	for (mobj_t &t : s.things)
 	{
 		t.x = static_cast<fixed_t>(rng() % (near ? 25 : 90)) - (near ? 12 : 45);
 		t.y = static_cast<fixed_t>(rng() % (near ? 25 : 90)) - (near ? 12 : 45);
 		t.radius = 1 + static_cast<fixed_t>(rng() % 20);
+		t.flags = flagPool[rng() % flagPool.size()];
+		t.spectator = rng() % 11 == 0;
+		t.frozen = rng() % 9 == 0;
 		t.removed = rng() % 7 == 0;
 		t.references = static_cast<int>(rng() % 3);
 	}
@@ -322,6 +368,17 @@ static std::vector<Scenario> DirectedScenarios()
 	head.things[1].removed = true;
 	head.next[1] = -1;
 	scenes.push_back(head);
+	// Nearby non-collidable and MF_NOCLIPTHING things must skip PIT_CheckThing without touching references.
+	Scenario noclip = s;
+	noclip.things[1].flags = MF_SOLID | MF_NOCLIPTHING;
+	noclip.things[2].flags = 0;
+	noclip.next[2] = -1;
+	scenes.push_back(noclip);
+	// A nearby MF_SPRING thing must NOT be skipped.
+	Scenario spring = s;
+	spring.things[1].flags = MF_SPRING;
+	spring.next[1] = -1;
+	scenes.push_back(spring);
 	for (Action action : {ClearMover, RemoveMover, SwitchMover})
 	{
 		Scenario changed = s;
@@ -344,13 +401,15 @@ static std::vector<Scenario> DirectedScenarios()
 	return scenes;
 }
 
-static const std::array<std::pair<const char *, Walk>, 6> controls{{
+static const std::array<std::pair<const char *, Walk>, 8> controls{{
 	{"missing g_tm.thing test", NoMoverTestWalk},
 	{"missing removed next thing test", NoRemovedNextWalk},
 	{"reference kept at the end of the chain", NoReleaseAtEndWalk},
 	{"reference kept when a removed next thing ends the walk", NoReleaseOnRemovedNextWalk},
 	{"mover validity not refreshed after a callback", NoMoverRefreshWalk},
 	{"cell head assumed alive", AssumeHeadAliveWalk},
+	{"collidable mask drops MF_SPRING", DropSpringFlagWalk},
+	{"skip ignores MF_NOCLIPTHING", IgnoreNoclipFlagWalk},
 }};
 
 int main()
@@ -366,9 +425,9 @@ int main()
 		const Scenario s = i < directed.size() ? directed[i] : RandomScenario();
 		const Outcome expected = Run(s, UpstreamWalk);
 		const Outcome actual = Run(s, P_BlockThingsIteratorCheck);
-		// The removed-head case also checks the intended skipped call. Its temporary reference updates would
-		// be unobservable to game code, so outcome equality alone cannot catch an assumed-live head.
-		if (!(actual == expected) || (i == 0 && actual.entered != 0))
+		// The removed-head (0) and non-collidable/MF_NOCLIPTHING (1) cases also check that PIT_CheckThing is skipped.
+		const bool mustSkipAll = (i == 0 || i == 1);
+		if (!(actual == expected) || (mustSkipAll && actual.entered != 0))
 		{
 			std::fprintf(stderr, "Scenario %u: the walk disagrees with frozen upstream (%zu vs %zu calls, returns equal=%d, "
 				"references equal=%d).\n", i, actual.calls.size(), expected.calls.size(),
@@ -383,7 +442,7 @@ int main()
 		for (size_t c = 0; c < controls.size(); ++c)
 		{
 			const Outcome control = Run(s, controls[c].second);
-			detected[c] += !(control == expected) || (i == 0 && control.entered != 0);
+			detected[c] += !(control == expected) || (mustSkipAll && control.entered != 0);
 		}
 	}
 	for (size_t c = 0; c < controls.size(); ++c)

@@ -1014,8 +1014,10 @@ def generate(engine, output):
             .replace("ax > ay", "ax < ay"),
     }, output / "thing_check_order.cpp")
     thing_walk = game_map.function("P_BlockThingsIteratorCheck")
-    opening = function_section(game_map, "PIT_CheckThing", "\tif (g_tm.thing == NULL", "\t// Ignore spectators")
-    if opening.count("return BMIT_STOP;") != 1 or opening.count("return BMIT_CONTINUE;") != 3:
+    walk_skip = game_map.function("P_ThingWalkCanSkip")
+    opening = function_section(game_map, "PIT_CheckThing", "\tif (g_tm.thing == NULL", "\t// Thing is respawning")
+    collidable_guard = "\tif ((thing->flags & MF_NOCLIPTHING) || !(thing->flags & (MF_SOLID|MF_SPECIAL|MF_PAIN|MF_SHOOTABLE|MF_SPRING)))\n\t\treturn BMIT_CONTINUE;"
+    if opening.count("return BMIT_STOP;") != 1 or opening.count("return BMIT_CONTINUE;") != 6 or opening.count(collidable_guard) != 1:
         raise ValueError("PIT_CheckThing's opening tests are not the ones the thing walk's skip test mirrors")
     skip_mover = "g_tm.thing != NULL && !P_MobjWasRemoved(g_tm.thing)"
     mover_refresh = "\t\tmover_valid = (" + skip_mover + ");\n"
@@ -1024,15 +1026,23 @@ def generate(engine, output):
                          "\t\t\t\t\treturn true;\n\t\t\t\t}\n\n")
     release_end = "\tP_SetTarget(&bnext, NULL); // Release what an earlier called thing left held when only skipped things follow it.\n"
     release_skip = "\t\t\t\t\tP_SetTarget(&bnext, NULL);\n\t\t\t\t\treturn true;"
+    collidable_mask = "MF_SOLID|MF_SPECIAL|MF_PAIN|MF_SHOOTABLE|MF_SPRING"
     for part, count in ((skip_mover, 2), (skip_removed_next, 1), (release_end, 1), (release_skip, 1),
                         (mover_refresh, 1), (head_alive, 1)):
         if thing_walk.count(part) != count:
             raise ValueError("Could not inject the thing walk negative controls: " + part)
+    if walk_skip.count(collidable_mask) != 1 or walk_skip.count("MF_NOCLIPTHING") != 1:
+        raise ValueError("Could not inject the thing walk flag-skip negative controls")
     def thing_walk_control(name, old, new):
         return thing_walk.replace("P_BlockThingsIteratorCheck", name).replace(old, new)
+    def walk_skip_control(name, fn_name, old, new):
+        broken_skip = walk_skip.replace("P_ThingWalkCanSkip", fn_name).replace(old, new)
+        broken_walk = thing_walk.replace("P_BlockThingsIteratorCheck", name).replace("P_ThingWalkCanSkip", fn_name)
+        return broken_skip + "\n" + broken_walk
     render(templates / "thing_walk.cpp.in", {
         "TYPES": Source(engine / "src/p_maputl.h").enum("BlockItReturn_t"),
         "PREFILTER": prefilter,
+        "WALK_SKIP": walk_skip,
         "OPENING": opening,
         "REFERENCE": (templates.parent / "fixtures/thing-walk-baseline.c").read_text(encoding="utf-8"),
         "PRODUCTION": thing_walk,
@@ -1042,6 +1052,8 @@ def generate(engine, output):
         "NO_RELEASE_ON_REMOVED_NEXT": thing_walk_control("NoReleaseOnRemovedNextWalk", release_skip, "\t\t\t\t\treturn true;"),
         "NO_MOVER_REFRESH": thing_walk_control("NoMoverRefreshWalk", mover_refresh, ""),
         "ASSUME_HEAD_ALIVE": thing_walk_control("AssumeHeadAliveWalk", head_alive, "boolean mobj_alive = true;"),
+        "DROP_SPRING_FLAG": walk_skip_control("DropSpringFlagWalk", "DropSpringFlagSkip", collidable_mask, "MF_SOLID|MF_SPECIAL|MF_PAIN|MF_SHOOTABLE"),
+        "IGNORE_NOCLIP_FLAG": walk_skip_control("IgnoreNoclipFlagWalk", "IgnoreNoclipFlagSkip", "(thing->flags & MF_NOCLIPTHING)\n\t\t|| ", ""),
     }, output / "thing_walk.cpp")
     spec_source = Source(engine / "src/p_spec.c")
     sector_summary = spec_source.section("// [ZE]: Conservative summaries of action availability", "static boolean P_AllowSpecialEnter")

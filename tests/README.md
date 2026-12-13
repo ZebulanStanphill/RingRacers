@@ -423,13 +423,15 @@ Use the CTest filter under Running to select the cases below by name.
   the same references at each, and the same final references, chains, and query. The
   `g_tm.thing` read throws when NULL, as it faults in the game. Generated negative controls detect a skip without
   the `g_tm.thing` test, one without the test of a removed next thing, and a walk that keeps its reference on an
-  exit from the skipped path or at the end of the chain. Two more controls omit the post-callback mover validity
-  refresh or assume the cell head is alive (six controls in all). Seven directed scenarios cover removed heads,
-  callbacks that clear, remove, or replace the mover, and invalid movers on entry. The removed-head case also
-  requires that the opening-test call is skipped: calling it would have the same observable outcome, so that
-  control needs an entry-count check. (A removed, non-NULL `g_tm.thing` can't have a behavior-only control:
-  the first call stops, so skipping before it is not observable.) `generate.py` also fails unless the
-  extracted opening has exactly one stop and three continues.
+  exit from the skipped path or at the end of the chain. Four more controls omit the post-callback mover validity
+  refresh, assume the cell head is alive, drop `MF_SPRING` from the collidable-flags mask, or ignore `MF_NOCLIPTHING`
+  in the skip test (eight controls in all). Nine directed scenarios cover removed heads, nearby non-collidable and
+  `MF_NOCLIPTHING` things, nearby `MF_SPRING` things, callbacks that clear, remove, or replace the mover, and invalid
+  movers on entry. The removed-head and non-collidable/`MF_NOCLIPTHING` cases also require that the opening-test call
+  is skipped: calling it would have the same observable outcome, so those controls need an entry-count check. (A
+  removed, non-NULL `g_tm.thing` can't have a behavior-only control: the first call stops, so skipping before it is not
+  observable.) `generate.py` also fails unless the extracted opening up to the respawning check has exactly one stop,
+  six continues, and the collidable-flags guard.
 
 - **Conveyors.** `scroll_carry` compares the production `T_Scroll` (extracted from `p_spec.c`) with a frozen copy of
   upstream's, `fixtures/scroll-baseline.c`, on 60,000 seeded scenes and 16 hand-made ones. A scene has up to six

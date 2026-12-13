@@ -1813,6 +1813,20 @@ static inline void P_PrefetchBlockThing(const mobj_t *next)
 		M_Prefetch(next);
 }
 
+// [ZE]: True only when PIT_CheckThing is guaranteed to return BMIT_CONTINUE with no side effects:
+// either out of reach (cache line 0 only) or non-collidable flags (cache line 4 only, avoiding
+// P_SetTarget refcount churn, duplicate distance math, P_MobjIsFrozen globals, and thing->player
+// on cache line 5). Nothing between P_ThingSurelyOutOfReach and the flags test in PIT_CheckThing
+// mutates state or returns anything other than BMIT_CONTINUE (tests/generate.py verifies).
+static inline boolean P_ThingWalkCanSkip(const mobj_t *thing)
+{
+	if (P_ThingSurelyOutOfReach(thing))
+		return true;
+
+	return ((thing->flags & MF_NOCLIPTHING)
+		|| !(thing->flags & (MF_SOLID|MF_SPECIAL|MF_PAIN|MF_SHOOTABLE|MF_SPRING))) != 0;
+}
+
 // [ZE]: Reuse only validity checks whose inputs cannot change without PIT_CheckThing running; see the proof above.
 static boolean P_BlockThingsIteratorCheck(INT32 x, INT32 y)
 {
@@ -1834,7 +1848,8 @@ static boolean P_BlockThingsIteratorCheck(INT32 x, INT32 y)
 			mobj_t *next = mobj->bnext;
 			P_PrefetchBlockThing(next);
 
-			if ((!mobj_alive && P_MobjWasRemoved(mobj)) || mobj == g_tm.thing || P_ThingSurelyOutOfReach(mobj))
+			// [ZE]: Skip distant and non-collidable things before P_SetTarget and PIT_CheckThing.
+			if ((!mobj_alive && P_MobjWasRemoved(mobj)) || mobj == g_tm.thing || P_ThingWalkCanSkip(mobj))
 			{
 				// [ZE]: Skipped: no call or reference update; both this advance and the called path verify the next thing.
 				if (next && P_MobjWasRemoved(next))
