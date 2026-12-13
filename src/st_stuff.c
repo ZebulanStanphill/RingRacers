@@ -484,6 +484,22 @@ void ST_drawDebugInfo(void)
 
 	const UINT8 screen = min(r_splitscreen, cv_devmode_screen.value - 1);
 
+	// [UWP]: Temporary compiler trials. The loading screen can draw before
+	// devmode_screen has its one-based default. Do not index the view array then.
+#ifdef _UWP
+	if (screen >= MAXSPLITSCREENPLAYERS || (UINT32)displayplayers[screen] >= MAXPLAYERS)
+	{
+		static boolean reported;
+		if (!reported)
+		{
+			reported = true;
+			I_OutputMsg("CCBENCH: skipped debug overlay, devmode_screen %d splitscreen %d index %u\n",
+				cv_devmode_screen.value, r_splitscreen, (unsigned)screen);
+		}
+		return;
+	}
+#endif
+
 	// devmode_screen = 1..4
 	stplyr = &players[displayplayers[screen]];
 
