@@ -206,6 +206,10 @@ if(RR_LLD_LINK)
 	set_target_properties(${PROJECT_NAME} PROPERTIES VS_USER_PROPS "${_lld_props}")
 	# Match MSVC link.exe's AppContainer PE subsystem and OS version (6.2 instead of lld-link's default 6.0).
 	target_link_options(${PROJECT_NAME} PRIVATE /SUBSYSTEM:WINDOWS,6.02 /OSVERSION:6.02)
+	# [UWP]: Select O3 for the ThinLTO backend too.
+	if("$ENV{RR_CC_TRIAL}" STREQUAL "o3")
+		target_link_options(${PROJECT_NAME} PRIVATE /OPT:lldlto=3)
+	endif()
 endif()
 
 # The engine is compiled with clang-cl. Resolve compiler-rt from that exact compiler,

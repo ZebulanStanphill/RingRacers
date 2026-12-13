@@ -5,6 +5,11 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
+      compiler_trial:
+        description: Private Xbox compiler comparison
+        type: choice
+        options: [control, o3, full, os]
+        default: control
       pgo_generate:
         description: Build an instrumented package to collect PGO training data
         type: boolean
@@ -16,6 +21,7 @@ jobs:
     timeout-minutes: 180
 
     env:
+      RR_CC_TRIAL: ${{ inputs.compiler_trial || 'control' }}
       VCPKG_ROOT: ${{ github.workspace }}\vcpkg
       VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}\vcpkg-cache
 
@@ -76,6 +82,38 @@ jobs:
         env:
           RR_PGO: ${{ inputs.pgo_generate && 'generate' || 'auto' }}
         run: ./uwp/build.ps1
+
+      - name: Check the Xbox compiler comparison
+        shell: python
+        run: |
+          import os, json, pathlib, subprocess, hashlib, re
+          arm = os.environ["RR_CC_TRIAL"]
+          print("CC trial", arm)
+          p = next(pathlib.Path("uwp/pgo").glob("*.profraw"))
+          print("CC profile", hashlib.sha256(p.read_bytes()).hexdigest())
+          db = json.loads(pathlib.Path("build/ninja-x64_windows_uwp_vcpkg-release/compile_commands.json").read_text())
+          flags = { "o3":"/clang:-O3", "os":"/clang:-Os" }
+          lto = "full" if arm=="full" else "thin"
+          n = 0
+          for row in db:
+              cmd=row.get("command","")
+              if "SRB2SDL2.dir" not in cmd or not row["file"].lower().endswith((".c",".cc",".cpp",".cxx")):
+                  continue
+              n+=1
+              for flag in ("/clang:-fwrapv","/clang:-march=btver2","/clang:-flto="+lto,"/clang:-fprofile-instr-use="):
+                  assert flag in cmd, (row["file"],flag)
+              assert all((flag in cmd)==(a==arm) for a,flag in flags.items())
+              if row["file"].replace(chr(92),"/").endswith(("/p_map.c","/d_main.cpp")):
+                  out=subprocess.run(cmd+" -###",cwd=row["directory"],capture_output=True,text=True,check=True)
+                  driver=out.stderr+out.stdout
+                  level="-Os" if arm=="os" else "-O3"
+                  effective=re.findall(r'"(-O[0-3sz])"',driver)
+                  print("CC driver",row["file"],effective,lto)
+                  assert effective==[level] and "-flto="+lto in driver,driver
+          assert n>100
+          project=pathlib.Path("uwp/build/ring-racers-ze.vcxproj").read_text().upper()
+          assert ("LLDLTO=3" in project)==(arm=="o3")
+          print("CC verified",arm,n,"files",lto,"LTO", "lldlto=3" if arm=="o3" else "default backend")
 
       # CHANGES.md, "Overflowing math matches the PC game": every file of the game compiles with -fwrapv, which
       # clang-cl takes as /clang:-fwrapv. This reads what CMake configured, since a harness that compiles with the flag
