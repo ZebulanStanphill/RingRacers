@@ -509,7 +509,7 @@ static int call_single_hook_no_copy(Hook_State *hook)
 	if (TT_Call(hook) == 0)
 #else
 	if (pcall_timed_or_untimed(hook) == 0)
-#endif
+#endif // [UWP]: End of the test call site.
 	{
 		if (hook->results > 0)
 		{
