@@ -1224,6 +1224,12 @@ Use the CTest filter under Running to select the cases below by name.
   linkdraw-versus-other branch, and a precipitation sprite that takes its render
   flags from its object) must each change a result in some scene.
 
+- **Level walk hints.** `prefetch_span` records the addresses from the
+  hardware renderer's real `M_PrefetchSpan` and compares them in order
+  with the previous loop. It tries every starting alignment, sizes through
+  the largest seg group on x64, random spans, null, and address wrap.
+  Two mutants omit the last partial line or add a line to aligned spans.
+  This checks the hints, not how a processor handles them.
 - **Sprite dispatch and hint:** run `ctest -R '^sprite_draw_dispatch'` to compare
   the production `HWR_DrawVisSprite` with upstream's, frozen in
   `fixtures/sprite-draw-baseline.c` (it read `spr->mobj->skin`, and for a

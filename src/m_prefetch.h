@@ -49,24 +49,38 @@ static inline void M_PrefetchBytes(const void *object, size_t bytes)
 		M_Prefetch((const char *)object + offset);
 }
 
+// [ZE]: Keep the conditional hint outside M_PrefetchSpan so it keeps its recorded control flow.
+static inline void M_PrefetchIfLast(uintptr_t line, uintptr_t last)
+{
+	if (line == last)
+		M_Prefetch(line);
+}
+
 // Every cache line that holds any of an object's first bytes, wherever in its line the object starts. NULL is fine.
 static inline void M_PrefetchSpan(const void *object, size_t bytes)
 {
 	const uintptr_t mask = ~(uintptr_t)(M_CACHELINE - 1);
-	uintptr_t line, last;
+	uintptr_t line, last, end;
 	size_t lines;
 
 	if (!object || !bytes)
 		return;
 
 	line = (uintptr_t)object & mask;
-	last = ((uintptr_t)object + bytes - 1) & mask;
-	if (last < line) // the span would wrap around the address space
+	// [ZE]: A span of n bytes always touches ceil(n / 64) lines, plus at most one for misalignment.
+	// Count the guaranteed lines from the size alone so Clang can unroll fixed spans in the BSP walk.
+	end = (uintptr_t)object + (bytes - 1);
+	last = end & mask;
+	if (end < (uintptr_t)object)
+	{
+		// As before, a wrapped end below the first line gives no hints, one in that same line gives one.
+		M_PrefetchIfLast(line, last);
 		return;
+	}
 
-	// Counted, so that a span ending in the last line of the address space still ends.
-	for (lines = (last - line) / M_CACHELINE + 1; lines > 0; lines--, line += M_CACHELINE)
+	for (lines = (bytes - 1) / M_CACHELINE + 1; lines > 0; lines--, line += M_CACHELINE)
 		M_Prefetch(line);
+	M_PrefetchIfLast(line, last);
 }
 
 #endif // __M_PREFETCH__

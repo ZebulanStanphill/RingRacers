@@ -2336,6 +2336,13 @@ def generate(engine, output):
             "        bool extend=RenderHorizonCondition(&seg,&a);",
             "        assert(extend==SoftwareDrawsLine(&seg,&a));",
             "        ++cases;if(!extend)++skipped;", "    }"])
+    hints = Source(engine / "src/m_prefetch.h")
+    span = hints.function("M_PrefetchSpan")
+    render(templates / "prefetch_span.cpp.in", {
+        "HINTS": hints.function("M_PrefetchIfLast") + span,
+        "NO_TAIL": span.replace("M_PrefetchSpan(", "NoTail(").replace("M_PrefetchIfLast(line, last);", "(void)last;"),
+        "EXTRA_LINE": span.replace("M_PrefetchSpan(", "ExtraLine(").replace("(bytes - 1) /", "bytes /"),
+    }, output / "prefetch_span.cpp")
     render(templates / "front_bbox.cpp.in", {
         "BSP_PREFETCH": hardware.function("HWR_PrefetchChild"),
         "BSP_WALK": hardware.function("HWR_RenderBSPNode"),

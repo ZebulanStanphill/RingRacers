@@ -1,0 +1,68 @@
+// [ZE]: Record hints without accessing the synthetic addresses.
+#include <cassert>
+#include <cstdint>
+#include <cstddef>
+#include <random>
+#include <vector>
+
+static std::vector<uintptr_t> hints;
+#define M_CACHELINE 64
+#define M_Prefetch(address) hints.push_back(address)
+
+@@HINTS@@
+@@NO_TAIL@@
+@@EXTRA_LINE@@
+
+// Frozen M_PrefetchSpan from before the fixed-size loop.
+static void Baseline(const void *object, size_t bytes)
+{
+	const uintptr_t mask = ~(uintptr_t)(M_CACHELINE - 1);
+	uintptr_t line, last;
+	size_t lines;
+
+	if (!object || !bytes)
+		return;
+
+	line = (uintptr_t)object & mask;
+	last = ((uintptr_t)object + bytes - 1) & mask;
+	if (last < line)
+		return;
+
+	for (lines = (last - line) / M_CACHELINE + 1; lines > 0; lines--, line += M_CACHELINE)
+		M_Prefetch(line);
+}
+
+static bool Matches(uintptr_t start, size_t bytes, void (*span)(const void *, size_t) = M_PrefetchSpan)
+{
+	const auto *object = reinterpret_cast<const void *>(start);
+	hints.clear();
+	Baseline(object, bytes);
+	const auto expected = hints;
+	hints.clear();
+	span(object, bytes);
+	return hints == expected;
+}
+
+int main()
+{
+	for (uintptr_t offset = 0; offset < M_CACHELINE; ++offset)
+	{
+		for (size_t bytes = 0; bytes <= 16 * 144; ++bytes)
+		{
+			assert(Matches(4096 + offset, bytes));
+			assert(Matches(UINTPTR_MAX - offset, bytes));
+		}
+	}
+	assert(Matches(0, 640));
+	assert(Matches(2, SIZE_MAX)); // wraps back into the first line
+	assert(Matches(UINTPTR_MAX - 639, 640));
+	std::mt19937_64 rng(0x5e6);
+	for (int i = 0; i < 20000; ++i)
+	{
+		const uintptr_t start = rng();
+		assert(Matches(start, rng() % 8193));
+	}
+
+	assert(!Matches(4096 + 63, 12, NoTail));
+	assert(!Matches(4096, 640, ExtraLine));
+}

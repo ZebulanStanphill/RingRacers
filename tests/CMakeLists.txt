@@ -73,6 +73,7 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     "${RR_SOURCE_DIR}/src/k_menu.h"
     "${RR_SOURCE_DIR}/src/d_main.cpp"
     "${RR_SOURCE_DIR}/src/d_frame_schedule.h"
+    "${RR_SOURCE_DIR}/src/m_prefetch.h"
     "${RR_SOURCE_DIR}/src/hardware/hw_main.c"
     "${RR_SOURCE_DIR}/src/p_spec.c"
     "${RR_SOURCE_DIR}/src/r_segs.cpp"
@@ -328,6 +329,7 @@ regression(sky_claim_both sky_claim HWRENDER HAVE_VIBERANT)
 regression(midtexture_sky midtexture_sky _UWP HWRENDER)
 regression(midtexture_fog midtexture_fog HWRENDER)
 regression(level_darkness level_darkness)
+regression(prefetch_span prefetch_span)
 regression(front_bbox_uwp front_bbox _UWP HWRENDER)
 regression(front_bbox_desktop front_bbox HWRENDER)
 regression(front_bbox_both front_bbox HWRENDER HAVE_VIBERANT)
