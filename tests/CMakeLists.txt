@@ -23,6 +23,10 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     fixtures/first-person-baseline.inc fixtures/sector-actions-baseline.c fixtures/block-lines-baseline.c fixtures/sector-lines-baseline.c fixtures/batch-sort-baseline.c fixtures/batch-pass-baseline.c fixtures/sprite-sort-baseline.c fixtures/sprite-draw-baseline.c fixtures/pathfind-baseline.c
     fixtures/mapped-patch-baseline.c fixtures/thing-check-order-baseline.inc fixtures/thing-walk-baseline.c fixtures/node-walk-baseline.inc fixtures/sight-lines-baseline.c fixtures/sight-nodewalk-baseline.c fixtures/waypoint-best-baseline.inc fixtures/fixed-hypot-baseline.c fixtures/angle-fixed-baseline.c fixtures/fixed-angle-baseline.c fixtures/line-opening-baseline.c fixtures/thing-dist-baseline.c fixtures/scroll-baseline.c fixtures/texture-anim-baseline.c
     "${RR_SOURCE_DIR}/src/deh_lua.c"
+    "${RR_SOURCE_DIR}/src/blua/lapi.c"
+    "${RR_SOURCE_DIR}/src/blua/lgc.c"
+    "${RR_SOURCE_DIR}/src/blua/lstate.c"
+    "${RR_SOURCE_DIR}/src/blua/lstring.c"
     "${RR_SOURCE_DIR}/src/deh_tables.c"
     "${RR_SOURCE_DIR}/src/p_setup.cpp"
     "${RR_SOURCE_DIR}/src/r_defs.h"
@@ -242,6 +246,19 @@ file(GLOB mobj_fields_controls "${CMAKE_CURRENT_BINARY_DIR}/generated/mobj_field
 foreach(control ${mobj_fields_controls})
     get_filename_component(control_name "${control}" NAME_WE)
     regression(${control_name}_control ${control_name})
+    set_tests_properties(${control_name}_control PROPERTIES PASS_REGULAR_EXPRESSION "CHECK FAILED:")
+endforeach()
+# The real Lua core in one translation unit, compiled as C++ (luaconf.h then throws instead of longjmp)
+function(lua_core_regression name source)
+    regression(${name} ${source})
+    target_include_directories(${name} PRIVATE "${RR_SOURCE_DIR}/src/blua")
+    target_compile_options(${name} PRIVATE -Wno-unused-const-variable)
+endfunction()
+lua_core_regression(lua_key_cache lua_key_cache)
+file(GLOB lua_key_cache_controls "${CMAKE_CURRENT_BINARY_DIR}/generated/lua_key_cache_*.cpp")
+foreach(control ${lua_key_cache_controls})
+    get_filename_component(control_name "${control}" NAME_WE)
+    lua_core_regression(${control_name}_control ${control_name})
     set_tests_properties(${control_name}_control PROPERTIES PASS_REGULAR_EXPRESSION "CHECK FAILED:")
 endforeach()
 regression(waypoint_memo waypoint_memo)

@@ -545,6 +545,7 @@ static void atomic (lua_State *L) {
   udsize += propagateall(g);  /* remark, to propagate `preserveness' */
   cleartable(g->weak);  /* remove collected objects from weak tables */
   /* flip current white */
+  luaS_clearcache(g);  /* [ZE]: Strings can become dead now; forget cached ones (lstring.c). */
   g->currentwhite = cast_byte(otherwhite(g));
   g->sweepstrgc = 0;
   g->sweepgc = &g->rootgc;

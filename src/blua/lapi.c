@@ -536,7 +536,7 @@ LUA_API void lua_getfield (lua_State *L, int idx, const char *k) {
   lua_lock(L);
   t = index2adr(L, idx);
   api_checkvalidindex(L, t);
-  setsvalue(L, &key, luaS_new(L, k));
+  setsvalue(L, &key, luaS_newcached(L, k));  /* [ZE]: was luaS_new(L, k); the same string (lstring.c) */
   luaV_gettable(L, t, &key, L->top);
   api_incr_top(L);
   lua_unlock(L);
