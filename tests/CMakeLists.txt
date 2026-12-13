@@ -22,7 +22,8 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     ${templates} fixtures/sprite-rotation-baseline.c source.py generate.py title_replay.py title_fixture.py title-shifts.ignorelist fixtures/title-map.json fixtures/title-znodes.bin fixtures/rhi_glsl_fragment_postimg.glsl fixtures/water-palace-horizons.json fixtures/water-palace-water.json
     fixtures/first-person-baseline.inc fixtures/sector-actions-baseline.c fixtures/block-lines-baseline.c fixtures/sector-lines-baseline.c fixtures/batch-sort-baseline.c fixtures/batch-pass-baseline.c fixtures/sprite-sort-baseline.c fixtures/sprite-draw-baseline.c fixtures/pathfind-baseline.c
     fixtures/mapped-patch-baseline.c fixtures/thing-check-order-baseline.inc fixtures/thing-walk-baseline.c fixtures/node-walk-baseline.inc fixtures/sight-lines-baseline.c fixtures/sight-nodewalk-baseline.c fixtures/waypoint-best-baseline.inc fixtures/fixed-hypot-baseline.c fixtures/angle-fixed-baseline.c fixtures/fixed-angle-baseline.c fixtures/line-opening-baseline.c fixtures/thing-dist-baseline.c fixtures/scroll-baseline.c fixtures/texture-anim-baseline.c
-    "${RR_SOURCE_DIR}/src/deh_lua.c"
+    "${RR_SOURCE_DIR}/src/deh_lua.c" fixtures/lua-enum-prefix-baseline.c
+    "${RR_SOURCE_DIR}/src/lua_script.c"
     "${RR_SOURCE_DIR}/src/blua/lapi.c"
     "${RR_SOURCE_DIR}/src/blua/lauxlib.c" fixtures/lua-checkudata-baseline.c
     "${RR_SOURCE_DIR}/src/blua/lgc.c"

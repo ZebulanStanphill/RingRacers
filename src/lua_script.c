@@ -388,9 +388,7 @@ int LUA_PushGlobals(lua_State *L, const char *word)
 	} else if (fastcmp(word,"gametyperules")) {
 		lua_pushinteger(L, gametyperules);
 		return 1;
-	} else if (fastcmp(word,"leveltime")) {
-		lua_pushinteger(L, leveltime);
-		return 1;
+	// [ZE]: lib_getenum now handles leveltime before the enum scans.
 	} else if (fastcmp(word,"introtime")) {
 		lua_pushinteger(L, introtime);
 		return 1;

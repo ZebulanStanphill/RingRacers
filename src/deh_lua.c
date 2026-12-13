@@ -315,7 +315,15 @@ static inline int lib_getenum(lua_State *L)
 	if (lua_type(L,2) != LUA_TSTRING)
 		return 0;
 	word = lua_tostring(L,2);
-	if (strlen(word) == 1) { // Assume sprite frame if length 1.
+	// [ZE]: The dynamic level clock matches no prefix or integer constant.
+	// Keep SOC math on the original path and read the clock on every call.
+	if (!mathlib && fastcmp(word, "leveltime"))
+	{
+		lua_pushinteger(L, leveltime);
+		return 1;
+	}
+	// [ZE]: Checking the first two bytes suffices for a one-letter frame.
+	if (word[0] && !word[1]) { // Assume sprite frame if length 1.
 		if (*word >= 'A' && *word <= '~')
 		{
 			lua_pushinteger(L, *word-'A');
@@ -365,9 +373,18 @@ static inline int lib_getenum(lua_State *L)
 		return 0;
 	}
 	else if (fastncmp("PF_", word, 3)) {
+		// [ZE]: Remember the last successful scan for this initial. Slot zero
+		// is a valid first candidate. Check the complete immutable name.
+		static INT32 flag_hint[256];
 		p = word+3;
+		i = flag_hint[(UINT8)*p];
+		if (fastcmp(p, PLAYERFLAG_LIST[i])) {
+			lua_pushinteger(L, ((lua_Integer)1<<i));
+			return 1;
+		}
 		for (i = 0; PLAYERFLAG_LIST[i]; i++)
 			if (fastcmp(p, PLAYERFLAG_LIST[i])) {
+				flag_hint[(UINT8)*p] = i;
 				lua_pushinteger(L, ((lua_Integer)1<<i));
 				return 1;
 			}

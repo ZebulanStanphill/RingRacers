@@ -114,7 +114,16 @@ def function_section(source, name, first, after):
 def generate_lua_constants(engine, templates, output):
     tables = Source(engine / "src/deh_tables.c")
     lua = Source(engine / "src/deh_lua.c")
+    script = Source(engine / "src/lua_script.c")
+    if re.search(r'\bleveltime\b', blank_syntax(script.function("LUA_PushGlobals"))):
+        raise ValueError("LUA_PushGlobals must leave leveltime to lib_getenum")
     parts = {
+        "PREFIX": function_section(lua, "lib_getenum", "static inline int lib_getenum",
+                                   '\telse if (fastncmp("GT_", word, 3))'),
+        "FLAGS": tables.section("const char *const MOBJFLAG_LIST[]", "const char *const GAMETYPERULE_LIST[]"),
+        "GLOBALS": function_section(script, "LUA_PushGlobals", '\t} else if (fastcmp(word,"gametyperules"))',
+                                    ' else if (fastcmp(word,"starttime"))'),
+        "BASELINE": (templates.parent / "fixtures/lua-enum-prefix-baseline.c").read_text(encoding="utf-8"),
         "HEADERS": tables.section('#include "doomdef.h"', "char *FREE_STATES"),
         "TABLE": tables.section("struct int_const_s const INT_CONST[]", "\n};") + "};\n",
         "INDEX": lua.section("#define INT_CONST_SLOTS", "static inline int lib_getenum"),
@@ -132,6 +141,20 @@ def generate_lua_constants(engine, templates, output):
         "keeps_slots": ("INDEX", "memset(constant_index, 0, sizeof constant_index);", ""),
         "drops_globals": ("LOOKUP", "return LUA_PushGlobals(L, word);", "return 0;"),
         "missing_init": ("INSTALL", "IndexConstants();", ""),
+        "clock_in_math_mode": ("PREFIX", '!mathlib && fastcmp(word, "leveltime")',
+                               'fastcmp(word, "leveltime")'),
+        "clock_prefix": ("PREFIX", 'fastcmp(word, "leveltime")', 'fastncmp(word, "leveltime", 9)'),
+        "clock_frozen": ("PREFIX", "lua_pushinteger(L, leveltime);",
+                         "static const tic_t first = leveltime; lua_pushinteger(L, first);"),
+        "empty_is_frame": ("PREFIX", "word[0] && !word[1]", "!word[0] || !word[1]"),
+        "no_flag_scan": ("PREFIX", "for (i = 0; PLAYERFLAG_LIST[i]; i++)",
+                         "for (i = 0; i == 0 && PLAYERFLAG_LIST[i]; i++)"),
+        "unverified_flag_hint": ("PREFIX", "if (fastcmp(p, PLAYERFLAG_LIST[i])) {\n\t\t\tlua_pushinteger",
+                                 "if (true) {\n\t\t\tlua_pushinteger"),
+        "clock_in_globals": ("GLOBALS", '\t} else if (fastcmp(word,"introtime"))',
+                             '\t} else if (fastcmp(word,"leveltime")) {\n'
+                             '\t\tlua_pushinteger(L, leveltime);\n\t\treturn 1;\n'
+                             '\t} else if (fastcmp(word,"introtime"))'),
     }
     for name, (part, original, replacement) in mutations.items():
         if parts[part].count(original) != 1:

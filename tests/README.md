@@ -89,17 +89,21 @@ Use the CTest filter under Running to select the cases below by name.
   split screen, invalid startup settings and screen indices, and the disabled
   debugger.
 
-- **Lua integer constants.** `lua_constants` compares the production index and
-  terminal enum lookup with the earlier linear scan, using every entry in the
-  engine's constant table. It checks case-sensitive keys, embedded NUL bytes,
-  seeded random byte strings, and misses in normal and math-library mode.
-  Directed cases cover collisions, duplicate names with different values,
-  reinitialization, a full index, and a constant past its capacity. The test
-  executes the production enum library initializer with Lua API stand-ins to
-  check that the index is ready when the metatable is installed and that
-  normal misses still reach dynamic globals on every read. Six negative
-  controls break duplicate handling, collision handling, full-table fallback,
-  slot clearing, dynamic lookup, and initialization.
+- **Lua enum lookup.** `lua_constants` compares the production index, enum
+  prefix through `PF2_`, and terminal lookup with the frozen prefix in
+  `fixtures/lua-enum-prefix-baseline.c` and the earlier linear constant scan.
+  Both Lua modes cover every integer constant and player flag, all single-byte
+  keys, non-string keys, case and prefix differences, embedded NUL bytes, and
+  seeded random keys with and without a `PF_` prefix. The test compares values,
+  errors, and dynamic fallback calls, and alternates player flags that share
+  an initial. It checks that `leveltime` reads the current clock through the
+  enum prefix in normal mode, errors in math mode, and has no entry in the
+  integer constant table. A production slice of `LUA_PushGlobals` covers the
+  globals adjacent to the former clock case. Other directed cases cover hash
+  collisions, duplicate names, reinitialization, and the full-table fallback.
+  Lua API stand-ins check that the index is ready when the library installs
+  the metatable. Thirteen negative controls break clock handling, sprite-frame
+  detection, player flag matching, or the existing constant lookup.
 
 - **Lua mobj field names.** `mobj_fields` compares the production field index
   with the frozen `Lua_optoption` scan in `fixtures/mobj-fields-baseline.c`.

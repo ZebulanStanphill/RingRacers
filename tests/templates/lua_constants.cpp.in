@@ -1,3 +1,4 @@
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -10,13 +11,18 @@
 
 @@TABLE@@
 
-enum class Outcome { None, Integer, Globals, Error };
+@@FLAGS@@
+
+enum class Outcome { None, Integer, Error };
 
 struct lua_State
 {
 	lua_CFunction index = nullptr;
 	const char *word = nullptr;
 	bool mathlib = false;
+	int keyType = LUA_TSTRING;
+	unsigned globalsCalls = 0;
+	char error[256] = {};
 	bool installed = false;
 	Outcome outcome = Outcome::None;
 	lua_Integer value = 0;
@@ -31,8 +37,23 @@ static void Check(bool ok, const char *what, const char *word = "")
 	}
 }
 
-// Replay just the Lua API calls made by LUA_EnumLib and the terminal lookup.
+// Replay the Lua API calls made by library installation and enum lookup.
 int lua_gettop(lua_State *) { return 0; }
+int lua_toboolean(lua_State *L, int index)
+{
+	Check(index == lua_upvalueindex(1), "math mode upvalue");
+	return L->mathlib;
+}
+int lua_type(lua_State *L, int index)
+{
+	Check(index == 2, "enum key stack index");
+	return L->keyType;
+}
+const char *lua_tolstring(lua_State *L, int index, size_t *length)
+{
+	Check(index == 2 && L->keyType == LUA_TSTRING && !length, "enum string argument");
+	return L->word;
+}
 void lua_pushboolean(lua_State *, int value) { Check(value == 0, "default enum mode"); }
 void lua_createtable(lua_State *, int, int) {}
 void lua_pushvalue(lua_State *, int) {}
@@ -43,21 +64,47 @@ void lua_pushinteger(lua_State *L, lua_Integer value)
 	L->outcome = Outcome::Integer;
 	L->value = value;
 }
-int luaL_error(lua_State *L, const char *, ...)
+int luaL_error(lua_State *L, const char *format, ...)
 {
 	L->outcome = Outcome::Error;
+	va_list args;
+	va_start(args, format);
+	std::vsnprintf(L->error, sizeof L->error, format, args);
+	va_end(args);
 	return -1;
 }
 
-static lua_Integer testLeveltime = 123;
+tic_t leveltime = 123;
+#undef gametyperules
+static const UINT32 gametyperules = 42;
+tic_t introtime = 27;
 
 int LUA_PushGlobals(lua_State *L, const char *word)
 {
 	Check(word == L->word, "dynamic lookup received the original key");
-	L->outcome = Outcome::Globals;
-	if (!fastcmp(word, "leveltime"))
+	++L->globalsCalls;
+	if (fastcmp(word, "gamemap")) {
+		lua_pushinteger(L, 7);
+		return 1;
+@@GLOBALS@@
+	return 0;
+}
+
+static int FrozenGlobals(lua_State *L, const char *word)
+{
+	if (fastcmp(word,"leveltime")) {
+		lua_pushinteger(L, leveltime);
+		return 1;
+	}
+	++L->globalsCalls;
+	if (fastcmp(word, "gamemap"))
+		lua_pushinteger(L, 7);
+	else if (fastcmp(word, "gametyperules"))
+		lua_pushinteger(L, gametyperules);
+	else if (fastcmp(word, "introtime"))
+		lua_pushinteger(L, introtime);
+	else
 		return 0;
-	L->value = testLeveltime;
 	return 1;
 }
 
@@ -67,10 +114,7 @@ static const int_const_s *lookupTable = INT_CONST;
 
 @@INDEX@@
 
-static int lib_getenum(lua_State *L)
-{
-	const char *word = L->word;
-	const bool mathlib = L->mathlib;
+@@PREFIX@@
 @@LOOKUP@@
 }
 
@@ -88,12 +132,8 @@ static unsigned builds;
 @@INSTALL@@
 #undef IndexConstants
 
-// Frozen terminal path from lib_getenum in 169a6038b, with the same Lua stand-ins.
-static int FrozenLookup(lua_State *L)
-{
-	const char *word = L->word;
-	const bool mathlib = L->mathlib;
-	fixed_t i;
+// Frozen prefix and linear constant scan.
+@@BASELINE@@
 
 	for (i = 0; INT_CONST[i].n; i++)
 		if (fastcmp(word,INT_CONST[i].n)) {
@@ -103,7 +143,7 @@ static int FrozenLookup(lua_State *L)
 
 	if (mathlib) return luaL_error(L, "constant '%s' could not be parsed.\n", word);
 
-	return LUA_PushGlobals(L, word);
+	return FrozenGlobals(L, word);
 }
 
 #undef INT_CONST
@@ -119,18 +159,21 @@ static lua_CFunction Install(const int_const_s *table)
 	return L.index;
 }
 
-static void Compare(lua_CFunction lookup, const char *word)
+static void Compare(lua_CFunction lookup, const char *word, int keyType = LUA_TSTRING)
 {
 	for (bool mathlib : {false, true})
 	{
 		lua_State actual;
 		actual.word = word;
 		actual.mathlib = mathlib;
+		actual.keyType = keyType;
 		lua_State expected = actual;
 		const int actualReturn = lookup(&actual);
 		const int expectedReturn = FrozenLookup(&expected);
-		Check(actualReturn == expectedReturn && actual.outcome == expected.outcome && actual.value == expected.value,
+		Check(actualReturn == expectedReturn && actual.outcome == expected.outcome
+			&& actual.value == expected.value && !std::strcmp(actual.error, expected.error),
 			mathlib ? "math lookup differs" : "global lookup differs", word);
+		Check(actual.globalsCalls == expected.globalsCalls, "unexpected dynamic dispatch", word);
 	}
 }
 
@@ -141,17 +184,48 @@ int main()
 	Check(Install(INT_CONST) == production && builds == 1, "second state uses the same lookup");
 	for (auto entry = INT_CONST; entry->n; ++entry)
 	{
+		Check(!fastcmp(entry->n, "leveltime"), "leveltime is a dynamic global");
 		Compare(production, entry->n);
 		const std::string extended = std::string(entry->n) + '!';
 		Compare(production, extended.c_str());
 		const std::string embedded = std::string(entry->n) + '\0' + "suffix";
 		Compare(production, embedded.c_str());
 	}
-	Compare(production, "leveltime");
-	++testLeveltime;
-	Compare(production, "leveltime");
-	Compare(production, "gamemap");
-	Compare(production, "");
+	// Exercise the full width of tic_t and a second read after each change.
+	for (tic_t tick : {0u, 1u, 145u, 0x80000000u, 0xffffffffu})
+	{
+		leveltime = tick;
+		Compare(production, "leveltime");
+		Compare(production, "leveltime\0ignored");
+	}
+	lua_State direct;
+	direct.word = "leveltime";
+	Check(LUA_PushGlobals(&direct, direct.word) == 0, "leveltime handled by enum lookup only");
+	for (const char *word : {"leveltim", "leveltime!", "Leveltime", "gamemap", "gametyperules", "introtime", ""})
+		Compare(production, word);
+	for (int keyType : {LUA_TNIL, LUA_TNUMBER, LUA_TBOOLEAN, LUA_TTABLE})
+		Compare(production, "leveltime", keyType);
+	for (unsigned byte = 0; byte < 256; ++byte)
+	{
+		const char word[] = {static_cast<char>(byte), '\0'};
+		Compare(production, word);
+	}
+
+	// Alternate names sharing an initial to exercise a hint hit and scan fallback.
+	for (const char *word : {"PF_GODMODE", "PF_GODMODE", "PF_GAINAX", "PF_GAINAX",
+		"PF_GETSPARKS", "PF_GODMODE", "PF_GOD", "PF_G", "PF_", "PF_\xff", "PF_godmode"})
+		Compare(production, word);
+	for (const auto *namedFlags : {PLAYERFLAG_LIST, PLAYERFLAG2_LIST})
+	{
+		const std::string prefix = namedFlags == PLAYERFLAG_LIST ? "PF_" : "PF2_";
+		for (auto flag = namedFlags; *flag; ++flag)
+		{
+			const auto key = prefix + *flag;
+			Compare(production, key.c_str());
+			Compare(production, (key + '!').c_str());
+			Compare(production, (key + '\0' + "ignored").c_str());
+		}
+	}
 
 	std::mt19937 random(456);
 	for (int trial = 0; trial < 60000; ++trial)
@@ -160,6 +234,7 @@ int main()
 		for (char &byte : key)
 			byte = static_cast<char>(random() & 255u);
 		Compare(production, key.c_str());
+		Compare(production, ("PF_" + key).c_str());
 	}
 
 	// Ax, BW, and C6 have the same hash. C6 is a miss within the probe chain.
