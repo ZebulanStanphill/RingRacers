@@ -543,6 +543,35 @@ LUA_API void lua_getfield (lua_State *L, int idx, const char *k) {
 }
 
 
+/* [ZE]: Fuse getfield(registry, name), pushlightuserdata(data),
+** rawget, and remove only on a direct hit in both tables. An existing
+** live key needs no interning, and a table at that key bypasses __index.
+** A miss leaves the stack and cache untouched for the regular API path. */
+LUA_API int lua_trypushregistry (lua_State *L, const char *name, void *data) {
+  const TValue *r = registry(L);
+  if (ttistable(r)) {
+    TString *key = luaS_probeonly(L, name);
+    if (key) {
+      const TValue *t = luaH_getstr(hvalue(r), key);
+      if (ttistable(t)) {
+        TValue ptr;
+        const TValue *v;
+        setpvalue(&ptr, data);
+        v = luaH_get(hvalue(t), &ptr);
+        if (!ttisnil(v)) {
+          api_check(L, L->ci->top - L->top >= 2);
+          setobj2s(L, L->top + 1, v);  /* slot left by lua_remove */
+          setobj2s(L, L->top, v);
+          L->top++;
+          return 1;
+        }
+      }
+    }
+  }
+  return 0;
+}
+
+
 LUA_API void lua_rawget (lua_State *L, int idx) {
   StkId t;
   lua_lock(L);

@@ -813,6 +813,18 @@ Use the CTest filter under Running to select the cases below by name.
   metatable, accept a missing raw entry, drop a stack write, or disable the
   shortcut.
 
+- **Lua userdata registry lookup.** `lua_rawpushuserdata` compares the
+  production `LUA_RawPushUserdata` with its frozen earlier body on the real
+  Lua core. It checks the exact returned stack value, the slot left by
+  `lua_remove`, the status, errors, registry writes, calls that record new
+  userdata, and GC and string-table accounting. Cases cover null pointers,
+  missing and non-table registry entries, non-userdata values, metatables
+  on both tables, and a registry `__index` that replaces the raw entry.
+  It also runs 5,000 seeded cases across main threads and coroutines and
+  checks when the fast path runs for cold, warm, collected, and foreign-state
+  keys. Five controls accept nil, omit a stack write, use the wrong pointer
+  key, invoke the inner table's `__index`, or bypass the shortcut.
+
 - **Lua player extra variables.** `player_extra` and `player_extra_hw` compare
   the original name scan with the extracted read and write cache probes,
   fills, and jumps. They check every field, read-only names, cache collisions,

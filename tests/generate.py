@@ -255,7 +255,8 @@ def generate_lua_userdata(engine, templates, output):
     mutations = {
         "different_metatable": ("LAPI", guard, "if (ttistable(v)) {"),
         "skip_index": ("LAPI", guard, "if (ttisnil(v)) return rawuvalue(obj) + 1;\n      " + guard),
-        "no_scratch": ("LAPI", "setobj2s(L, L->top + 1, v);", ""),
+        "no_scratch": ("LAPI", "setobj2s(L, L->top + 1, v);\n        return rawuvalue(obj) + 1;",
+                       "return rawuvalue(obj) + 1;"),
         "unused": ("LAUXLIB", "void *p = luaA_tryudata(L, ud, tname);", "void *p = NULL;"),
     }
     for name, (part, original, replacement) in mutations.items():
@@ -263,6 +264,39 @@ def generate_lua_userdata(engine, templates, output):
             raise ValueError("Could not mutate the Lua userdata checker: " + name)
         render(template, {**parts, part: parts[part].replace(original, replacement)},
                output / f"lua_userdata_{name}.cpp")
+
+
+def generate_lua_rawpushuserdata(engine, templates, output):
+    """Compare the new registry probe and its slow path against the frozen engine entry point."""
+    lapi = engine / "src/blua/lapi.c"
+    registry = Source(engine / "src/lua_libs.h")
+    script_header = Source(engine / "src/lua_script.h")
+    parts = {
+        "LAPI": f'#line 1 {json.dumps(lapi.as_posix())}\n' + lapi.read_text(encoding="utf-8"),
+        "ENUM": script_header.enum("lpushed_t"),
+        "REGISTRY_NAME": registry.section("#define LREG_VALID ", "#define LREG_EXTVARS "),
+        "PRODUCTION": Source(engine / "src/lua_script.c").function("LUA_RawPushUserdata"),
+        "BASELINE": (templates.parent / "fixtures/lua-rawpushuserdata-baseline.c").read_text(encoding="utf-8"),
+    }
+    hit = "if (lua_trypushregistry(L, LREG_VALID, data))"
+    observed_hit = "if (lua_trypushregistry(L, LREG_VALID, data) && ++fast_hits)"
+    if parts["PRODUCTION"].count(hit) != 1:
+        raise ValueError("Could not instrument the userdata registry probe")
+    parts["PRODUCTION"] = parts["PRODUCTION"].replace(hit, observed_hit)
+    template = templates / "lua_rawpushuserdata.cpp.in"
+    render(template, parts, output / "lua_rawpushuserdata.cpp")
+    mutations = {
+        "accept_nil": ("LAPI", "if (!ttisnil(v)) {\n          api_check", "if (1) {\n          api_check"),
+        "no_scratch": ("LAPI", "setobj2s(L, L->top + 1, v);  /* slot left by lua_remove */", ""),
+        "wrong_key": ("LAPI", "setpvalue(&ptr, data);", "setpvalue(&ptr, (char *)data + sizeof(int));"),
+        "inner_index": ("PRODUCTION", "lua_rawget(L, -2);", "lua_gettable(L, -2);"),
+        "unused": ("PRODUCTION", observed_hit, "if (0)"),
+    }
+    for name, (part, original, replacement) in mutations.items():
+        if parts[part].count(original) != 1:
+            raise ValueError("Could not mutate the userdata registry probe: " + name)
+        render(template, {**parts, part: parts[part].replace(original, replacement)},
+               output / f"lua_rawpushuserdata_{name}.cpp")
 
 
 def generate_player_extras(engine, templates, output):
@@ -986,6 +1020,7 @@ def generate(engine, output):
     generate_mobj_fields(engine, templates, output)
     generate_lua_key_cache(engine, templates, output)
     generate_lua_userdata(engine, templates, output)
+    generate_lua_rawpushuserdata(engine, templates, output)
     generate_pathfind(engine, templates, output)
     generate_waypoint_memo(engine, templates, output)
     generate_waypoint_best(engine, templates, output)

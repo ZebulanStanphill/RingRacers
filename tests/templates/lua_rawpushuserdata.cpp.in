@@ -1,0 +1,393 @@
+// Compare the public engine entry point with the earlier body on the real Lua core.
+#include <array>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <iterator>
+#include <random>
+#include <string>
+#include <vector>
+
+static int fast_hits;
+@@LAPI@@
+#include "blua/lauxlib.c"
+#include "blua/lcode.c"
+#include "blua/ldebug.c"
+#include "blua/ldo.c"
+#include "blua/ldump.c"
+#include "blua/lfunc.c"
+#include "blua/lgc.c"
+#include "blua/llex.c"
+#include "blua/lmem.c"
+#include "blua/lobject.c"
+#include "blua/lopcodes.c"
+#include "blua/lparser.c"
+#include "blua/lstate.c"
+#include "blua/lstring.c"
+#include "blua/ltable.c"
+#include "blua/ltm.c"
+#include "blua/lundump.c"
+#include "blua/lvm.c"
+#include "blua/lzio.c"
+
+@@ENUM@@
+@@REGISTRY_NAME@@
+
+enum class Mapping { Direct, Other, Missing, NonTable };
+enum class Stored { Nil, False, Number, String, Table, Light, Full };
+enum class Index { None, Table, Function, MutatingFunction, Error };
+enum class Cache { Cold, Warm, Collect, OtherState };
+
+struct Scenario
+{
+	Mapping mapping = Mapping::Direct;
+	Stored value = Stored::Full;
+	Index fallback = Index::None;
+	Cache cache = Cache::Warm;
+	bool null_data = false;
+	bool non_table_registry = false;
+	unsigned pointer = 0;
+	int stack_depth = 2;
+};
+
+static int step;
+static int pointers[12];
+
+static void Check(bool ok, const char *what)
+{
+	if (!ok)
+	{
+		std::fprintf(stderr, "CHECK FAILED: %s (step %d)\n", what, step);
+		std::exit(1);
+	}
+}
+
+// The engine's checked build stops on malformed LREG_VALID. Raise a protected
+// error here so both implementations can be exercised against those inputs.
+#define I_Assert(e) ((e) ? (void)0 : (void)luaL_error(L, "invalid LREG_VALID"))
+
+struct Result
+{
+	int call_status = 0;
+	lpushed_t push_status = LPUSHED_NIL;
+	std::string error;
+	std::array<size_t, 7> gc{};
+	int index_calls = 0;
+	int table_index_calls = 0;
+	std::vector<void *> additions;
+	bool fast = false;
+};
+
+static Result *active_result;
+
+static void ValidUserdata_Add(void *data)
+{
+	active_result->additions.push_back(data);
+}
+
+// Preserve the C sources' implicit conversion when the harness compiles them as C++.
+#define lua_newuserdata(L, size) static_cast<void **>(lua_newuserdata(L, size))
+@@PRODUCTION@@
+@@BASELINE@@
+#undef lua_newuserdata
+
+struct Context
+{
+	const Scenario &scenario;
+	lua_State *other;
+	bool production;
+	Result result{};
+};
+
+static Context &GetContext(lua_State *L)
+{
+	return *static_cast<Context *>(lua_touserdata(L, lua_upvalueindex(1)));
+}
+
+static int RegistryIndex(lua_State *L)
+{
+	Context &context = GetContext(L);
+	++context.result.index_calls;
+	const char *key = lua_tostring(L, 2);
+	Check(lua_rawequal(L, 1, LUA_REGISTRYINDEX) && key && std::strcmp(key, LREG_VALID) == 0,
+		"registry __index received different arguments");
+	if (context.scenario.fallback == Index::Error)
+		return luaL_error(L, "registry __index failed");
+	lua_rawgeti(L, LUA_GLOBALSINDEX, 1);
+	if (context.scenario.fallback == Index::MutatingFunction)
+	{
+		lua_pushstring(L, LREG_VALID);
+		lua_rawgeti(L, LUA_GLOBALSINDEX, 2);
+		lua_rawset(L, LUA_REGISTRYINDEX);
+	}
+	return 1;
+}
+
+static int TableIndex(lua_State *L)
+{
+	++GetContext(L).result.table_index_calls;
+	lua_pushnil(L);
+	return 1;
+}
+
+static void PushValue(lua_State *L, Stored value, void *data)
+{
+	switch (value)
+	{
+		case Stored::Nil: lua_pushnil(L); break;
+		case Stored::False: lua_pushboolean(L, 0); break;
+		case Stored::Number: lua_pushinteger(L, 23); break;
+		case Stored::String: lua_pushliteral(L, "stored value"); break;
+		case Stored::Table: lua_newtable(L); break;
+		case Stored::Light: lua_pushlightuserdata(L, &pointers[11]); break;
+		case Stored::Full: *static_cast<void **>(lua_newuserdata(L, sizeof(void *))) = data; break;
+	}
+}
+
+static void SetRegistry(lua_State *L, Context &context)
+{
+	const Scenario &s = context.scenario;
+	for (int i = 1; i <= 2; ++i)
+	{
+		lua_newtable(L);
+		lua_newtable(L);
+		lua_pushlightuserdata(L, &context);
+		lua_pushcclosure(L, TableIndex, 1);
+		lua_setfield(L, -2, "__index");
+		lua_setmetatable(L, -2);
+		for (size_t k = 0; k < std::size(pointers); ++k)
+		{
+			lua_pushlightuserdata(L, &pointers[k]);
+			Stored value = k == s.pointer && i == (s.mapping == Mapping::Other ? 2 : 1)
+				? s.value : Stored::Number;
+			PushValue(L, value, &pointers[k]);
+			lua_rawset(L, -3);
+		}
+		lua_rawseti(L, LUA_GLOBALSINDEX, i);
+	}
+
+	lua_pushstring(L, LREG_VALID);
+	switch (s.mapping)
+	{
+		case Mapping::Direct: lua_rawgeti(L, LUA_GLOBALSINDEX, 1); break;
+		case Mapping::Other: lua_rawgeti(L, LUA_GLOBALSINDEX, 2); break;
+		case Mapping::Missing: lua_pushnil(L); break;
+		case Mapping::NonTable: lua_pushboolean(L, 0); break;
+	}
+	lua_rawset(L, LUA_REGISTRYINDEX);
+
+	lua_newtable(L);
+	switch (s.fallback)
+	{
+		case Index::Table:
+			lua_newtable(L);
+			lua_rawgeti(L, LUA_GLOBALSINDEX, 1);
+			lua_setfield(L, -2, LREG_VALID);
+			lua_setfield(L, -2, "__index");
+			break;
+		case Index::Function:
+		case Index::MutatingFunction:
+		case Index::Error:
+			lua_pushlightuserdata(L, &context);
+			lua_pushcclosure(L, RegistryIndex, 1);
+			lua_setfield(L, -2, "__index");
+			break;
+		case Index::None: break;
+	}
+	lua_setmetatable(L, LUA_REGISTRYINDEX);
+}
+
+static int PushUserdata(lua_State *L)
+{
+	Context &context = GetContext(L);
+	const Scenario &s = context.scenario;
+	int count = lua_gettop(L);
+	void *data = s.null_data ? nullptr : &pointers[s.pointer];
+	Check(lua_checkstack(L, 8), "cannot reserve Lua stack for checks");
+
+	luaS_clearcache(G(L));
+	switch (s.cache)
+	{
+		case Cache::Cold: break;
+		case Cache::Warm: luaS_newcached(L, LREG_VALID); break;
+		case Cache::Collect:
+			luaS_newcached(L, LREG_VALID);
+			lua_gc(L, LUA_GCCOLLECT, 0);
+			break;
+		case Cache::OtherState: luaS_newcached(context.other, LREG_VALID); break;
+	}
+
+	// Read the raw slot from the table the slow path should select. Keep its
+	// old value in globals to compare the exact object even after mutation.
+	const int table = s.mapping == Mapping::Other ? 2 : 1;
+	lua_rawgeti(L, LUA_GLOBALSINDEX, table);
+	lua_pushlightuserdata(L, &pointers[s.pointer]);
+	lua_rawget(L, -2);
+	lua_rawseti(L, LUA_GLOBALSINDEX, 4);
+	lua_pop(L, 1);
+
+	lua_pushinteger(L, 27);
+	lua_pushinteger(L, 81);
+	lua_pop(L, 2);
+	fast_hits = 0;
+	active_result = &context.result;
+	context.result.push_status = context.production ? LUA_RawPushUserdata(L, data) : BaselineRawPushUserdata(L, data);
+	context.result.fast = fast_hits != 0;
+	Check(lua_gettop(L) == count + 1, "different visible stack height");
+	for (int i = 1; i <= count; ++i)
+		Check(lua_tointeger(L, i) == 719 + i, "changed an existing stack value");
+	if (data == nullptr)
+	{
+		Check(lua_isnil(L, -1) && ttisnumber(L->top) && nvalue(L->top) == 81,
+			"null data did not push nil or changed the scratch slot");
+		return 0;
+	}
+	Check(luaO_rawequalObj(L->top - 1, L->top), "different removed stack slot");
+	lua_rawgeti(L, LUA_GLOBALSINDEX, 4);
+	if (s.value == Stored::Nil)
+	{
+		Check(lua_type(L, -2) == LUA_TUSERDATA && lua_objlen(L, -2) == sizeof(void *)
+			&& *static_cast<void **>(lua_touserdata(L, -2)) == data,
+			"new userdata has the wrong type, size, or pointer");
+	}
+	else
+		Check(lua_rawequal(L, -2, -1), "did not return the exact stored value");
+	lua_pop(L, 1);
+
+	const int selected = lua_gettop(L);
+	for (int i = 1; i <= 2; ++i)
+	{
+		lua_rawgeti(L, LUA_GLOBALSINDEX, i);
+		lua_pushlightuserdata(L, data);
+		lua_rawget(L, -2);
+		if (i == table)
+			Check(lua_rawequal(L, selected, -1), "selected table has the wrong value");
+		else
+			Check(lua_type(L, -1) == LUA_TNUMBER && lua_tointeger(L, -1) == 23,
+				"lookup modified a different table");
+		lua_pop(L, 2);
+	}
+
+	if (s.mapping == Mapping::Missing)
+	{
+		lua_pushstring(L, LREG_VALID);
+		lua_rawget(L, LUA_REGISTRYINDEX);
+		if (s.fallback == Index::MutatingFunction)
+		{
+			lua_rawgeti(L, LUA_GLOBALSINDEX, 2);
+			Check(lua_rawequal(L, -2, -1), "changed the registry mapping written by __index");
+		}
+		else
+			Check(lua_isnil(L, -1), "installed a raw registry mapping unexpectedly");
+	}
+	return 0;
+}
+
+static Result Run(lua_State *L, lua_State *other, const Scenario &s, bool production)
+{
+	Context context{s, other, production};
+	SetRegistry(L, context);
+	lua_pushvalue(L, LUA_REGISTRYINDEX);
+	if (s.non_table_registry)
+	{
+		lua_pushboolean(L, 0);
+		lua_replace(L, LUA_REGISTRYINDEX);
+	}
+	lua_pushlightuserdata(L, &context);
+	lua_pushcclosure(L, PushUserdata, 1);
+	Check(lua_checkstack(L, s.stack_depth), "cannot reserve arguments");
+	for (int i = 1; i <= s.stack_depth; ++i)
+		lua_pushinteger(L, 719 + i);
+	Result &result = context.result;
+	result.call_status = lua_pcall(L, s.stack_depth, 0, 0);
+	active_result = nullptr;
+	if (result.call_status != 0)
+	{
+		Check(lua_type(L, -1) == LUA_TSTRING, "lookup raised a non-string error");
+		result.error = lua_tostring(L, -1);
+		lua_pop(L, 1);
+	}
+	lua_replace(L, LUA_REGISTRYINDEX);
+	Check(lua_gettop(L) == 0, "protected call left a different stack height");
+
+	global_State *g = G(L);
+	result.gc = {g->totalbytes, g->GCthreshold, g->estimate, g->gcdept,
+		static_cast<size_t>(g->gcstate), static_cast<size_t>(g->strt.size),
+		static_cast<size_t>(g->strt.nuse)};
+	return result;
+}
+
+static void Compare(lua_State *prod, lua_State *ref, lua_State *other, const Scenario &s)
+{
+	++step;
+	Result actual = Run(prod, other, s, true);
+	Result expected = Run(ref, other, s, false);
+	Check(actual.call_status == expected.call_status && actual.error == expected.error,
+		"lookup returned a different status or error");
+	Check(actual.push_status == expected.push_status, "lookup returned a different lpushed_t");
+	Check(actual.index_calls == expected.index_calls, "lookup changed registry __index calls");
+	Check(actual.table_index_calls == 0 && expected.table_index_calls == 0,
+		"lookup called the userdata table's __index instead of reading raw");
+	Check(actual.additions == expected.additions, "lookup changed the ValidUserdata_Add calls");
+	Check(actual.gc == expected.gc, "lookup changed GC or string table accounting");
+	const bool direct = s.mapping == Mapping::Direct || s.mapping == Mapping::Other;
+	bool should_hit = direct && s.value != Stored::Nil && !s.null_data && !s.non_table_registry
+		&& s.cache == Cache::Warm;
+	Check(actual.fast == should_hit, "lookup used a different path");
+}
+
+static lua_State *NewState()
+{
+	lua_State *L = luaL_newstate();
+	Check(L != nullptr, "luaL_newstate failed");
+	return L;
+}
+
+int main()
+{
+	lua_State *prod = NewState();
+	lua_State *ref = NewState();
+	lua_State *other = NewState();
+	lua_State *prod_thread = lua_newthread(prod);
+	lua_State *ref_thread = lua_newthread(ref);
+	lua_rawseti(prod, LUA_GLOBALSINDEX, 3);
+	lua_rawseti(ref, LUA_GLOBALSINDEX, 3);
+
+	const Scenario fixed[] = {
+		{},
+		{Mapping::Other, Stored::False},
+		{Mapping::Direct, Stored::Nil},
+		{Mapping::Direct, Stored::Number, Index::Error},
+		{Mapping::Direct, Stored::String, Index::None, Cache::Cold},
+		{Mapping::Direct, Stored::Table, Index::None, Cache::Collect},
+		{Mapping::Direct, Stored::Light, Index::None, Cache::OtherState},
+		{Mapping::Direct, Stored::Full, Index::None, Cache::Warm, true},
+		{Mapping::Direct, Stored::Full, Index::None, Cache::Warm, false, true},
+		{Mapping::Missing, Stored::Full},
+		{Mapping::Missing, Stored::Full, Index::Error},
+		{Mapping::Missing, Stored::False, Index::Table},
+		{Mapping::Missing, Stored::Light, Index::Function},
+		{Mapping::Missing, Stored::Nil, Index::MutatingFunction},
+		{Mapping::NonTable, Stored::Full, Index::Function},
+	};
+	for (const Scenario &s : fixed)
+		Compare(prod, ref, other, s);
+
+	std::mt19937 rng(0x39da26b1);
+	for (int i = 0; i < 5000; ++i)
+	{
+		Scenario s{static_cast<Mapping>(rng() % 4), static_cast<Stored>(rng() % 7),
+			static_cast<Index>(rng() % 5), static_cast<Cache>(rng() % 4),
+			rng() % 11 == 0, rng() % 13 == 0, static_cast<unsigned>(rng() % std::size(pointers)),
+			static_cast<int>(rng() % LUA_MINSTACK)};
+		if (rng() % 2)
+			Compare(prod_thread, ref_thread, other, s);
+		else
+			Compare(prod, ref, other, s);
+	}
+
+	lua_close(prod);
+	lua_close(ref);
+	lua_close(other);
+	std::printf("lua_rawpushuserdata: %d comparisons match the earlier lookup\n", step);
+}

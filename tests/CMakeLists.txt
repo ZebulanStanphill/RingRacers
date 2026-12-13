@@ -26,6 +26,7 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     "${RR_SOURCE_DIR}/src/lua_script.c"
     "${RR_SOURCE_DIR}/src/blua/lapi.c"
     "${RR_SOURCE_DIR}/src/blua/lauxlib.c" fixtures/lua-checkudata-baseline.c
+    "${RR_SOURCE_DIR}/src/lua_script.h" "${RR_SOURCE_DIR}/src/lua_libs.h" fixtures/lua-rawpushuserdata-baseline.c
     "${RR_SOURCE_DIR}/src/blua/lgc.c"
     "${RR_SOURCE_DIR}/src/blua/lstate.c"
     "${RR_SOURCE_DIR}/src/blua/lstring.c"
@@ -267,6 +268,13 @@ endforeach()
 lua_core_regression(lua_userdata lua_userdata)
 file(GLOB lua_userdata_controls "${CMAKE_CURRENT_BINARY_DIR}/generated/lua_userdata_*.cpp")
 foreach(control ${lua_userdata_controls})
+    get_filename_component(control_name "${control}" NAME_WE)
+    lua_core_regression(${control_name}_control ${control_name})
+    set_tests_properties(${control_name}_control PROPERTIES PASS_REGULAR_EXPRESSION "CHECK FAILED:")
+endforeach()
+lua_core_regression(lua_rawpushuserdata lua_rawpushuserdata)
+file(GLOB lua_rawpushuserdata_controls "${CMAKE_CURRENT_BINARY_DIR}/generated/lua_rawpushuserdata_*.cpp")
+foreach(control ${lua_rawpushuserdata_controls})
     get_filename_component(control_name "${control}" NAME_WE)
     lua_core_regression(${control_name}_control ${control_name})
     set_tests_properties(${control_name}_control PROPERTIES PASS_REGULAR_EXPRESSION "CHECK FAILED:")

@@ -861,6 +861,10 @@ lpushed_t LUA_RawPushUserdata(lua_State *L, void *data)
 		return status;
 	}
 
+	// [ZE]: Recheck the current registry and pointer on every hit.
+	if (lua_trypushregistry(L, LREG_VALID, data))
+		return LPUSHED_EXISTING;
+
 	lua_getfield(L, LUA_REGISTRYINDEX, LREG_VALID);
 	I_Assert(lua_istable(L, -1));
 

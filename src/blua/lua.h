@@ -177,6 +177,8 @@ LUA_API int   (lua_pushthread) (lua_State *L);
 */
 LUA_API void  (lua_gettable) (lua_State *L, int idx);
 LUA_API void  (lua_getfield) (lua_State *L, int idx, const char *k);
+/* [ZE]: Push a non-nil registry table entry by pointer on a direct hit. */
+LUA_API int (lua_trypushregistry) (lua_State *L, const char *name, void *data);
 LUA_API void  (lua_rawget) (lua_State *L, int idx);
 LUA_API void  (lua_rawgeti) (lua_State *L, int idx, int n);
 LUA_API void  (lua_createtable) (lua_State *L, int narr, int nrec);
