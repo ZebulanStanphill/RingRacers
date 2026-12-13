@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(ringracers_regressions LANGUAGES CXX)
+project(ringracers_regressions LANGUAGES CXX C)
 
 enable_testing()
 find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
@@ -117,6 +117,7 @@ file(GLOB bundled_includes LIST_DIRECTORIES true "${RR_SOURCE_DIR}/thirdparty/*/
 function(regression name source)
     add_executable(${name} "${CMAKE_CURRENT_BINARY_DIR}/generated/${source}.cpp")
     target_compile_features(${name} PRIVATE cxx_std_17)
+    set_property(TARGET ${name} PROPERTY C_STANDARD 11)
     target_compile_definitions(${name} PRIVATE NONX86 NORUSEASM ${ARGN})
     if("_UWP" IN_LIST ARGN)
         # UWP builds have the VibeRant driver, with its Direct3D 12 backend (SRB2_CONFIG_VIBERANT_D3D), by default
@@ -140,6 +141,11 @@ function(regression name source)
     set_tests_properties(${name} PROPERTIES TIMEOUT 60
         ENVIRONMENT "UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1")
 endfunction()
+
+# Compile the production MD5 implementation as C, including its private block routine.
+configure_file(md5-stream.cpp generated/md5-stream.cpp COPYONLY)
+regression(md5_stream md5-stream STDC_HEADERS)
+target_sources(md5_stream PRIVATE md5-stream.c)
 
 regression(cache_unlock cache_unlock HWRENDER)
 # The same test against copies of the production text that unlock what the GPU has, and that never unlock (tests/generate.py)

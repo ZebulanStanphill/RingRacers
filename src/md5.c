@@ -18,6 +18,7 @@
  #include <config.h>
 #endif
 
+#include <stdlib.h> /* [ZE]: malloc and free for md5_stream. */
 #include <string.h>
 #include <sys/types.h>
 #ifdef _MSC_VER
@@ -328,9 +329,13 @@ void *md5_finish_ctx (struct md5_ctx *ctx, void *resbuf)
 int md5_stream (FILE *stream, void *resblock)
 {
   /* Important: BLOCKSIZE must be a multiple of 64.  */
-#define BLOCKSIZE 4096
+  /* [ZE]: Keep the original stack buffer for allocation failure. */
   struct md5_ctx ctx;
-  char buffer[BLOCKSIZE + 72];
+  enum { stack_size = 4096, heap_size = 262144 };
+  char fallback[stack_size + 72];
+  char *heap = (char *) malloc (heap_size + 72);
+  char *buffer = heap ? heap : fallback;
+  const size_t BLOCKSIZE = heap ? heap_size : stack_size;
   size_t sum = 0;
 
   /* Initialize the computation context.  */
@@ -354,7 +359,10 @@ int md5_stream (FILE *stream, void *resblock)
 	}
       while (sum < BLOCKSIZE && n != 0);
       if (n == 0 && ferror (stream))
-        return 1;
+        {
+          free (heap); /* [ZE]: Also release the buffer on a read error. */
+          return 1;
+        }
 
       /* If end of file is reached, end the loop.  */
       if (n == 0)
@@ -369,6 +377,7 @@ int md5_stream (FILE *stream, void *resblock)
   /* Add the last bytes if necessary.  */
   if (sum > 0)
     md5_process_bytes (buffer, sum, &ctx);
+  free (heap); /* [ZE]: Done with the last partial block. */
 
   /* Construct result in desired memory.  */
   md5_finish_ctx (&ctx, resblock);

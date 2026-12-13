@@ -2,8 +2,8 @@
 
 The native suite checks production engine code on Linux, macOS, or WSL without
 game assets, an Xbox, SDL, Direct3D, or vcpkg. To run it, use the commands below
-with Python 3.9+, Git, CMake 3.24+, and `clang++`
-with its AddressSanitizer/UndefinedBehaviorSanitizer runtimes. Ubuntu's Clang and
+with Python 3.9+, Git, CMake 3.24+, and Clang (`clang`, `clang++`, and
+the AddressSanitizer and UndefinedBehaviorSanitizer runtimes). Ubuntu's Clang and
 Apple's Command Line Tools work. The first configuration needs network access to fetch pinned glslang and
 SPIRV-Cross sources. This harness does not support native MSVC/clang-cl. The
 Windows `warp` job compiles the VibeRant driver with its Direct3D 12 backend and
@@ -16,7 +16,7 @@ From the repository root:
 
 ```sh
 cmake -S tests -B build/regression \
-  -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=RelWithDebInfo
+  -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=RelWithDebInfo
 cmake --build build/regression --parallel 4
 ctest --test-dir build/regression --output-on-failure --output-junit results.xml
 ```
@@ -76,6 +76,12 @@ For one group, use a filter such as `ctest --test-dir build/regression -R '^onli
 ## Coverage
 
 Use the CTest filter under Running to select the cases below by name.
+
+- **MD5 stream reads.** `md5_stream` compares the digest, stream position,
+  and error result with the frozen 4 KiB loop on seeded random data, padding
+  and buffer boundaries, nonzero offsets, short reads, and read errors.
+  It forces allocation failure and checks that skipping a byte or ignoring
+  a read error fails the comparison.
 
 - **Debug HUD screen selection.** `debug_hud_screen` runs the production
   `ST_drawDebugInfo` prefix up to the tic-rate check. It checks that the initial
