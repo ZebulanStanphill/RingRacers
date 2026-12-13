@@ -162,12 +162,41 @@ static void add_hook(hook_t *map)
 	map->ids[map->numHooks++] = nextid;
 }
 
+// [UWP]: Temporary offline test. Only the named collision hook is timed.
+#ifdef _UWP
+static int tt_active, tt_timed, tt_id = -1;
+static unsigned tt_calls;
+static precise_t tt_ticks;
+void TT_EnableProbe(int timed)
+{
+	tt_active = 1;
+	tt_timed = timed;
+}
+void TT_ReportProbe(void)
+{
+	if (tt_active)
+		I_OutputMsg("TTBENCH: hook %d calls %u timed %d ms %.6f\n", tt_id,
+			tt_calls, tt_timed, (double)tt_ticks * 1000.0 / (double)I_GetPrecisePrecision());
+}
+#endif
+
 static void add_mobj_hook(lua_State *L, int hook_type)
 {
 	mobjtype_t   mobj_type = luaL_optnumber(L, 3, MT_NULL);
 
 	luaL_argcheck(L, mobj_type < NUMMOBJTYPES, 3, "invalid mobjtype_t");
 
+#ifdef _UWP
+	// [UWP]: Identify the exact function once, outside the measured step.
+	if (tt_active && hook_type == MOBJ_HOOK(MobjCollide) && mobj_type == MT_PLAYER)
+	{
+		lua_Debug ar = {0};
+		lua_pushvalue(L, 2);
+		if (lua_getinfo(L, ">S", &ar) && ar.source && strstr(ar.source, "Gnome Follower/Gnome.lua")
+			&& ar.linedefined == 355)
+			tt_id = nextid;
+	}
+#endif
 	add_hook(&mobjHookIds[mobj_type][hook_type]);
 }
 
@@ -454,9 +483,33 @@ static int pcall_timed_or_untimed(Hook_State *hook)
 	}
 }
 
+// [UWP]: Both arms count the same protected calls. Lowercase arms omit timers.
+#ifdef _UWP
+static int TT_Call(Hook_State *hook)
+{
+	if (tt_active && hook->id == tt_id && gamestate == GS_LEVEL)
+	{
+		++tt_calls;
+		if (tt_timed)
+		{
+			const precise_t start = I_GetPreciseTime();
+			const int result = pcall_timed_or_untimed(hook);
+			tt_ticks += I_GetPreciseTime() - start;
+			return result;
+		}
+	}
+	return pcall_timed_or_untimed(hook);
+}
+#endif
+
 static int call_single_hook_no_copy(Hook_State *hook)
 {
+#ifdef _UWP
+	// [UWP]: Invoke the same protected call once through the test timer.
+	if (TT_Call(hook) == 0)
+#else
 	if (pcall_timed_or_untimed(hook) == 0)
+#endif
 	{
 		if (hook->results > 0)
 		{

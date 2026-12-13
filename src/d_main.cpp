@@ -1841,6 +1841,44 @@ static void D_AddFile(initmultiplefilesentry_t *list, size_t index, const char *
 	list[index].md5sum = md5copy;
 }
 
+// [UWP]: Offline test build only. No arbitrary filenames or console commands.
+#ifdef _UWP
+extern "C" void TT_EnableProbe(int timed);
+static void D_TestOnePack()
+{
+	const char *local = I_UWPLocalFolder();
+	if (!local || !*local || num_startuppwads)
+		return;
+	char path[MAX_WADPATH];
+	snprintf(path, sizeof path, "%s" PATHSEP "autobench.txt", local);
+	FILE *f = fopen(path, "rb");
+	if (!f)
+		return;
+	char line[96];
+	const bool test = fgets(line, sizeof line, f)
+		&& !strcmp(line, "bots RR_JOYPOLIS off tics=700\n") && fgetc(f) == EOF && !ferror(f);
+	fclose(f);
+	if (!test)
+		return;
+	snprintf(path, sizeof path, "%s" PATHSEP "tt-bench.txt", local);
+	f = fopen(path, "rb");
+	if (!f)
+		return;
+	const int arm = fgetc(f);
+	const bool complete = fgetc(f) == EOF && !ferror(f);
+	fclose(f);
+	if (remove(path) || !complete || (arm != 'A' && arm != 'B' && arm != 'a' && arm != 'b'))
+		I_Error("Invalid offline test trigger");
+	const int len = snprintf(path, sizeof path, "%s" PATHSEP "DRBSL_TTbench%c.pk3",
+		local, (arm == 'A' || arm == 'a') ? 'A' : 'B');
+	if (len < 0 || static_cast<size_t>(len) >= sizeof path || !FIL_FileExists(path))
+		I_Error("Offline test pack missing");
+	D_AddFile(startuppwads, num_startuppwads++, path, NULL);
+	TT_EnableProbe(arm == 'A' || arm == 'B');
+	I_OutputMsg("TTBENCH: arm %c\n", arm);
+}
+#endif
+
 // [UWP]: A main data file is loaded from its copy in internal storage when there is a usable one (i_uwpdata.h)
 static void D_AddDataFile(initmultiplefilesentry_t *list, size_t index, const char *file, const char *md5sum)
 {
@@ -2296,6 +2334,11 @@ void D_SRB2Main(void)
 			}
 		}
 	}
+#endif
+
+#ifdef _UWP
+	// [UWP]: One-shot comparison on the test branch only.
+	D_TestOnePack();
 #endif
 
 	// get map from parms

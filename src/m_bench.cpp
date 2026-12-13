@@ -58,6 +58,8 @@
 // [UWP]: Mirror benchmark results into the Portal-accessible diagnostics folder.
 #ifdef _UWP
 #include "i_uwpdata.h"
+// [UWP]: One-step test build only.
+extern "C" void TT_ReportProbe(void);
 #endif
 
 #ifdef HWRENDER
@@ -527,6 +529,10 @@ void RecordStep()
 
 	g_run.results.push_back(result);
 	LogResult(result);
+#ifdef _UWP
+	// [UWP]: Outside the timing interval.
+	TT_ReportProbe();
+#endif
 	AppendCsv(result);
 }
 
