@@ -920,6 +920,13 @@ def generate(engine, output):
         "PREFIX": function_section(Source(engine / "src/st_stuff.c"), "ST_drawDebugInfo",
                                    "void ST_drawDebugInfo(void)", "\n\tif (cv_ticrate.value)"),
     }, output / "debug_hud_screen.cpp")
+    director = Source(engine / "src/k_director.cpp")
+    render(templates / "director_debugger.cpp.in", {
+        "TIMING": director.section("#define SWITCHTIME ", "#define TRANSFERTIME "),
+        "DIRECTOR_STATE": director.section("struct DirectorInfo\n", "\n\tINT32 viewplayernum() const") + "};\n",
+        "DIRECTOR_MANAGER": director.section("struct DirectorInfoManager\n", "\nvoid K_InitDirector"),
+        "DEBUGGER": director.function("K_DrawDirectorDebugger"),
+    }, output / "director_debugger.cpp")
     generate_lua_constants(engine, templates, output)
     generate_mobj_fields(engine, templates, output)
     generate_lua_key_cache(engine, templates, output)

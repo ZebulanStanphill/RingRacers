@@ -45,6 +45,7 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     "${RR_SOURCE_DIR}/src/sdl/i_video.cpp"
     "${RR_SOURCE_DIR}/src/sdl/i_system.cpp"
     "${RR_SOURCE_DIR}/src/st_stuff.c"
+    "${RR_SOURCE_DIR}/src/k_director.cpp"
     "${RR_SOURCE_DIR}/src/screen.c"
     "${RR_SOURCE_DIR}/src/cvars.cpp"
     "${RR_SOURCE_DIR}/src/i_tcp.c"
@@ -370,6 +371,7 @@ foreach(control EXTRA_HOOK KICKSTART_HOOK FORCE_ANGLE)
     set_tests_properties(first_person_angle_${control} PROPERTIES PASS_REGULAR_EXPRESSION "camera changed gameplay")
 endforeach()
 regression(debug_hud_screen debug_hud_screen)
+regression(director_debugger director_debugger)
 regression(camera_position camera_position)
 regression(first_person_title first_person_title)
 regression(custom_shader_dispatch custom_dispatch _UWP HWRENDER)

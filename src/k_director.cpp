@@ -327,7 +327,15 @@ void K_DrawDirectorDebugger(void)
 		return;
 	}
 
-	DirectorInfo& directorinfo = g_directorinfo[cv_devmode_screen.value];
+	// [ZE]: Like the debug HUD, map the one-based setting to an active view.
+	if (cv_devmode_screen.value <= 0)
+		return;
+
+	const INT32 screen = std::min<INT32>(r_splitscreen, cv_devmode_screen.value - 1);
+	if (screen < 0 || screen >= MAXSPLITSCREENPLAYERS)
+		return;
+
+	DirectorInfo& directorinfo = g_directorinfo[static_cast<UINT8>(screen)];
 
 	V_DrawThinString(10, 0, V_70TRANS, va("PLACE"));
 	V_DrawThinString(40, 0, V_70TRANS, va("CONF?"));

@@ -83,6 +83,12 @@ Use the CTest filter under Running to select the cases below by name.
   `stplyr` intact. Valid settings check split-screen clamping, player
   selection, and the early return for a player without a map object.
 
+- **Director debugger screen selection.** `director_debugger` runs the production
+  `K_DrawDirectorDebugger` and checks which view supplies the displayed
+  distance. It covers all four one-based settings, clamping to the last active
+  split screen, invalid startup settings and screen indices, and the disabled
+  debugger.
+
 - **Lua integer constants.** `lua_constants` compares the production index and
   terminal enum lookup with the earlier linear scan, using every entry in the
   engine's constant table. It checks case-sensitive keys, embedded NUL bytes,
