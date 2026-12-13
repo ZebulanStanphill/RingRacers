@@ -28,8 +28,8 @@ extern "C" void __assert_fail(const char *expr, const char *file, unsigned line,
 
 extern "C" void I_Error(const char *, ...) { std::fprintf(stderr, "I_Error\n"); _exit(1); }
 extern "C" void CONS_Debug(UINT32, const char *, ...) {}
-// A mobj with no thinker function reads as removed, as upstream's check reads one that is no longer thinking.
-boolean P_MobjWasRemoved(const mobj_t *mobj) { return !(mobj && mobj->thinker.function.acp1 != nullptr); }
+// Provide P_MobjThinker so the inlined P_MobjWasRemoved from p_mobj.h reads live vs removed mobjs.
+void P_MobjThinker(mobj_t *) {}
 
 #include "t_fsin.c"
 #include "t_tan2a.c"
@@ -136,15 +136,13 @@ static fixed_t anyFixed()
 	}
 }
 
-static void Thinks(mobj_t *) {}
-
 static mobj_t *NewMobj(World &w, fixed_t x, fixed_t y, fixed_t z, fixed_t radius, bool enabled, bool removed)
 {
 	mobj_t *m = (mobj_t *)std::calloc(1, sizeof(mobj_t));
 	m->x = x; m->y = y; m->z = z;
 	m->radius = radius;
 	m->extravalue1 = enabled ? 1 : 0;
-	m->thinker.function.acp1 = removed ? nullptr : (actionf_p1)Thinks;
+	m->thinker.function.acp1 = removed ? nullptr : (actionf_p1)P_MobjThinker;
 	w.mobjs.push_back(m);
 	return m;
 }
@@ -158,7 +156,7 @@ static void Build(World &w, int mode)
 	w.nexts.assign(n, {});
 	w.prevs.assign(n, {});
 	std::memset(&w.player, 0, sizeof w.player);
-	w.player.thinker.function.acp1 = (actionf_p1)Thinks;
+	w.player.thinker.function.acp1 = (actionf_p1)P_MobjThinker;
 
 	auto coord = [&]() -> fixed_t
 	{

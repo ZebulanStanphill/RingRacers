@@ -17,6 +17,15 @@ from title_replay import generate_title
 SORT_MACROS_END = "// --------------------------------------------------------------------------\n// Sort vissprites by distance"
 
 
+def fixed_mul(engine):
+    """Out-of-line FixedMul fallback, omitted when m_fixed.h already defines it inline."""
+    return (
+        "#if !defined(__M_FIXED__) || defined(__USE_C_FIXEDMUL__)\n"
+        + Source(engine / "src/m_fixed.c").function("FixedMul")
+        + "#endif\n"
+    )
+
+
 def render(template, parts, output):
     original = template.read_text(encoding="utf-8")
     text = original
@@ -725,7 +734,7 @@ def generate_fixed_angle(engine, templates, output):
         blocks.append(version(space, production.replace(original, replacement)))
         listing.append(f'\t\t{{"{name}", {space}_FixedAngle, {space}_FixedAngleC}},')
     render(templates / "fixed_angle.cpp.in", {
-        "FIXED_MUL": Source(engine / "src/m_fixed.c").function("FixedMul"),
+        "FIXED_MUL": fixed_mul(engine),
         "FIXED_DIV2": Source(engine / "src/m_fixed.c").function("FixedDiv2"),
         "REFERENCE": (templates.parent / "fixtures/fixed-angle-baseline.c").read_text(encoding="utf-8"),
         "VERSIONS": "\n".join(blocks),
@@ -803,7 +812,7 @@ def generate_line_opening(engine, templates, output):
         blocks.append(version(space, production.replace(original, replacement)))
         listing.append(f'\t{{"{name}", {space}_P_LineOpening}},')
     render(templates / "line_opening.cpp.in", {
-        "FIXED_MUL": Source(engine / "src/m_fixed.c").function("FixedMul"),
+        "FIXED_MUL": fixed_mul(engine),
         "SLOPES": "\n".join(slopes.function(name) for name in [
             "P_GetSlopeZAt", "P_GetSectorFloorZAt", "P_GetSectorCeilingZAt", "P_GetFFloorTopZAt", "P_GetFFloorBottomZAt"]),
         "FOFOPENING": maputl.function("P_FoFOpening"),
@@ -979,7 +988,7 @@ def generate(engine, output):
         "AIMING": Source(engine / "src/hardware/hw_main.c").function("HWR_SetTransformAiming"),
         "TRANSFORM": Source(engine / "src/hardware/r_viberant/r_viberant.cpp").function("VibeRant_SetTransform"),
         "FREELOOK": Source(engine / "src/r_fps.cpp").function("R_SetupFreelook"),
-        "FIXED_MUL": Source(engine / "src/m_fixed.c").function("FixedMul"),
+        "FIXED_MUL": fixed_mul(engine),
         "FIXED_DIV": Source(engine / "src/m_fixed.c").function("FixedDiv2"),
     }, output / "software_shear.cpp")
     render(templates / "plane_polygon_loops.cpp.in", {
@@ -1430,7 +1439,7 @@ def generate(engine, output):
         "WRONG_UNITS": ("MOVE", "* TICRATE / (double)I_GetPrecisePrecision()", "/ (double)I_GetPrecisePrecision()"),
         "SAME_INSTANT_MOVES_NOTHING": ("MOVE", "now > con_movetime", "now >= con_movetime"),
     }
-    parts = dict(slide, FIXED_MUL=Source(engine / "src/m_fixed.c").function("FixedMul"))
+    parts = dict(slide, FIXED_MUL=fixed_mul(engine))
     for name, (part, original, replacement) in mutations.items():
         if slide[part].count(original) != 1:
             raise ValueError(f"Could not inject the console slide {name} negative control")
@@ -1470,7 +1479,7 @@ def generate(engine, output):
         "SOFTWARE_STEP": shadow_software.section("\t\tiscale = (patch->width<<FRACBITS)/(x2-x1+1);", "\n\t\tx1 +="),
         "SOFTWARE_SCALE": shadow_software.section(
             "\t// Check if this sprite needs to be rendered like a shadow", "\tif (!shadowskew)"),
-        "FIXED_MUL": Source(engine / "src/m_fixed.c").function("FixedMul"),
+        "FIXED_MUL": fixed_mul(engine),
     }, output / "shadow_draw.cpp")
     shadow_cache = Source(engine / "src/hardware/hw_cache.c")
     shadow_parts = {
@@ -1767,7 +1776,7 @@ def generate(engine, output):
 
     slopes = Source(engine / "src/p_slopes.c")
     render(templates / "wall_light.cpp.in", {
-        "FIXED_MUL": Source(engine / "src/m_fixed.c").function("FixedMul"),
+        "FIXED_MUL": fixed_mul(engine),
         "SLOPE_HEIGHT": slopes.function("P_GetSlopeZAt"),
         "LIGHT_HEIGHT": slopes.function("P_GetLightZAt"),
         "FOF_BOTTOM": slopes.function("P_GetFFloorBottomZAt"),
@@ -1849,7 +1858,7 @@ def generate(engine, output):
         "LOOKBACK": Source(engine / "src/r_main.cpp").section(
             "// [ZE]: Whether the last angle given to each view context", "static void R_SetupAimingFrame(int s)"),
         "AIM": Source(engine / "src/r_main.cpp").function("R_SetupAimingFrame"),
-        "FIXED_MUL": Source(engine / "src/m_fixed.c").function("FixedMul"),
+        "FIXED_MUL": fixed_mul(engine),
         "TICK": Source(engine / "src/p_tick.c").function("P_RunChaseCameras"),
     }, output / "first_person_angle.cpp")
     main = Source(engine / "src/r_main.cpp")
@@ -2251,7 +2260,7 @@ def generate(engine, output):
         "WATER_SHADER": native_water("PSWaterRefraction"),
         "SOFTWARE_OFFSET": Source(engine / "src/r_plane.cpp").function("R_CalculateRippleOffset"),
         "FIXED_DIV": Source(engine / "src/m_fixed.c").function("FixedDiv2"),
-        "FIXED_MUL": Source(engine / "src/m_fixed.c").function("FixedMul"),
+        "FIXED_MUL": fixed_mul(engine),
     }, output / "water.cpp")
 
 
@@ -2373,7 +2382,7 @@ def generate(engine, output):
     }, output / "horizon_cache.cpp")
     decision = bsp.section("\tbacksector = R_FakeFlat(backsector, &tempsec, NULL, NULL, true);", "\nclippass:")
     render(templates / "horizon.cpp.in", {
-        "FIXED_MUL": Source(engine / "src/m_fixed.c").function("FixedMul"),
+        "FIXED_MUL": fixed_mul(engine),
         "SLOPE_HEIGHT": Source(engine / "src/p_slopes.c").function("P_GetSlopeZAt"),
         "HEIGHT": Source(engine / "src/p_slopes.c").function("P_GetZAt"),
         "TAGS": Source(engine / "src/taglist.c").section("boolean Tag_Compare (", "/// Search for an element"),
@@ -2388,7 +2397,7 @@ def generate(engine, output):
 
     slopes = Source(engine / "src/p_slopes.c")
     render(templates / "flat_bleed.cpp.in", {
-        "FIXED_MUL": Source(engine / "src/m_fixed.c").function("FixedMul"),
+        "FIXED_MUL": fixed_mul(engine),
         "SLOPE_HEIGHT": slopes.function("P_GetSlopeZAt"),
         "SECTOR_FLOOR": slopes.function("P_GetSectorFloorZAt"),
         "SECTOR_CEILING": slopes.function("P_GetSectorCeilingZAt"),
@@ -2419,7 +2428,7 @@ def generate(engine, output):
     }, output / "wall_light_steps.cpp")
 
     render(templates / "void_wall.cpp.in", {
-        "FIXED_MUL": Source(engine / "src/m_fixed.c").function("FixedMul"),
+        "FIXED_MUL": fixed_mul(engine),
         "SLOPE_HEIGHT": slopes.function("P_GetSlopeZAt"),
         "SECTOR_FLOOR": slopes.function("P_GetSectorFloorZAt"),
         "SECTOR_CEILING": slopes.function("P_GetSectorCeilingZAt"),
@@ -2503,7 +2512,7 @@ def generate(engine, output):
 
     fps = Source(engine / "src/r_fps.cpp")
     render(templates / "view_interp.cpp.in", {
-        "FIXED_MUL": Source(engine / "src/m_fixed.c").function("FixedMul"),
+        "FIXED_MUL": fixed_mul(engine),
         "STATE": fps.section("static viewvars_t pview_old[", "static std::vector<levelinterpolator_t>"),
         "LERP_FIXED": fps.function("R_LerpFixed"),
         "LERP_ANGLE": fps.function("R_LerpAngle"),
@@ -2565,7 +2574,7 @@ def generate(engine, output):
         if text.count(old) != 1:
             raise ValueError(f"Could not inject the interpolated subsector {name} negative control")
     interp_parts = {
-        "FIXED_MUL": Source(engine / "src/m_fixed.c").function("FixedMul"),
+        "FIXED_MUL": fixed_mul(engine),
         "LERP_FIXED": fps.function("R_LerpFixed"),
         "LERP_ANGLE": fps.function("R_LerpAngle"),
         "BASELINE": (templates.parent / "fixtures/interp-mobj-baseline.cpp").read_text(encoding="utf-8"),
@@ -2593,7 +2602,7 @@ def generate(engine, output):
     if build.count(copy_children) != 1 or build.count(copy_dx) != 1:
         raise ValueError("Could not inject the node walk negative controls")
     render(templates / "node_walk.cpp.in", {
-        "FIXED_MUL": Source(engine / "src/m_fixed.c").function("FixedMul"),
+        "FIXED_MUL": fixed_mul(engine),
         "POINT_ON_SIDE": renderer.function("R_PointOnSideOf"),
         "WALK": renderer.section("// [ZE]: The subsectors of points looked up recently",
             "//\n// R_PointInSubsectorOrNull"),
@@ -2700,7 +2709,7 @@ def generate(engine, output):
         raise ValueError("Could not inject the sight node walk children negative control")
     render(templates / "sight_nodewalk.cpp.in", {
         "TYPES": sight.section("typedef struct\n{\n\tfixed_t sightzstart", "\nstatic INT32 sightcounts[2];"),
-        "FIXED_MUL": Source(engine / "src/m_fixed.c").function("FixedMul"),
+        "FIXED_MUL": fixed_mul(engine),
         "POINT_ON_SIDE": renderer.function("R_PointOnSideOf") + renderer.function("R_PointOnSide"),
         "SIGHT_POINT_ON_SIDE": side,
         "CROSS": cross,
@@ -2742,7 +2751,7 @@ def generate(engine, output):
     }, output / "ripples.cpp")
     hardware = Source(engine / "src/hardware/hw_main.c")
     render(templates / "transparency.cpp.in", {
-        "FIXED_MUL": Source(engine / "src/m_fixed.c").function("FixedMul"),
+        "FIXED_MUL": fixed_mul(engine),
         "SLOPE_Z": Source(engine / "src/p_slopes.c").function("P_GetSlopeZAt"),
         "PAPER_SPRITE": Source(engine / "src/r_things.cpp").function("R_ThingIsPaperSprite"),
         "FLOOR_SPRITE": Source(engine / "src/r_things.cpp").function("R_ThingIsFloorSprite"),

@@ -14,8 +14,7 @@ boolean encoremode = false;
 int r_splitscreen = 0;
 INT32 displayplayers[MAXSPLITSCREENPLAYERS] = {};
 player_t players[MAXPLAYERS] = {};
-const mobj_t *removed = nullptr;
-boolean P_MobjWasRemoved(const mobj_t *mo) { return !mo || mo == removed; }
+void P_MobjThinker(mobj_t *) {}
 fixed_t P_GetFFloorTopZAt(const ffloor_t *floor, fixed_t, fixed_t) { return *floor->topheight; }
 fixed_t P_GetFFloorBottomZAt(const ffloor_t *floor, fixed_t, fixed_t) { return *floor->bottomheight; }
 INT32 Tag_FindLineSpecial(const INT16 special, const mtag_t tag) {
@@ -58,7 +57,8 @@ struct Fixture {
         players[0] = {};
         players[0].mo = &mo;
         players[0].viewheight = 32 * FRACUNIT;
-        removed = nullptr;
+        mo.thinker.function.acp1 = (actionf_p1)P_MobjThinker;
+        away.thinker.function.acp1 = (actionf_p1)P_MobjThinker;
     }
     void heat() { tag = 13; sector.flags = MSF_HEATWAVE; }
     void water() { sector.ffloors = &floor; floor.fofflags = static_cast<ffloortype_e>(FOF_EXISTS | FOF_SWIMMABLE); }
@@ -161,18 +161,18 @@ int main() {
             f.cam.z = 100 * FRACUNIT;
             f.cam.height = 128 * FRACUNIT;
             check(f, chase, postimg_water);
-            removed = &f.away;
+            f.away.thinker.function.acp1 = nullptr;
             check(f, chase, postimg_heat); // without the awayview, the hot sector under the player applies
-            removed = nullptr;
+            f.away.thinker.function.acp1 = (actionf_p1)P_MobjThinker;
             // Awayview object above the water while the player's eyes and camera are in it.
             f.away.z = 80 * FRACUNIT;
             f.mo.z = 0;
             f.cam.z = 24 * FRACUNIT;
             f.cam.height = 16 * FRACUNIT;
             check(f, chase, postimg_none);
-            removed = &f.away;
+            f.away.thinker.function.acp1 = nullptr;
             check(f, chase, postimg_heat);
-            removed = nullptr;
+            f.away.thinker.function.acp1 = (actionf_p1)P_MobjThinker;
             players[0].awayview.tics = 0;
             check(f, chase, postimg_heat);
         }
