@@ -47,6 +47,7 @@
 #include "d_net.h"
 #include "w_wad.h"
 #include "d_netfil.h"
+#include "d_netfil_index.h" // [ZE]: One directory snapshot per server file list.
 #include "z_zone.h"
 #include "byteptr.h"
 #include "p_setup.h"
@@ -236,6 +237,10 @@ void D_ParseFileneeded(INT32 fileneedednum_parm, UINT8 *fileneededstr, UINT16 fi
 	INT32 i;
 	UINT8 *p;
 	UINT8 filestatus;
+
+	// [ZE]: A new list invalidates even an unfinished check.
+	if (firstfile == 0)
+		CL_ResetFileCheck();
 
 	fileneedednum = firstfile + fileneedednum_parm;
 	p = (UINT8 *)fileneededstr;
@@ -545,7 +550,9 @@ static INT32 CL_CheckFilesStep(void)
 {
 	INT32 i, j;
 	char wadfilename[MAX_WADPATH];
-	size_t packetsize = 0;
+	// [ZE]: Replace the unused packet size tally with a per-call time budget.
+	precise_t start, budget;
+	boolean checked = false;
 	size_t filestoload = 0;
 	boolean downloadrequired = false;
 
@@ -605,16 +612,18 @@ static INT32 CL_CheckFilesStep(void)
 		return 1;
 	}
 
+	// [ZE]: Check at least one file. Yield only if another unchecked file remains.
+	start = I_GetPreciseTime();
+	budget = I_GetPrecisePrecision() * 15 / 1000;
 	for (i = 0; i < fileneedednum; i++)
 	{
-		if (fileneeded[i].status == FS_NOTFOUND || fileneeded[i].status == FS_MD5SUMBAD || fileneeded[i].status == FS_FALLBACK)
-			downloadrequired = true;
-
-		if (fileneeded[i].status != FS_OPEN)
-			filestoload++;
-
-		if (fileneeded[i].status != FS_NOTCHECKED) //since we're running this over multiple tics now, its possible for us to come across files checked in previous tics
+		if (fileneeded[i].status != FS_NOTCHECKED) // [ZE]: Skip work completed in an earlier batch.
 			continue;
+
+		// [ZE]: A directory scan or an individual hash may exceed the budget.
+		if (checked && I_GetPreciseTime() - start >= budget)
+			return 4;
+		checked = true;
 
 		CONS_Debug(DBG_NETPLAY, "searching for '%s' ", fileneeded[i].filename);
 
@@ -624,7 +633,7 @@ static INT32 CL_CheckFilesStep(void)
 #else
 		j = mainwads + 1;
 #endif
-		for (; wadfiles[j]; j++)
+		for (; j < MAX_WADFILES && wadfiles[j]; j++) // [ZE]: A full table has no sentinel.
 		{
 			nameonly(strcpy(wadfilename, wadfiles[j]->filename));
 			if (!stricmp(wadfilename, fileneeded[i].filename) &&
@@ -632,15 +641,27 @@ static INT32 CL_CheckFilesStep(void)
 			{
 				CONS_Debug(DBG_NETPLAY, "already loaded\n");
 				fileneeded[i].status = FS_OPEN;
-				return 4;
+				break; // [ZE]: Continue the batch after an already loaded file.
 			}
 		}
 
-		packetsize += nameonlylength(fileneeded[i].filename) + 22;
+		// [ZE]: Search only matching basenames and reject wrong sizes before hashing.
+		if (fileneeded[i].status == FS_NOTCHECKED)
+		{
+			fileneeded[i].status = CL_FindIndexedFile(fileneeded[i].filename,
+				fileneeded[i].md5sum, fileneeded[i].totalsize);
+			CONS_Debug(DBG_NETPLAY, "found %d\n", fileneeded[i].status);
+		}
+	}
 
-		fileneeded[i].status = findfile(fileneeded[i].filename, "addons", fileneeded[i].md5sum, true);
-		CONS_Debug(DBG_NETPLAY, "found %d\n", fileneeded[i].status);
-		return 4;
+	// [ZE]: Count final statuses, including all transitions made in this call.
+	for (i = 0; i < fileneedednum; i++)
+	{
+		filestatus_t status = fileneeded[i].status;
+		if (status == FS_NOTFOUND || status == FS_MD5SUMBAD || status == FS_FALLBACK)
+			downloadrequired = true;
+		if (status != FS_OPEN)
+			filestoload++;
 	}
 
 	//now making it here means we've checked the entire list and no FS_NOTCHECKED files remain
@@ -657,7 +678,7 @@ INT32 CL_CheckFiles(void)
 {
 	INT32 status = CL_CheckFilesStep();
 	if (status != 4)
-		M_FlushMD5Cache();
+		CL_ResetFileCheck(); // [ZE]: Discard the index and flush the digests.
 	return status;
 }
 

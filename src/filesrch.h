@@ -44,6 +44,10 @@ extern consvar_t cv_addons_md5, cv_addons_showall, cv_addons_search_case, cv_add
 filestatus_t filesearch(char *filename, const char *startpath, const char *priorityfolder, const UINT8 *wantedmd5sum,
 	boolean completepath, int maxsearchdepth);
 
+// [ZE]: Visit every file in exactly the same order as a name search.
+typedef void (*filesearch_visitor_t)(const char *name, const char *path);
+void M_VisitSearchFiles(const char *startpath, const char *priorityfolder, int depth, filesearch_visitor_t visit);
+
 #define menudepth 20
 
 extern char menupath[1024];

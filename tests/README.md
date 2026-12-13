@@ -77,6 +77,15 @@ For one group, use a filter such as `ctest --test-dir build/regression -R '^onli
 
 Use the CTest filter under Running to select the cases below by name.
 
+- **Server add-on verification.** `netfil_index` compares the indexed search
+  with frozen `findfile` and `filesearch` on three roots. It checks order,
+  exclusions, links, duplicate roots, path limits, status, and the exact
+  sequence of hashes after filtering wrong sizes. Controls disable the size
+  check, remove a basename, and reverse duplicates. A simulated clock runs
+  the production check across tics and in a single batch, including loaded
+  files, download fallback, the WAD limit, and modified games. New file lists
+  invalidate the snapshot while continuation pages retain it.
+
 - **Directory search.** `filesearch` compares statuses, returned names,
   and the exact candidate sequence with the original search. It covers
   priority and excluded folders, case, depth limits, duplicate names,

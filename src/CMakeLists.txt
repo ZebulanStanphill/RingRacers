@@ -17,6 +17,7 @@ set(SRB2_MAIN_SOURCES
 	d_clisrv.c
 	d_net.cpp
 	d_netfil.c
+	d_netfil_index.cpp # [ZE]: Per-connection add-on search.
 	d_netcmd.c
 	dehacked.c
 	deh_soc.c

@@ -146,7 +146,9 @@ opendir (const CHAR *szPath)
     }
 
   /* Make an absolute pathname.  */
-  _fullpath (szFullPath, szPath, MAX_PATH);
+  /* [ZE]: A complete walk can reach directories beyond the CRT path limit. */
+  if (!_fullpath (szFullPath, szPath, MAX_PATH))
+    return NULL;
 
   /* Allocate enough space to store DIR structure and the complete
    * directory path given. */
@@ -449,9 +451,10 @@ static const char *filesearch_exclude[] = {
 	NULL
 };
 
-filestatus_t filesearch(char *filename, const char *startpath,
+// [ZE]: Share the walk so an index sees the same priorities, exclusions, and links.
+static filestatus_t WalkSearchFiles(char *filename, const char *startpath,
 	const char *priorityfolder, const UINT8 *wantedmd5sum,
-	boolean completepath, int maxsearchdepth)
+	boolean completepath, int maxsearchdepth, filesearch_visitor_t visit)
 {
 	filestatus_t retval = FS_NOTFOUND;
 	DIR **dirhandle;
@@ -462,6 +465,10 @@ filestatus_t filesearch(char *filename, const char *startpath,
 	int depthleft = maxsearchdepth;
 	char searchpath[1024];
 	size_t *searchpathindex;
+
+	// [ZE]: A complete walk may encounter paths longer than the search buffer.
+	if (!*startpath || strlen(startpath) + 2 > sizeof searchpath)
+		return FS_NOTFOUND;
 
 	dirhandle = (DIR**) malloc(maxsearchdepth * sizeof (DIR*));
 	searchpathindex = (size_t *) malloc(maxsearchdepth * sizeof (size_t));
@@ -478,7 +485,7 @@ filestatus_t filesearch(char *filename, const char *startpath,
 		return FS_NOTFOUND;
 	}
 
-	searchname = strdup(filename);
+	searchname = visit ? NULL : strdup(filename); // [ZE]: Visitors accept every name.
 
 	if (searchpath[searchpathindex[depthleft]-2] != PATHSEP[0])
 	{
@@ -488,7 +495,8 @@ filestatus_t filesearch(char *filename, const char *startpath,
 	else
 		searchpathindex[depthleft]--;
 
-	if (priorityfolder != NULL)
+	// [ZE]: Leave room for the priority directory separator and terminator.
+	if (priorityfolder != NULL && strlen(priorityfolder) + searchpathindex[depthleft] + 2 <= sizeof searchpath)
 	{
 		// Start the search at [startpath]/priorityfolder
 
@@ -529,6 +537,10 @@ filestatus_t filesearch(char *filename, const char *startpath,
 			continue;
 		}
 
+		// [ZE]: Bound the name and terminator before appending.
+		if (strlen(dent->d_name) >= sizeof searchpath - searchpathindex[depthleft])
+			continue;
+
 		// okay, now we actually want searchpath to incorporate d_name
 		strcpy(&searchpath[searchpathindex[depthleft]], dent->d_name);
 
@@ -555,7 +567,8 @@ filestatus_t filesearch(char *filename, const char *startpath,
 		{
 			// I am a folder!
 
-			if (!depthleft)
+			// [ZE]: A directory also needs a trailing separator.
+			if (!depthleft || strlen(searchpath) + 2 > sizeof searchpath)
 				continue; // No additional folder delving permitted...
 
 			const char **path = filesearch_exclude;
@@ -595,6 +608,13 @@ filestatus_t filesearch(char *filename, const char *startpath,
 			continue;
 		}
 
+		// [ZE]: Record candidates without checking their digests while indexing.
+		if (visit)
+		{
+			visit(dent->d_name, searchpath);
+			continue;
+		}
+
 		// I am a file!
 
 		if (strcasecmp(searchname, dent->d_name))
@@ -625,6 +645,19 @@ filestatus_t filesearch(char *filename, const char *startpath,
 	free(dirhandle);
 
 	return retval;
+}
+
+// [ZE]: Preserve ordinary searches, including their early return on the first match.
+filestatus_t filesearch(char *filename, const char *startpath,
+	const char *priorityfolder, const UINT8 *wantedmd5sum,
+	boolean completepath, int maxsearchdepth)
+{
+	return WalkSearchFiles(filename, startpath, priorityfolder, wantedmd5sum, completepath, maxsearchdepth, NULL);
+}
+
+void M_VisitSearchFiles(const char *startpath, const char *priorityfolder, int depth, filesearch_visitor_t visit)
+{
+	WalkSearchFiles(NULL, startpath, priorityfolder, NULL, false, depth, visit);
 }
 
 char exttable[NUM_EXT_TABLE][7] = { // maximum extension length (currently 4) plus 3 (null terminator, stop, and length including previous two)

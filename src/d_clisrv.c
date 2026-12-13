@@ -50,7 +50,7 @@
 #include "lua_script.h"
 #include "lua_hook.h"
 #include "md5.h"
-#include "md5_cache.h" // [ZE]: Shared file digests.
+#include "d_netfil_index.h" // [ZE]: Reset the directory snapshot on connection transitions.
 #include "m_perfstats.h"
 #include "m_bench.h" // [ZE]: The replay benchmark
 #include "monocypher/monocypher.h"
@@ -2113,6 +2113,7 @@ static boolean CL_ServerConnectionTicker(const char *tmpsave, tic_t *oldtic, tic
 			if (curl_failedwebdownload && !curl_transfers)
 			{
 				CONS_Printf("One or more files failed to download, falling back to internal downloader\n");
+				CL_ResetFileCheck(); // [ZE]: Include files downloaded since the previous check.
 				cl_mode = CL_CHECKFILES;
 				break;
 			}
@@ -2438,15 +2439,21 @@ static void CL_ConnectToServer(void)
 
 	do
 	{
+		// [ZE]: Remember the mode in case packet handling aborts a partial check.
+		boolean checking = cl_mode == CL_CHECKFILES;
 		// If the connection was aborted for some reason, leave
 		if (!CL_ServerConnectionTicker(tmpsave, &oldtic, &asksent))
 		{
-			M_FlushMD5Cache(); // [ZE]: Preserve completed checks on abort.
+			CL_ResetFileCheck(); // [ZE]: Release the snapshot and preserve digests on abort.
 			if (P_PartialAddGetStage() >= 0)
 				P_MultiSetupWadFiles(true); // in case any partial adds were done
 
 			return;
 		}
+
+		// [ZE]: Also handle asynchronous changes of mode during the ticker.
+		if (checking && cl_mode != CL_CHECKFILES)
+			CL_ResetFileCheck();
 
 		if (server)
 		{
@@ -2457,6 +2464,7 @@ static void CL_ConnectToServer(void)
 		}
 	}
 	while (!(cl_mode == CL_CONNECTED && (client || (server && nodewaited <= pnumnodes))));
+	CL_ResetFileCheck(); // [ZE]: Flush any digests from loading and downloads.
 
 	if (netgame)
 		F_StartWaitingPlayers();

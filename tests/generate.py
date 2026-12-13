@@ -953,6 +953,11 @@ def generate(engine, output):
     templates = Path(__file__).parent / "templates"
     walk = Source(engine / "src/filesrch.c").section("static const char *filesearch_exclude", "char exttable")
     render(templates / "filesearch.c.in", {"WALK": walk}, output / "filesearch.c")
+    netfil = Source(engine / "src/d_netfil.c")
+    render(templates / "netfil-check.c.in", {
+        "CHECK": "\n".join(netfil.function(name) for name in (
+            "nameonly", "checkfilemd5", "D_ParseFileneeded", "CL_CheckFilesStep", "CL_CheckFiles")),
+    }, output / "netfil-check.c")
     generate_fixture(templates.parent / "fixtures", output)
     generate_title(engine, output, templates, render, function_section)
     generate_render_plane_verts(engine, templates, output)

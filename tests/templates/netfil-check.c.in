@@ -1,0 +1,21 @@
+#include <stdlib.h>
+#include <string.h>
+#include "doomdef.h"
+#include "doomstat.h"
+#include "d_main.h"
+#include "byteptr.h"
+#include "i_system.h"
+#include "d_netfil_index.h"
+#include "md5_cache.h"
+
+filestatus_t original_filesearch(char *, const char *, const char *, const UINT8 *, boolean, int);
+#define filesearch original_filesearch
+#define findfile original_findfile
+#include "fixtures/findfile-baseline.c"
+#undef findfile
+#undef filesearch
+
+#undef CONS_Debug
+#define CONS_Debug(...) ((void)0)
+#define I_Error(...) abort()
+@@CHECK@@
