@@ -1841,6 +1841,61 @@ static void D_AddFile(initmultiplefilesentry_t *list, size_t index, const char *
 	list[index].md5sum = md5copy;
 }
 
+// [UWP]: Test builds only. Load the same downloaded files for an offline
+// Joypolis benchmark, using the normal startup path before the race starts.
+#ifdef _UWP
+static void D_TestBenchDownloads()
+{
+	const char *local = I_UWPLocalFolder();
+	if (!local || !*local || num_startuppwads != 0)
+		return;
+
+	char path[MAX_WADPATH];
+	snprintf(path, sizeof path, "%s" PATHSEP "autobench.txt", local);
+	FILE *trigger = fopen(path, "rb");
+	if (!trigger)
+		return;
+	char line[128];
+	const bool requested = fgets(line, sizeof line, trigger) && !strcmp(line, "bots RR_JOYPOLIS off tics=3500\n");
+	fclose(trigger);
+	if (!requested)
+		return;
+
+	snprintf(path, sizeof path, "%s" PATHSEP "bench-downloads.txt", local);
+	FILE *list = fopen(path, "rb");
+	if (!list)
+		return;
+
+	char names[80][64];
+	size_t count = 0;
+	while (count < 80 && fgets(names[count], sizeof names[count], list))
+	{
+		char *name = names[count];
+		const size_t len = strspn(name, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-.");
+		if (name[len] != '\n' || len < 5 || name[0] == '.')
+			break;
+		name[len] = '\0';
+		const char *ext = name + len - 4;
+		if (strcmp(ext, ".pk3") && strcmp(ext, ".lua") && strcmp(ext, ".wad"))
+			break;
+		++count;
+	}
+	const bool complete = count == 80 && fgetc(list) == EOF && !ferror(list);
+	fclose(list);
+	if (remove(path) != 0 || !complete || num_startupiwads + count > MAX_WADFILES)
+		I_Error("Invalid offline benchmark list");
+
+	for (size_t i = 0; i < count; ++i)
+	{
+		const int len = snprintf(path, sizeof path, "%s" PATHSEP "downloads" PATHSEP "%s", addonsdir, names[i]);
+		if (len < 0 || static_cast<size_t>(len) >= sizeof path || !FIL_FileExists(path))
+			I_Error("Missing offline benchmark download %u", static_cast<unsigned>(i));
+		D_AddFile(startuppwads, num_startuppwads++, path, NULL);
+	}
+	I_OutputMsg("BENCH: queued 80 downloads for offline testing\n");
+}
+#endif
+
 // [UWP]: A main data file is loaded from its copy in internal storage when there is a usable one (i_uwpdata.h)
 static void D_AddDataFile(initmultiplefilesentry_t *list, size_t index, const char *file, const char *md5sum)
 {
@@ -2296,6 +2351,11 @@ void D_SRB2Main(void)
 			}
 		}
 	}
+#endif
+
+#ifdef _UWP
+	// [UWP]: Temporary offline test build only, before startup files are loaded.
+	D_TestBenchDownloads();
 #endif
 
 	// get map from parms
