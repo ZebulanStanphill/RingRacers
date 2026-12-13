@@ -113,20 +113,26 @@ typedef struct
 } linecheck_t;
 extern linecheck_t *linechecks;
 
-// [ZE]: The bounds of the lines in each blockmap cell, in the order of the cell's blockmap list and four to a group, so a
-// blockmap walk can test four lines against its box at once and read nothing else of a line it rejects. Built once per
-// level by P_BuildLineCells, after the polyobjects exist, and only from lines no polyobject owns, whose bounds never change
-// (nothing but a polyobject's own movement writes P_LineBox after the level is loaded). A cell that lists a polyobject
-// line is marked eager and has no groups. Both pointers are NULL when no table was built.
+// [ZE]: Monotone over the whole fixed_t range. Reserve INT16_MIN for padding.
+// Equal buckets are inconclusive, so P_BlockLinesBatchCell checks exact bounds too.
+static inline INT16 P_LineGroupCoord(fixed_t value)
+{
+	// [ZE]: Bias before the unsigned shift so negative coordinates round down too.
+	const INT32 whole = (INT32)(((UINT32)value ^ 0x80000000u) >> 16) + INT16_MIN;
+	return (INT16)(whole == INT16_MIN ? INT16_MIN + 1 : whole);
+}
+
+// [ZE]: Eight coarse boxes per group, in blockmap order. P_BuildLineCells only
+// groups immutable lines. Cells listing a polyobject line use live bounds instead.
 typedef struct
 {
-	fixed_t box[4][4]; // box[BOXTOP..BOXRIGHT][lane]; a lane past the end of the cell's list is a box nothing overlaps
+	INT16 box[4][8]; // [ZE]: A padding lane's top is below every query bottom.
 } linegroup_t;
 
 typedef struct
 {
 	fixed_t bbox[4]; // the union of the bounds of every line in the cell; no walk box that misses it overlaps a line there
-	UINT32 firstgroup; // linegroups[] index of the cell's first four entries
+	UINT32 firstgroup; // [ZE]: First group in linegroups[].
 	UINT32 numlines; // entries in the cell's blockmap list, duplicates included
 	UINT8 eager; // the cell lists a polyobject line, so a walk reads its lines' live bounds one by one
 } linecell_t;

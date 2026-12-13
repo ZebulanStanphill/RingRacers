@@ -1481,9 +1481,9 @@ FUNCINLINE static ATTRINLINE boolean P_BlockLinesIteratorInternal(INT32 x, INT32
 // stamp is only ever read when the line comes up again in the same epoch, which is a walk that visits it a second time
 // with validcount, the box, and the mover as the first visit found them. That second visit rejects the line again, and
 // does nothing else, however the stamp reads. A batch (P_BlockLinesBatchStart) therefore leaves the stamps of rejected
-// lines unset, which saves reading and writing a stamp for the lines almost all of a cell's visits reject, and it tests
-// four lines' boxes at a time from the compact table. The batch can only go wrong when something changes what that
-// second visit would find, so it checks, after every call of func, that validcount, the box, and the mover are as they
+// lines unset, which saves reading and writing stamps for most lines.
+// [ZE]: The batch tests eight coarse boxes together, then checks exact bounds. A second visit can only differ
+// if something changes, so it checks, after every call of func, that validcount, the box, and the mover are as they
 // were; if not, it stamps what upstream's walk had stamped so far (P_BlockLinesBatchResolve), and walks the rest of the
 // cells as P_BlockLinesIterator does. A walk that starts inside func is such a case too, the one that doesn't change
 // validcount, so it always walks eagerly: another walk's stamps in the same epoch must be what upstream's would have
@@ -1518,20 +1518,27 @@ static void P_BlockLinesBatchResolve(blocklinesbatch_t *batch)
 	batch->eager = true;
 }
 
-// [ZE]: Four lines' boxes against the walk's box at once: bit n of the result is set when the group's n-th line is not
-// wholly clear of bbox. A line is clear of bbox as P_BoxMissesBox says, so one that overlaps has every one of
-// bbox's right and top above, and left and bottom below, its own; the lanes past the end of a cell's list can't.
+// [ZE]: Reject only strictly separated buckets. An exact overlap requires
+// four strict inequalities, each of which implies a weak one after packing.
+// Each surviving lane sets bit 2*lane, matching the byte mask from SSE2.
 #if (defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)) && !defined(RR_BLOCKLINES_SCALAR)
 #include <emmintrin.h>
-// [ZE]: Broadcast the query bounds once per cell, before testing any four-line groups.
+// [ZE]: Broadcast the query bounds once per cell, before testing any eight-line groups.
 typedef struct { __m128i top, bottom, left, right; } linegroupbox_t;
 FUNCINLINE static ATTRINLINE linegroupbox_t P_LineGroupBoxInit(const fixed_t *bbox)
 {
+	// [ZE]: P_LineGroupCoord for all four bounds. Arithmetic shift takes the
+	// signed high half, then saturate the bottom bucket to reserve padding.
+	const __m128i high = _mm_srai_epi32(_mm_loadu_si128((const __m128i *)bbox), 16);
+	const __m128i whole = _mm_max_epi16(_mm_packs_epi32(high, high), _mm_set1_epi16(INT16_MIN + 1));
+	const __m128i pairs = _mm_unpacklo_epi16(whole, whole);
 	linegroupbox_t box;
-	box.top = _mm_set1_epi32(bbox[BOXTOP]);
-	box.bottom = _mm_set1_epi32(bbox[BOXBOTTOM]);
-	box.left = _mm_set1_epi32(bbox[BOXLEFT]);
-	box.right = _mm_set1_epi32(bbox[BOXRIGHT]);
+
+	// [ZE]: Each 32-bit lane now holds two copies of one bound.
+	box.top = _mm_shuffle_epi32(pairs, _MM_SHUFFLE(BOXTOP, BOXTOP, BOXTOP, BOXTOP));
+	box.bottom = _mm_shuffle_epi32(pairs, _MM_SHUFFLE(BOXBOTTOM, BOXBOTTOM, BOXBOTTOM, BOXBOTTOM));
+	box.left = _mm_shuffle_epi32(pairs, _MM_SHUFFLE(BOXLEFT, BOXLEFT, BOXLEFT, BOXLEFT));
+	box.right = _mm_shuffle_epi32(pairs, _MM_SHUFFLE(BOXRIGHT, BOXRIGHT, BOXRIGHT, BOXRIGHT));
 	return box;
 }
 
@@ -1542,45 +1549,53 @@ FUNCINLINE static ATTRINLINE unsigned P_LineGroupOverlap(const linegroup_t *grou
 	const __m128i bottom = _mm_loadu_si128((const __m128i *)group->box[BOXBOTTOM]);
 	const __m128i left = _mm_loadu_si128((const __m128i *)group->box[BOXLEFT]);
 	const __m128i right = _mm_loadu_si128((const __m128i *)group->box[BOXRIGHT]);
-	const __m128i overlap = _mm_and_si128(
-		_mm_and_si128(_mm_cmpgt_epi32(box->right, left), _mm_cmpgt_epi32(right, box->left)),
-		_mm_and_si128(_mm_cmpgt_epi32(box->top, bottom), _mm_cmpgt_epi32(top, box->bottom)));
+	// [ZE]: Each rejected lane sets both bytes. Keep one bit per candidate.
+	const __m128i miss = _mm_or_si128(
+		_mm_or_si128(_mm_cmpgt_epi16(left, box->right), _mm_cmpgt_epi16(box->left, right)),
+		_mm_or_si128(_mm_cmpgt_epi16(bottom, box->top), _mm_cmpgt_epi16(box->bottom, top)));
 
-	return (unsigned)_mm_movemask_ps(_mm_castsi128_ps(overlap));
+	return ~(unsigned)_mm_movemask_epi8(miss) & 0x5555u; // [ZE]: Bits 0, 2, ..., 14.
 }
 #else
 // [ZE]: Scalar targets keep the same four query bounds once per cell.
-typedef struct { fixed_t top, bottom, left, right; } linegroupbox_t;
+typedef struct { INT16 top, bottom, left, right; } linegroupbox_t;
 FUNCINLINE static ATTRINLINE linegroupbox_t P_LineGroupBoxInit(const fixed_t *bbox)
 {
-	linegroupbox_t box;
-	box.top = bbox[BOXTOP];
-	box.bottom = bbox[BOXBOTTOM];
-	box.left = bbox[BOXLEFT];
-	box.right = bbox[BOXRIGHT];
+	linegroupbox_t box; // [ZE]: Pack the query just like the line bounds.
+	box.top = P_LineGroupCoord(bbox[BOXTOP]);
+	box.bottom = P_LineGroupCoord(bbox[BOXBOTTOM]);
+	box.left = P_LineGroupCoord(bbox[BOXLEFT]);
+	box.right = P_LineGroupCoord(bbox[BOXRIGHT]);
 	return box;
 }
 
-// [ZE]: Use the same strict overlap test as the SIMD lanes.
+// [ZE]: Use the same conservative test as the SIMD lanes.
 FUNCINLINE static ATTRINLINE unsigned P_LineGroupOverlap(const linegroup_t *group, const linegroupbox_t *box)
 {
 	unsigned mask = 0;
 	INT32 lane;
 
-	for (lane = 0; lane < 4; lane++)
+	// [ZE]: Keep equal buckets for the full-precision test.
+	for (lane = 0; lane < 8; lane++)
 	{
-		if (box->right <= group->box[BOXLEFT][lane] || box->left >= group->box[BOXRIGHT][lane]
-			|| box->top <= group->box[BOXBOTTOM][lane] || box->bottom >= group->box[BOXTOP][lane])
+		if (box->right < group->box[BOXLEFT][lane] || box->left > group->box[BOXRIGHT][lane]
+			|| box->top < group->box[BOXBOTTOM][lane] || box->bottom > group->box[BOXTOP][lane])
 			continue;
 
-		mask |= 1u << lane;
+		mask |= 1u << (2 * lane); // [ZE]: Match the SSE2 byte mask.
 	}
 
 	return mask;
 }
 #endif
 
-// [ZE]: mask is nonzero and uses only lanes 0..3. Find its lowest set bit on every compiler.
+// [ZE]: Only unvisited lines whose exact bounds overlap may be stamped or called.
+FUNCINLINE static ATTRINLINE boolean P_SkipGroupLine(size_t index, const fixed_t *bbox)
+{
+	return linechecks[index].validcount == validcount || P_BoxMissesBox(bbox, linechecks[index].bbox);
+}
+
+// [ZE]: Find the first set bit of the nonzero byte mask.
 FUNCINLINE static ATTRINLINE unsigned P_FirstSetLane(unsigned mask)
 {
 #if defined(__GNUC__) || defined(__clang__)
@@ -1668,21 +1683,22 @@ boolean P_BlockLinesBatchCell(blocklinesbatch_t *batch, INT32 x, INT32 y, BlockI
 	const linegroup_t *group = &linegroups[cell->firstgroup];
 	const linegroupbox_t groupbox = P_LineGroupBoxInit(bbox);
 
-	for (i = 0; i < cellnumlines; i += 4, group++)
+	for (i = 0; i < cellnumlines; i += 8, group++) // [ZE]: Eight coarse boxes per group.
 	{
 		unsigned mask = P_LineGroupOverlap(group, &groupbox);
 
 		// [ZE]: Clear the lowest set bit after selecting it: exactly the old ascending lane order, without empty lanes.
 		while (mask)
 		{
-			const unsigned lane = P_FirstSetLane(mask);
+			const unsigned lane = P_FirstSetLane(mask) / 2; // [ZE]: One bit per pair of bytes.
 			const size_t pos = i + lane;
 			size_t index;
 			mask &= mask - 1;
 
 			// Only a line that overlaps the box is stamped or called here: the lines before it that don't are clear.
 			index = list[pos];
-			if (linechecks[index].validcount == validcount)
+			// [ZE]: Keep the equality test for the recorded PGO branch shape.
+			if (P_SkipGroupLine(index, bbox) == true)
 				continue;
 
 			linechecks[index].validcount = validcount;

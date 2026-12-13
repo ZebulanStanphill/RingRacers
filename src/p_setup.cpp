@@ -171,7 +171,7 @@ sightline_t *sightlines; // [ZE]: Packed non-GL segs of every subsector for P_Cr
 line_t *lines;
 linecheck_t *linechecks; // [ZE]: Level-local linedef iteration data.
 linecell_t *linecells; // [ZE]: Per-cell line bounds for blockmap walks, built by P_BuildLineCells.
-linegroup_t *linegroups; // [ZE]: The four-line groups the cells' entries are stored in.
+linegroup_t *linegroups; // [ZE]: The eight-line groups the cells' entries are stored in.
 sectorlinebox_t *sectorlineboxes; // [ZE]: Per-sector line bounds for P_SectorSlopeLineHeight, built by P_BuildSectorLineBoxes.
 side_t *sides;
 mapthing_t *mapthings;
@@ -4643,7 +4643,7 @@ static void P_BuildLineCells(void)
 
 		sizes[c] = static_cast<UINT32>(n);
 		if (!eager[c])
-			groups += (n + 3) / 4;
+			groups += n / 8 + (n % 8 != 0); // [ZE]: Round up without adding seven to n.
 	}
 
 	if (groups > UINT32_MAX)
@@ -4671,31 +4671,29 @@ static void P_BuildLineCells(void)
 
 		cell->firstgroup = static_cast<UINT32>(group);
 
-		for (size_t i = 0; i < static_cast<size_t>(cell->numlines); i += 4, group++)
+		// [ZE]: Pack eight entries, preserving the exact cell union and the original list order.
+		for (size_t i = 0; i < static_cast<size_t>(cell->numlines); i += 8, group++)
 		{
-			for (size_t lane = 0; lane < 4; lane++)
+			for (size_t lane = 0; lane < 8; lane++)
 			{
-				fixed_t *box = NULL;
-				fixed_t top = INT32_MIN, bottom = INT32_MAX, left = INT32_MAX, right = INT32_MIN; // overlaps nothing
-
-				if (i + lane < cell->numlines)
+				// [ZE]: The last group can have unused lanes. Even an inverted query
+				// misses their top edge because its bottom is at least INT16_MIN + 1.
+				if (i + lane >= cell->numlines)
 				{
-					box = linechecks[list[i + lane]].bbox;
-					top = box[BOXTOP];
-					bottom = box[BOXBOTTOM];
-					left = box[BOXLEFT];
-					right = box[BOXRIGHT];
-
-					cell->bbox[BOXTOP] = std::max(cell->bbox[BOXTOP], top);
-					cell->bbox[BOXBOTTOM] = std::min(cell->bbox[BOXBOTTOM], bottom);
-					cell->bbox[BOXLEFT] = std::min(cell->bbox[BOXLEFT], left);
-					cell->bbox[BOXRIGHT] = std::max(cell->bbox[BOXRIGHT], right);
+					builtgroups[group].box[BOXTOP][lane] = INT16_MIN; // [ZE]: Reserved for padding.
+					continue;
 				}
 
-				builtgroups[group].box[BOXTOP][lane] = top;
-				builtgroups[group].box[BOXBOTTOM][lane] = bottom;
-				builtgroups[group].box[BOXLEFT][lane] = left;
-				builtgroups[group].box[BOXRIGHT][lane] = right;
+				// [ZE]: Keep full precision for the cell and pack only the lane bounds.
+				const fixed_t *box = linechecks[list[i + lane]].bbox;
+				for (size_t side = 0; side < 4; side++)
+					builtgroups[group].box[side][lane] = P_LineGroupCoord(box[side]);
+
+				// [ZE]: As before, the union covers all real entries and no padding.
+				cell->bbox[BOXTOP] = std::max(cell->bbox[BOXTOP], box[BOXTOP]);
+				cell->bbox[BOXBOTTOM] = std::min(cell->bbox[BOXBOTTOM], box[BOXBOTTOM]);
+				cell->bbox[BOXLEFT] = std::min(cell->bbox[BOXLEFT], box[BOXLEFT]);
+				cell->bbox[BOXRIGHT] = std::max(cell->bbox[BOXRIGHT], box[BOXRIGHT]);
 			}
 		}
 	}

@@ -121,6 +121,16 @@ namespace StrictScalar
 #undef RR_BLOCKLINES_SCALAR
 }
 
+namespace NoRefine
+{
+@@WALKS_NO_REFINE@@
+}
+
+namespace LowHalf
+{
+@@WALKS_LOW_HALF@@
+}
+
 namespace StrictBox
 {
 @@WALKS_STRICT_BOX@@
@@ -191,8 +201,10 @@ struct Control
 	size_t caught = 0;
 };
 static std::vector<Control> controls = {
-	{WALK_IMPL(StrictSimd, Production), "SSE2 lane test that counts a touching edge as overlap"},
-	{WALK_IMPL(StrictScalar, Production), "scalar lane test that counts a touching edge as overlap"},
+	{WALK_IMPL(StrictSimd, Production), "SSE2 lane test that rejects equal buckets"},
+	{WALK_IMPL(StrictScalar, Production), "scalar lane test that rejects equal buckets"},
+	{WALK_IMPL(NoRefine, Production), "coarse matches admitted without the exact test"},
+	{WALK_IMPL(LowHalf, Production), "upper four lanes ignored"},
 	{WALK_IMPL(StrictBox, Production), "box test that counts a touching edge as overlap"},
 	{WALK_IMPL(UnguardedMover, Production), "skip test that ignores the mover"},
 	{WALK_IMPL(NoBoxGuard, Production), "batch that does not notice a changed box"},
@@ -638,7 +650,7 @@ static void TableCases()
 {
 	Scenario input;
 	input.query = MakeBox(0, 0, 10, 10);
-	// Cell 0: six entries, so two groups; the second group is two entries and two padding lanes. Line 3 is a
+	// Cell 0: six entries and two padding lanes. Line 3 is a
 	// diagonal's box that overlaps the query while no other line in the cell does; line 1 appears twice.
 	input.boxes[0] = MakeBox(-40, -40, 8, 8);
 	input.boxes[1] = MakeBox(60, 60, 8, 8);
@@ -708,11 +720,12 @@ static void TableCases()
 			assert(linecells[0].bbox[side] == expected[side]);
 		assert(linecells[0].numlines == 6 && !linecells[0].eager);
 		assert(linecells[2].numlines == 0 && !linecells[2].eager);
-		// The second group: the repeated line 1 and line 4, then two lanes no box overlaps.
-		const linegroup_t &tail = linegroups[linecells[0].firstgroup + 1];
-		assert(tail.box[BOXTOP][0] == input.boxes[1][BOXTOP] && tail.box[BOXTOP][1] == input.boxes[4][BOXTOP]);
-		for (int lane = 2; lane < 4; ++lane)
-			assert(tail.box[BOXRIGHT][lane] == INT32_MIN && tail.box[BOXLEFT][lane] == INT32_MAX);
+		const linegroup_t &tail = linegroups[linecells[0].firstgroup];
+		for (size_t lane = 0; lane < 6; ++lane)
+			for (size_t side = 0; side < 4; ++side)
+				assert(tail.box[side][lane] == P_LineGroupCoord(input.boxes[input.cells[0][lane]][side]));
+		for (int lane = 6; lane < 8; ++lane)
+			assert(tail.box[BOXTOP][lane] == INT16_MIN);
 		FreeZone();
 	}
 	std::puts("Cell table: unions, groups, padding, and skipped-cell stamps are as expected.");
@@ -949,6 +962,35 @@ static Box PickBox(bool allowInverted)
 	}
 	return b;
 }
+// The smallest possible query bottom must still reject padding. An exact
+// overlap within one bucket must survive, while a touching edge must not.
+static void PackedCases()
+{
+	static_assert(sizeof(linegroup_t) == 64);
+	assert(P_LineGroupCoord(INT32_MIN) == INT16_MIN + 1);
+	assert(P_LineGroupCoord(-1) == -1);
+	assert(P_LineGroupCoord(0) == 0);
+	assert(P_LineGroupCoord(INT32_MAX) == INT16_MAX);
+	for (const fixed_t edge : {INT32_MIN, INT32_MIN + 65536, -65536, 0, 65536, INT32_MAX - 32})
+	{
+		for (int length = 1; length <= 17; ++length)
+		{
+			Scenario input;
+			input.query = MakeBox(edge, edge, 8, 8);
+			for (int j = 0; j < length; ++j)
+			{
+				input.cells[0].push_back(j);
+				input.boxes[j] = MakeBox(edge + (j % 2 ? 8 : 7), edge, 4, 4);
+			}
+			const auto result = Compare(input, Callback::Check);
+			assert(result.calls.size() == static_cast<size_t>((length + 1) / 2));
+			for (size_t k = 0; k < result.calls.size(); ++k)
+				assert(result.calls[k].line == 2 * k);
+		}
+	}
+	std::puts("Packed groups matched for six coordinate ranges and every list length from 1 to 17.");
+}
+
 static void ExtremeScenes()
 {
 	for (size_t i = 0; i < 3000; ++i)
@@ -992,6 +1034,7 @@ int main()
 	TableCases();
 	BadBlockmaps();
 	RandomScenes();
+	PackedCases();
 	ExtremeScenes();
 	std::printf("%zu random scenes, %zu runs per iterator, %zu cell walks, "
 		"%zu aborts, %zu stops, %zu cleared-mover faults, %zu nested walks, %zu reference calls, %zu box calls, "

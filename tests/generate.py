@@ -1144,7 +1144,7 @@ def generate(engine, output):
     block_lines = {
         "TYPES": line_state.section(
             "typedef struct\n{\n\tfixed_t bbox[4];\n\tsize_t validcount;", "\nextern linecheck_t *linechecks;")
-            + line_state.section("typedef struct\n{\n\tfixed_t box[4][4];", "\nextern linecell_t *linecells;")
+            + line_state.section("static inline INT16 P_LineGroupCoord(", "\nextern linecell_t *linecells;")
             + Source(engine / "src/p_maputl.h").enum("BlockItReturn_t")
             + Source(engine / "src/p_maputl.h").section("#define BLOCKLINES_BATCHCELLS 16", "\nextern size_t P_BlockLinesDepth;"),
         "REFERENCE": (templates.parent / "fixtures/block-lines-baseline.c").read_text(encoding="utf-8"),
@@ -1154,10 +1154,13 @@ def generate(engine, output):
         "WALKS": walks,
         "WALKS_SCALAR": walks,
         # Each negative control changes one piece the argument for the walk relies on.
-        "WALKS_STRICT_SIMD": broken(walks, "_mm_cmpgt_epi32(box->right, left)",
-            "_mm_cmpgt_epi32(box->right, _mm_sub_epi32(left, _mm_set1_epi32(1)))"),
-        "WALKS_STRICT_SCALAR": broken(walks, "if (box->right <= group->box[BOXLEFT][lane]",
-            "if (box->right < group->box[BOXLEFT][lane]"),
+        "WALKS_STRICT_SIMD": broken(walks, "_mm_cmpgt_epi16(left, box->right)",
+            "_mm_or_si128(_mm_cmpgt_epi16(left, box->right), _mm_cmpeq_epi16(left, box->right))"),
+        "WALKS_STRICT_SCALAR": broken(walks, "if (box->right < group->box[BOXLEFT][lane]",
+            "if (box->right <= group->box[BOXLEFT][lane]"),
+        "WALKS_NO_REFINE": broken(walks, " || P_BoxMissesBox(bbox, linechecks[index].bbox)", " || !bbox"),
+        "WALKS_LOW_HALF": broken(walks, "unsigned mask = P_LineGroupOverlap(group, &groupbox);",
+            "unsigned mask = P_LineGroupOverlap(group, &groupbox) & 0xffu;"),
         "WALKS_STRICT_BOX": broken(walks, "return bbox[BOXRIGHT] <= linebox[BOXLEFT]", "return bbox[BOXRIGHT] < linebox[BOXLEFT]"),
         "WALKS_UNGUARDED_MOVER": broken(walks, "return bbox && (!mover || *mover) && P_BoxMissesBox", "return bbox && ((void)mover, true) && P_BoxMissesBox"),
         "WALKS_NO_BOX_GUARD": broken(broken(broken(broken(walks,
@@ -1169,8 +1172,8 @@ def generate(engine, output):
         "WALKS_NESTED_LAZY": broken(walks, "!linecells || P_BlockLinesDepth || !bbox", "!linecells || !bbox"),
         "WALKS_RESOLVE_SHORT": broken(walks, "n < batch->counts[i]; n++", "n < batch->counts[i] - 1; n++"),
         "WALKS_CURRENT_UNSTAMPED": broken(walks, "\t\t\tbatch->counts[slot] = (INT32)(pos + 1);\n", ""),
-        "BUILD_UNION_TOO_SMALL": broken(build, "cell->bbox[BOXRIGHT] = std::max(cell->bbox[BOXRIGHT], right);",
-            "cell->bbox[BOXRIGHT] = std::max(cell->bbox[BOXRIGHT], std::min(right, left));"),
+        "BUILD_UNION_TOO_SMALL": broken(build, "cell->bbox[BOXRIGHT] = std::max(cell->bbox[BOXRIGHT], box[BOXRIGHT]);",
+            "cell->bbox[BOXRIGHT] = std::max(cell->bbox[BOXRIGHT], box[BOXLEFT]);"),
         "BUILD_SWAPPED_LANES": broken(build, "box = linechecks[list[i + lane]].bbox;",
             "box = linechecks[list[((i + lane) ^ 1) < cell->numlines ? ((i + lane) ^ 1) : (i + lane)]].bbox;"),
     }
