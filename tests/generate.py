@@ -916,6 +916,10 @@ def generate(engine, output):
     generate_title(engine, output, templates, render, function_section)
     generate_render_plane_verts(engine, templates, output)
     generate_blended_texture(engine, templates, output)
+    render(templates / "debug_hud_screen.cpp.in", {
+        "PREFIX": function_section(Source(engine / "src/st_stuff.c"), "ST_drawDebugInfo",
+                                   "void ST_drawDebugInfo(void)", "\n\tif (cv_ticrate.value)"),
+    }, output / "debug_hud_screen.cpp")
     generate_lua_constants(engine, templates, output)
     generate_mobj_fields(engine, templates, output)
     generate_lua_key_cache(engine, templates, output)

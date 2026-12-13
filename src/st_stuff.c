@@ -482,7 +482,14 @@ void ST_drawDebugInfo(void)
 {
 	INT32 height = 192;
 
-	const UINT8 screen = min(r_splitscreen, cv_devmode_screen.value - 1);
+	// [ZE]: The loading screen can draw before this one-based setting
+	// is registered. Keep the index signed until both lookups are safe.
+	if (cv_devmode_screen.value <= 0)
+		return;
+
+	const INT32 screen = min(r_splitscreen, cv_devmode_screen.value - 1);
+	if ((UINT32)screen >= MAXSPLITSCREENPLAYERS || (UINT32)displayplayers[screen] >= MAXPLAYERS)
+		return;
 
 	// devmode_screen = 1..4
 	stplyr = &players[displayplayers[screen]];
