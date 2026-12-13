@@ -77,6 +77,15 @@ For one group, use a filter such as `ctest --test-dir build/regression -R '^onli
 
 Use the CTest filter under Running to select the cases below by name.
 
+- **Directory search.** `filesearch` compares statuses, returned names,
+  and the exact candidate sequence with the original search. It covers
+  priority and excluded folders, case, depth limits, duplicate names,
+  file and directory symlinks, broken links, and forced unknown types.
+  It counts metadata probes and checks that changing depth, skipping digest
+  verification, or dropping the directory from the result is detected.
+  Depth one is the smallest defined input. The original indexes its
+  directory stack at depth minus one before it starts reading entries.
+
 - **File digest cache.** `md5_cache` counts calls to the production hash
   routine on hits, misses, size-only and time-only changes, interrupted
   reads, and a change during hashing. It reloads an isolated cache, checks

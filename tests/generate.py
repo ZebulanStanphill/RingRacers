@@ -951,6 +951,8 @@ def generate_blended_texture(engine, templates, output):
 def generate(engine, output):
     output.mkdir(parents=True, exist_ok=True)
     templates = Path(__file__).parent / "templates"
+    walk = Source(engine / "src/filesrch.c").section("static const char *filesearch_exclude", "char exttable")
+    render(templates / "filesearch.c.in", {"WALK": walk}, output / "filesearch.c")
     generate_fixture(templates.parent / "fixtures", output)
     generate_title(engine, output, templates, render, function_section)
     generate_render_plane_verts(engine, templates, output)

@@ -8,6 +8,7 @@ Game logic results are unchanged. Optimizations do the same work in less time, p
 
 ## Platform and build
 
+- **Searching add-on folders** *(untested on Xbox)*. On every platform, the game uses file types from directory listings to skip redundant file information requests. It still follows symbolic links and checks entries whose type is unknown.
 - **Reusing add-on checksums** *(untested on Xbox)*. On every platform, loading an add-on can reuse the checksum from the server check. The game also saves checksums in `md5cache.dat` in the home folder (LocalState on Xbox) for later launches. Reuse assumes that changes to file contents change the size or modification time.
 - **Add-on hashing** *(untested on Xbox)*. On every platform, the game reads up to 256 KiB at a time when computing file checksums. It keeps the old 4 KiB buffer as a fallback if memory is tight.
 - **Director debugger** *(untested on Xbox)*. On every platform, the optional spectator camera debugger now shows the selected view. It previously showed the next view and could read past the last one when you selected view 4.

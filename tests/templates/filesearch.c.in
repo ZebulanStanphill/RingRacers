@@ -1,0 +1,28 @@
+#include <dirent.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include "filesrch.h"
+
+#define filesearch original_filesearch
+#define filesearch_exclude original_exclude
+#include "fixtures/filesearch-baseline.c"
+#undef filesearch_exclude
+#undef filesearch
+
+int search_stats, force_unknown, fallback_stats;
+
+static struct dirent *next_entry(DIR *dir)
+{
+	struct dirent *entry = readdir(dir);
+	if (entry && force_unknown)
+		entry->d_type = DT_UNKNOWN;
+	if (entry && (entry->d_type == DT_UNKNOWN || entry->d_type == DT_LNK)
+		&& strcmp(entry->d_name, ".") && strcmp(entry->d_name, ".."))
+		++fallback_stats;
+	return entry;
+}
+
+#define stat(path, data) (++search_stats, stat(path, data))
+#define readdir next_entry
+@@WALK@@

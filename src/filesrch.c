@@ -48,6 +48,7 @@
 
 #include <errno.h>
 #include <io.h>
+#include "addon_winpath.h" // [ZE]: Wide directory attributes on Windows.
 #include <tchar.h>
 
 #define SUFFIX	"*"
@@ -110,7 +111,7 @@ DIR *
 opendir (const CHAR *szPath)
 {
   DIR *nd;
-  DWORD rc;
+  WIN32_FILE_ATTRIBUTE_DATA attrs; /* [ZE]: Directory attributes from the wide API. */
   CHAR szFullPath[MAX_PATH];
 
   errno = 0;
@@ -128,14 +129,16 @@ opendir (const CHAR *szPath)
     }
 
   /* Attempt to determine if the given path really is a directory. */
-  rc = GetFileAttributesA(szPath);
-  if (rc == INVALID_FILE_ATTRIBUTES)
+  /* [ZE]: Use the wide API for directory probes, including in AppContainer. */
+  wchar_t wide[MAX_PATH];
+  if (!M_WidenAddonPath(szPath, wide, MAX_PATH)
+      || !GetFileAttributesExW(wide, GetFileExInfoStandard, &attrs))
     {
       /* call GetLastError for more error info */
       errno = ENOENT;
       return (DIR *) 0;
     }
-  if (!(rc & FILE_ATTRIBUTE_DIRECTORY))
+  if (!(attrs.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) /* [ZE]: Reject files. */
     {
       /* Error, entry exists but not a directory. */
       errno = ENOTDIR;
@@ -529,10 +532,26 @@ filestatus_t filesearch(char *filename, const char *startpath,
 		// okay, now we actually want searchpath to incorporate d_name
 		strcpy(&searchpath[searchpathindex[depthleft]], dent->d_name);
 
-		if (stat(searchpath,&fsstat) < 0) // do we want to follow symlinks? if not: change it to lstat
-			continue; // was the file (re)moved? can't stat it
+		// [ZE]: Use the enumerator's type instead of stat on every entry.
+		boolean directory;
+#if defined(_WIN32) && (defined(_MSC_VER) || defined(__MINGW32__))
+		// _findnext supplies the directory bit for junctions and directory links too.
+		directory = (dirhandle[depthleft]->dd_dta.attrib & _A_SUBDIR) != 0;
+#else
+#if defined(DT_DIR) && defined(DT_LNK) && defined(DT_UNKNOWN)
+		if (dent->d_type != DT_UNKNOWN && dent->d_type != DT_LNK)
+			directory = dent->d_type == DT_DIR;
+		else
+#endif
+		{
+			// Follow links as before. Some filesystems don't supply d_type.
+			if (stat(searchpath, &fsstat) < 0)
+				continue;
+			directory = S_ISDIR(fsstat.st_mode);
+		}
+#endif
 
-		if (S_ISDIR(fsstat.st_mode))
+		if (directory) // [ZE]: Same traversal for both sources of type information.
 		{
 			// I am a folder!
 
