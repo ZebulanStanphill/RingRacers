@@ -1,0 +1,53 @@
+#include <cassert>
+#include "doomdef.h"
+#include "command.h"
+#include "doomstat.h"
+
+static consvar_t cv_devmode_screen;
+int r_splitscreen;
+INT32 displayplayers[MAXSPLITSCREENPLAYERS];
+player_t players[MAXPLAYERS];
+static player_t *stplyr;
+static bool reached_ticrate;
+
+// In production, doomdef.h defines this macro for C translation units.
+#define min(x, y) (((x) < (y)) ? (x) : (y))
+@@PREFIX@@
+    (void)height;
+    reached_ticrate = true;
+}
+#undef min
+
+static void check(INT32 setting, int splitscreen, player_t *expected, bool continues = false)
+{
+    stplyr = &players[1];
+    reached_ticrate = false;
+    cv_devmode_screen.value = setting;
+    r_splitscreen = splitscreen;
+    ST_drawDebugInfo();
+    assert(stplyr == expected);
+    assert(reached_ticrate == continues);
+}
+
+int main()
+{
+    check(0, 0, &players[1]); // Before the one-based setting is registered.
+    check(-1, 0, &players[1]);
+    check(INT32_MIN, 0, &players[1]);
+    check(1, -1, &players[1]);
+    check(MAXSPLITSCREENPLAYERS + 1, MAXSPLITSCREENPLAYERS, &players[1]);
+
+    displayplayers[0] = -1;
+    check(1, 0, &players[1]);
+    displayplayers[0] = MAXPLAYERS;
+    check(1, 0, &players[1]);
+
+    static mobj_t object;
+    displayplayers[0] = 2;
+    players[2].mo = &object;
+    displayplayers[1] = MAXPLAYERS - 1;
+    check(1, 1, &players[2], true);
+    check(2, 1, &players[MAXPLAYERS - 1]); // Selected player has no object.
+    players[MAXPLAYERS - 1].mo = &object;
+    check(MAXSPLITSCREENPLAYERS, 1, &players[MAXPLAYERS - 1], true);
+}

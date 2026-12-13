@@ -77,6 +77,12 @@ For one group, use a filter such as `ctest --test-dir build/regression -R '^onli
 
 Use the CTest filter under Running to select the cases below by name.
 
+- **Debug HUD screen selection.** `debug_hud_screen` runs the production
+  `ST_drawDebugInfo` prefix up to the tic-rate check. It checks that the initial
+  value of zero, negative settings, and invalid screen or player indices leave
+  `stplyr` intact. Valid settings check split-screen clamping, player
+  selection, and the early return for a player without a map object.
+
 - **Lua integer constants.** `lua_constants` compares the production index and
   terminal enum lookup with the earlier linear scan, using every entry in the
   engine's constant table. It checks case-sensitive keys, embedded NUL bytes,
