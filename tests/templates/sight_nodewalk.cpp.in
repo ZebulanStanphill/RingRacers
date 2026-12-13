@@ -56,7 +56,7 @@ static boolean P_CrossSubsector(size_t num, register los_t *los, register los_fu
 	return visited.size() != failAt;
 }
 
-#ifndef _UWP // _UWP builds have FixedMul inline in m_fixed.h
+#ifdef __USE_C_FIXEDMUL__ // FixedMul is inline in m_fixed.h on every non-ASM build
 @@FIXED_MUL@@
 #endif
 @@POINT_ON_SIDE@@

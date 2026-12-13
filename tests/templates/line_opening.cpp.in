@@ -76,7 +76,7 @@ void P_ClosestPointOnLine(fixed_t x, fixed_t y, const line_t *line, vertex_t *re
 	result->y = y / 2 + line->v1->y / 4 + line->dy / 8;
 }
 
-#ifndef _UWP // _UWP builds have FixedMul inline in m_fixed.h
+#ifdef __USE_C_FIXEDMUL__ // FixedMul is inline in m_fixed.h on every non-ASM build
 @@FIXED_MUL@@
 #endif
 

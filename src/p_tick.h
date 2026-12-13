@@ -16,8 +16,8 @@
 #define __P_TICK__
 
 #include "doomdef.h"
-// [UWP]: The inline reference updates below need the mobj definition.
-#if defined(_UWP) && !defined(PARANOIA)
+// [ZE]: The inline reference updates below need the mobj definition on every non-PARANOIA build.
+#ifndef PARANOIA
 #include "p_mobj.h"
 #endif
 
@@ -54,8 +54,8 @@ mobj_t *P_SetTarget2(mobj_t **mo, mobj_t *target
 
 #ifdef PARANOIA
 #define P_SetTarget(...) P_SetTarget2(__VA_ARGS__, __FILE__, __LINE__)
-// [UWP]: Release builds inline the reference updates, keeping their order around collision callbacks.
-#elif defined(_UWP)
+// [ZE]: Non-PARANOIA builds inline the reference updates on every platform, keeping their order around collision callbacks.
+#else
 // Preserve both reference updates around callbacks, without an out-of-line call.
 FUNCINLINE static ATTRINLINE mobj_t *P_SetTargetInline(mobj_t **mop, mobj_t *targ)
 {
@@ -67,8 +67,6 @@ FUNCINLINE static ATTRINLINE mobj_t *P_SetTargetInline(mobj_t **mop, mobj_t *tar
 	return targ;
 }
 #define P_SetTarget P_SetTargetInline
-#else
-#define P_SetTarget P_SetTarget2
 #endif
 
 // Negate the value for tics

@@ -569,17 +569,12 @@ struct precipmobj_t
 };
 
 // It's extremely important that all mobj_t*-reading code have access to this.
-// [UWP]: Inline the check for a removed mobj, to avoid a function call at every place that tests it.
-#ifdef _UWP
+// [ZE]: Inline the check for a removed mobj on every platform, to avoid a function call at every place that tests it.
 void P_MobjThinker(mobj_t *mobj);
 FUNCINLINE static ATTRINLINE boolean P_MobjWasRemoved(const mobj_t *mobj)
 {
 	return !(mobj && mobj->thinker.function.acp1 == (actionf_p1)P_MobjThinker);
 }
-#else
-boolean P_MobjWasRemoved(const mobj_t *th);
-// [UWP]: End of the inlined check; other builds call the function.
-#endif
 
 struct actioncache_t
 {

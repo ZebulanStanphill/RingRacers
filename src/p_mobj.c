@@ -12571,16 +12571,15 @@ void P_RemoveMobj(mobj_t *mobj)
 
 // This does not need to be added to Lua.
 // To test it in Lua, check mobj.valid
-// [UWP]: Use the inline removal check on Xbox to avoid a call at each test.
-#ifndef _UWP
+// [ZE]: P_MobjWasRemoved is now inlined in p_mobj.h on every platform.
+#if 0
 boolean P_MobjWasRemoved(const mobj_t *mobj)
 {
 	if (mobj && mobj->thinker.function.acp1 == (actionf_p1)P_MobjThinker)
 		return false;
 	return true;
 }
-// [UWP]: End the out-of-line removal check omitted from Xbox builds.
-#endif
+#endif // [ZE]: End out-of-line P_MobjWasRemoved.
 
 void P_FreePrecipMobj(precipmobj_t *mobj)
 {
