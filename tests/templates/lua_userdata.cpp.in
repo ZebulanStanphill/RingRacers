@@ -117,6 +117,12 @@ static int CheckType(lua_State *L)
 	int count = lua_gettop(L);
 	int idx = s.relative ? -1 : 2;
 	void *argument = lua_touserdata(L, idx);
+	const void *metatable = nullptr;
+	if (lua_getmetatable(L, idx))
+	{
+		metatable = lua_topointer(L, -1);
+		lua_pop(L, 1);
+	}
 
 	char buffer[sizeof name];
 	const char *requested = name;
@@ -147,7 +153,7 @@ static int CheckType(lua_State *L)
 	context.same_stack = lua_gettop(L) == count && lua_tointeger(L, 1) == 719
 		&& lua_touserdata(L, idx) == argument;
 	context.same_scratch = ttistable(L->top) && ttistable(L->top + 1)
-		&& hvalue(L->top) == hvalue(L->top + 1);
+		&& hvalue(L->top) == metatable && hvalue(L->top + 1) == metatable;
 	return 0;
 }
 

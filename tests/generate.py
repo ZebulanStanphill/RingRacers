@@ -197,7 +197,7 @@ def generate_lua_key_cache(engine, templates, output):
         # Keep a closed state's entries.
         "no_close_clear": ("LSTATE", "  luaS_clearcache(g);  /* [ZE]: luaC_freeall", "  /* [ZE]:"),
         # Let one state use another's entry.
-        "no_owner": ("LSTRING", "if (e->g == g) {", "if (e->g != NULL) {"),
+        "no_owner": ("LSTRING", "if (e->g == g) {", "(void)g; if (e->g != NULL) {"),
         # Trust the address without comparing the bytes.
         "no_content": ("LSTRING", "if (*a == *b && (size_t)(a - getstr(e->ts)) == e->ts->tsv.len)", "if (1)"),
         # Bypass the cache: the test must see it used.
