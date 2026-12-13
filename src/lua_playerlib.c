@@ -179,6 +179,21 @@ static int player_get(lua_State *L)
 		lua_pushstring(L, player_names[plr-players]);
 	else if (fastcmp(field,"mo"))
 		LUA_PushUserdata(L, plr->mo, META_MOBJ);
+	// [ZE]: Check common collision-hook fields early, after mo. Keep the same getters.
+	else if (fastcmp(field,"pflags"))
+		lua_pushinteger(L, plr->pflags);
+	else if (fastcmp(field,"tumblebounces"))
+		lua_pushinteger(L, plr->tumbleBounces);
+	else if (fastcmp(field,"spinouttimer"))
+		lua_pushinteger(L, plr->spinouttimer);
+	else if (fastcmp(field,"markedfordeath"))
+		lua_pushboolean(L, plr->markedfordeath);
+	else if (fastcmp(field,"spectator"))
+		lua_pushboolean(L, plr->spectator);
+	else if (fastcmp(field,"justbumped"))
+		lua_pushinteger(L, plr->justbumped);
+	else if (fastcmp(field,"hyudorotimer"))
+		lua_pushinteger(L, plr->hyudorotimer);
 	else if (fastcmp(field,"cmd"))
 		LUA_PushUserdata(L, &plr->cmd, META_TICCMD);
 	else if (fastcmp(field,"oldcmd"))
@@ -243,8 +258,7 @@ static int player_get(lua_State *L)
 		lua_pushinteger(L, plr->bigwaypointgap);
 	else if (fastcmp(field,"flashing"))
 		lua_pushinteger(L, plr->flashing);
-	else if (fastcmp(field,"spinouttimer"))
-		lua_pushinteger(L, plr->spinouttimer);
+	// [ZE]: Moved spinouttimer up with the other frequent player reads.
 	else if (fastcmp(field,"spinouttype"))
 		lua_pushinteger(L, plr->spinouttype);
 	else if (fastcmp(field,"instashield"))
@@ -253,14 +267,12 @@ static int player_get(lua_State *L)
 		lua_pushinteger(L, plr->nullHitlag);
 	else if (fastcmp(field,"wipeoutslow"))
 		lua_pushinteger(L, plr->wipeoutslow);
-	else if (fastcmp(field,"justbumped"))
-		lua_pushinteger(L, plr->justbumped);
+	// [ZE]: Moved justbumped up with the other frequent player reads.
 	else if (fastcmp(field,"noebrakemagnet"))
 		lua_pushinteger(L, plr->noEbrakeMagnet);
 	else if (fastcmp(field,"wallspikedampen"))
 		lua_pushinteger(L, plr->wallSpikeDampen);
-	else if (fastcmp(field,"tumblebounces"))
-		lua_pushinteger(L, plr->tumbleBounces);
+	// [ZE]: Moved tumblebounces up with the other frequent player reads.
 	else if (fastcmp(field,"tumbleheight"))
 		lua_pushinteger(L, plr->tumbleHeight);
 	else if (fastcmp(field,"stunned"))
@@ -277,8 +289,7 @@ static int player_get(lua_State *L)
 		lua_pushboolean(L, plr->analoginput);
 	else if (fastcmp(field,"transfer"))
 		lua_pushfixed(L, plr->transfer);
-	else if (fastcmp(field,"markedfordeath"))
-		lua_pushboolean(L, plr->markedfordeath);
+	// [ZE]: Moved markedfordeath up with the other frequent player reads.
 	else if (fastcmp(field,"mfdfinish"))
 		lua_pushboolean(L, plr->mfdfinish);
 	else if (fastcmp(field,"incontrol"))
@@ -539,8 +550,7 @@ static int player_get(lua_State *L)
 		lua_pushinteger(L, plr->ballhogtap);
 	else if (fastcmp(field,"ballhogreticule"))
 		LUA_PushUserdata(L, plr->ballhogreticule, META_MOBJ);
-	else if (fastcmp(field,"hyudorotimer"))
-		lua_pushinteger(L, plr->hyudorotimer);
+	// [ZE]: Moved hyudorotimer up with the other frequent player reads.
 	else if (fastcmp(field,"stealingtimer"))
 		lua_pushinteger(L, plr->stealingtimer);
 	else if (fastcmp(field,"hoverhyudoro"))
@@ -619,8 +629,7 @@ static int player_get(lua_State *L)
 		lua_pushinteger(L, plr->spheres);
 	else if (fastcmp(field,"spheredigestion"))
 		lua_pushinteger(L, plr->spheredigestion);
-	else if (fastcmp(field,"pflags"))
-		lua_pushinteger(L, plr->pflags);
+	// [ZE]: Moved pflags up with the other frequent player reads.
 	else if (fastcmp(field,"pflags2"))
 		lua_pushinteger(L, plr->pflags2);
 	else if (fastcmp(field,"panim"))
@@ -805,8 +814,7 @@ static int player_get(lua_State *L)
 	else if (fastcmp(field,"awayviewtics")) // FIXME: struct
 		lua_pushinteger(L, plr->awayview.tics);
 
-	else if (fastcmp(field,"spectator"))
-		lua_pushboolean(L, plr->spectator);
+	// [ZE]: Moved spectator up with the other frequent player reads.
 	else if (fastcmp(field,"spectatewait"))
 		lua_pushinteger(L, plr->spectatewait);
 	else if (fastcmp(field,"bot"))

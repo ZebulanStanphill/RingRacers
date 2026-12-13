@@ -90,6 +90,7 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     "${RR_SOURCE_DIR}/src/r_patch.cpp"
     "${RR_SOURCE_DIR}/src/r_picformats.c"
     "${RR_SOURCE_DIR}/src/p_mobj.c"
+    "${RR_SOURCE_DIR}/src/lua_playerlib.c" fixtures/player-reads.inc
     "${RR_SOURCE_DIR}/src/p_user.c"
     "${RR_SOURCE_DIR}/src/k_kart.c"
     "${RR_SOURCE_DIR}/src/p_tick.c"
@@ -333,6 +334,8 @@ regression(wall_light_slices wall_light _UWP HWRENDER)
 regression(translucent_wall_light translucent_wall_light _UWP HWRENDER)
 regression(video_fullscreen video_fullscreen HAVE_SDL)
 regression(video_fullscreen_uwp video_fullscreen HAVE_SDL _UWP)
+regression(player_reads player_reads)
+regression(player_reads_hw player_reads HWRENDER)
 regression(first_person_angle first_person_angle)
 foreach(control EXTRA_HOOK KICKSTART_HOOK FORCE_ANGLE)
     regression(first_person_angle_${control} first_person_angle ${control})

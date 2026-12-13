@@ -1,0 +1,60 @@
+#include <cassert>
+#include <cstdint>
+#include <cstring>
+#include <random>
+#include <string>
+#include <string_view>
+
+#include "doomtype.h"
+#include "fastcmp.h"
+
+// Observe both the Lua API and the exact expression it would evaluate.
+// This isolates name selection from player state, Lua, and garbage collection.
+#define lua_pushinteger(...) return "integer:" #__VA_ARGS__
+#define lua_pushboolean(...) return "boolean:" #__VA_ARGS__
+#define lua_pushfixed(...) return "fixed:" #__VA_ARGS__
+#define lua_pushstring(...) return "string:" #__VA_ARGS__
+#define lua_pushangle(...) return "angle:" #__VA_ARGS__
+#define LUA_PushUserdata(...) return "userdata:" #__VA_ARGS__
+
+static std::string_view Original(const char *field)
+{
+@@ORIGINAL@@
+	return "extvar";
+}
+
+static std::string_view Current(const char *field)
+{
+@@CURRENT@@
+	return "extvar";
+}
+
+static std::string_view WrongFlags(const char *field)
+{
+@@CONTROL@@
+	return "extvar";
+}
+
+int main()
+{
+	const char *names[] = {
+@@FIELDS@@
+	};
+	assert(WrongFlags("pflags") != Original("pflags"));
+	auto check = [](const char *name) { assert(Current(name) == Original(name)); };
+	for (const auto *name : names)
+	{
+		check(name);
+		check((std::string(name) + "_").c_str());
+	}
+	for (const auto *name : {"", "pflags\0suffix", "PFLAGS", "mo", "leveltime", "custom"})
+		check(name);
+	std::mt19937 random(731);
+	for (int i = 0; i < 10000; ++i)
+	{
+		std::string key(random() % 40, '\0');
+		for (char &byte : key)
+			byte = static_cast<char>(random() & 255u);
+		check(key.c_str());
+	}
+}

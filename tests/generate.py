@@ -1653,6 +1653,26 @@ def generate(engine, output):
             "\t\t// Get correct light level!", "\n\t\tif (lightnum < 0)"),
     }, output / "translucent_wall_light.cpp")
     user = Source(engine / "src/p_user.c")
+    # Reinsert the seven original tests at their old positions in the shared chain.
+    player = Source(engine / "src/lua_playerlib.c").function("player_get")
+    dispatch = player[player.index('if (fastcmp(field,"valid"))\n'):player.index("\n\telse {")]
+    old = dispatch[:dispatch.index("// [ZE]: Check common collision")] + dispatch[dispatch.index('else if (fastcmp(field,"cmd"))'):]
+    frozen = (templates.parent / "fixtures/player-reads.inc").read_text(encoding="utf-8")
+    for name, branch in re.findall(r'else if \(fastcmp\(field,"(\w+)"\)\)\n\t\t([^\n]+)', frozen):
+        marker = f"// [ZE]: Moved {name} up with the other frequent player reads."
+        if old.count(marker) != 1:
+            raise ValueError("Missing original player read position for " + name)
+        old = old.replace(marker, f'else if (fastcmp(field,"{name}"))\n\t\t{branch}')
+    fields = re.findall(r'fastcmp\(field,\s*"(\w+)"\)', old)
+    if len(fields) != len(set(fields)) or len(fields) != old.count("fastcmp("):
+        raise ValueError("Recheck the player field names for aliases or duplicates")
+    render(templates / "player_reads.cpp.in", {
+        "FIELDS": ", ".join(map(json.dumps, fields)),
+        "ORIGINAL": old,
+        "CURRENT": dispatch,
+        "CONTROL": dispatch.replace("lua_pushinteger(L, plr->pflags);", "lua_pushinteger(L, plr->pflags2);"),
+    }, output / "player_reads.cpp")
+
     render(templates / "first_person_angle.cpp.in", {
         "HELPER": user.section("static boolean firstpersonsteered[MAXPLAYERS];", "// First person looks out"),
         "SPAWN": function_section(Source(engine / "src/p_mobj.c"), "P_SpawnPlayer",
