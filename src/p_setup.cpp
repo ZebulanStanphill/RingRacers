@@ -7889,10 +7889,8 @@ static boolean P_LoadMapFromFile(void)
 	}
 
 	P_LoadMapBSP(curmapvirt);
-// [UWP]: Clear cached point lookups once the new partition tree is loaded.
-#ifdef _UWP
+	// [ZE]: Clear cached point lookups once the new partition tree is loaded.
 	R_ClearPointInSubsectorCache();
-#endif
 	P_LoadMapLUT(curmapvirt);
 
 	P_LinkMapData();
@@ -8774,10 +8772,8 @@ void P_LoadLevelMusic(void)
 
 void P_FreeLevelState(void)
 {
-// [UWP]: Clear cached point lookups before freeing the level they refer to.
-#ifdef _UWP
+	// [ZE]: Clear cached point lookups before freeing the level they refer to.
 	R_ClearPointInSubsectorCache();
-#endif
 
 	if (numsectors)
 	{

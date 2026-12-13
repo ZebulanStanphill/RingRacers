@@ -1258,8 +1258,7 @@ void R_Init(void)
 	framecount = 0;
 }
 
-#ifdef _UWP
-// [UWP]: The subsectors of points looked up recently. Which subsector a point is in depends only on the point and the
+// [ZE]: The subsectors of points looked up recently. Which subsector a point is in depends only on the point and the
 // level's BSP, and moving one mobj looks up the same few points several times (P_CheckPosition, P_SetThingPosition,
 // P_GetThingStepUp, P_MobjFloorZ), while walking the BSP from its root every time was 10% of game logic on Xbox.
 // Cleared whenever a level's BSP is loaded or freed. Only the main thread looks up points.
@@ -1276,34 +1275,38 @@ constexpr UINT32 POINTINSUBSECTOR_CACHE_BITS = 11;
 
 static PointInSubsectorCacheEntry g_pointinsubsector_cache[1u << POINTINSUBSECTOR_CACHE_BITS][2];
 
+#ifdef _UWP
+// [UWP]: Perf-log hit/lookup counters for the subsector cache.
 UINT32 r_uwppointlookups, r_uwppointhits;
+#endif
 
 void R_ClearPointInSubsectorCache(void)
 {
 	memset(g_pointinsubsector_cache, 0, sizeof g_pointinsubsector_cache);
 }
-#endif
 
 //
 // R_PointInSubsector
 //
 subsector_t *R_PointInSubsector(fixed_t x, fixed_t y)
 {
-// [UWP]: Look the point up in the cache before walking the BSP.
-#ifdef _UWP
+	// [ZE]: Look the point up in the cache before walking the BSP.
 	PointInSubsectorCacheEntry *set =
 		g_pointinsubsector_cache[(((UINT32)x * 0x9E3779B1u) ^ ((UINT32)y * 0x85EBCA77u)) >> (32 - POINTINSUBSECTOR_CACHE_BITS)];
 
-	r_uwppointlookups++;
+#ifdef _UWP
+	r_uwppointlookups++; // [UWP]: Count subsector lookups for the perf log.
+#endif
 	for (int way = 0; way < 2; way++)
 	{
 		if (set[way].subsector && set[way].x == x && set[way].y == y)
 		{
-			r_uwppointhits++;
+#ifdef _UWP
+			r_uwppointhits++; // [UWP]: Count subsector cache hits for the perf log.
+#endif
 			return set[way].subsector;
 		}
 	}
-#endif
 
 	size_t nodenum = numnodes-1;
 
@@ -1313,17 +1316,12 @@ subsector_t *R_PointInSubsector(fixed_t x, fixed_t y)
 	while (!(nodenum & NF_SUBSECTOR))
 		nodenum = nodewalk[nodenum].children[R_PointOnSideOf(x, y, nodewalk+nodenum)]; // [ZE]: nodewalk, see above.
 
-// [UWP]: Store the new lookup in the cache, newest first.
-#ifdef _UWP
+	// [ZE]: Store the new lookup in the cache, newest first.
 	set[1] = set[0];
 	set[0].x = x;
 	set[0].y = y;
 	set[0].subsector = &subsectors[nodenum & ~NF_SUBSECTOR];
 	return set[0].subsector;
-#else
-	return &subsectors[nodenum & ~NF_SUBSECTOR];
-// [UWP]: End of the cached lookup.
-#endif
 }
 
 //

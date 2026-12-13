@@ -105,9 +105,7 @@ static size_t Mismatches(size_t points)
 	{
 		const node_t &near = nodeStore[roll((uint32_t)nodeStore.size())];
 		fixed_t x = RandPoint(near), y = RandPoint(near);
-#ifdef _UWP
 		R_ClearPointInSubsectorCache(); // test the walk, not the cache
-#endif
 		if (R_PointInSubsector(x, y) != UpstreamPointInSubsector(x, y))
 			bad++;
 	}
@@ -164,9 +162,7 @@ int main()
 		for (int x : {INT32_MIN, -FRACUNIT, -1, 0, 1, FRACUNIT, 5 * FRACUNIT, INT32_MAX})
 			for (int y : {INT32_MIN, -FRACUNIT, -1, 0, 1, FRACUNIT, 5 * FRACUNIT, INT32_MAX})
 			{
-#ifdef _UWP
 				R_ClearPointInSubsectorCache();
-#endif
 				assert(R_PointInSubsector(x, y) == UpstreamPointInSubsector(x, y));
 			}
 	}

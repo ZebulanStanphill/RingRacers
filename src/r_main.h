@@ -89,10 +89,10 @@ fixed_t R_ScaleFromGlobalAngle(angle_t visangle);
 subsector_t *R_PointInSubsector(fixed_t x, fixed_t y);
 subsector_t *R_PointInSubsectorOrNull(fixed_t x, fixed_t y);
 
-#ifdef _UWP
-// [UWP]: Forgets the subsectors R_PointInSubsector remembers, for when the level's BSP is loaded or freed
+// [ZE]: Forgets the subsectors R_PointInSubsector remembers, for when the level's BSP is loaded or freed
 void R_ClearPointInSubsectorCache(void);
 
+#ifdef _UWP
 // [UWP]: Calls to R_PointInSubsector, and how many it answered from what it remembered, for the perf log
 extern UINT32 r_uwppointlookups, r_uwppointhits;
 #endif

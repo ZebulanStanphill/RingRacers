@@ -2582,7 +2582,7 @@ def generate(engine, output):
     render(templates / "point_subsector.cpp.in", {
         "POINT_ON_SIDE": renderer.function("R_PointOnSideOf") + renderer.function("R_PointOnSide"),
         "BUILD": Source(engine / "src/p_setup.cpp").function("P_BuildNodeWalk"),
-        "CACHE": renderer.section("#ifdef _UWP\n// [UWP]: The subsectors of points looked up recently",
+        "CACHE": renderer.section("// [ZE]: The subsectors of points looked up recently",
             "//\n// R_PointInSubsectorOrNull"),
     }, output / "point_subsector.cpp")
 
@@ -2595,7 +2595,7 @@ def generate(engine, output):
     render(templates / "node_walk.cpp.in", {
         "FIXED_MUL": Source(engine / "src/m_fixed.c").function("FixedMul"),
         "POINT_ON_SIDE": renderer.function("R_PointOnSideOf"),
-        "WALK": renderer.section("#ifdef _UWP\n// [UWP]: The subsectors of points looked up recently",
+        "WALK": renderer.section("// [ZE]: The subsectors of points looked up recently",
             "//\n// R_PointInSubsectorOrNull"),
         "BUILD": build,
         "BUILD_SWAPPED_CHILDREN": build.replace("P_BuildNodeWalk", "P_BuildNodeWalkSwappedChildren")
