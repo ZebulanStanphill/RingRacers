@@ -182,7 +182,7 @@ def generate_mobj_fields(engine, templates, output):
         raise ValueError("LUA_MobjLib must initialize the field index before registering metatables")
 
     parts = {
-        "TABLE": mobj.section("static const char *const mobj_opt[]", "#define MOBJ_FIELD_SLOTS"),
+        "TABLE": mobj.section("enum mobj_e {", "#define MOBJ_FIELD_SLOTS"),
         "INDEX": mobj.section("#define MOBJ_FIELD_SLOTS", "#define UNIMPLEMENTED").replace("_Static_assert", "static_assert"),
         "BASELINE": (templates.parent / "fixtures/mobj-fields-baseline.c").read_text(encoding="utf-8"),
         "INSTALL": install,
@@ -190,6 +190,8 @@ def generate_mobj_fields(engine, templates, output):
     template = templates / "mobj_fields.cpp.in"
     render(template, parts, output / "mobj_fields.cpp")
     mutations = {
+        "initial_only": ("INDEX", "if (fastcmp(name, mobj_opt[mobj_height]))", "if (true)"),
+        "wrong_momentum": ("INDEX", "return mobj_momz;", "return mobj_momy;"),
         "first_bucket": ("INDEX", "if (fastcmp(mobj_opt[index], name))", "if (true)"),
         "wrong_index": ("INDEX", "return index;", "return index + 1;"),
         "wrong_default": ("INDEX", "def ? luaL_optstring(L, 2, def) : luaL_checkstring(L, 2)",

@@ -248,6 +248,20 @@ static void IndexMobjFields(void)
 static int MobjField(lua_State *L, const char *def)
 {
 	const char *name = def ? luaL_optstring(L, 2, def) : luaL_checkstring(L, 2);
+	// [ZE]: Try frequent reads against the existing immutable names.
+	// A different name, even with the same initial, uses the full index.
+	if (!def)
+	{
+		switch (*name)
+		{
+			case 'z': if (fastcmp(name, mobj_opt[mobj_z])) return mobj_z; break;
+			case 'm': if (fastcmp(name, mobj_opt[mobj_momz])) return mobj_momz; break;
+			case 'h': if (fastcmp(name, mobj_opt[mobj_height])) return mobj_height; break;
+			case 'v': if (fastcmp(name, mobj_opt[mobj_valid])) return mobj_valid; break;
+			case 's': if (fastcmp(name, mobj_opt[mobj_skin])) return mobj_skin; break;
+			case 't': if (fastcmp(name, mobj_opt[mobj_type])) return mobj_type; break;
+		}
+	}
 	UINT32 slot = MobjFieldBucket(name);
 	while (mobj_fields[slot])
 	{

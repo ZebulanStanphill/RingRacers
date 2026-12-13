@@ -116,10 +116,11 @@ Use the CTest filter under Running to select the cases below by name.
   booleans, and tables. The production library initializer must make all
   names available before registering a metatable, including on repeated
   installations. Generation also checks the getter and setter call sites
-  and their original defaults. Five negative controls break collision
-  comparison, returned indices, defaults, argument selection, and
-  initialization. The test covers field-name resolution. The getter and setter
-  operations on game objects and custom variables are outside its scope.
+  and their original defaults. Seven negative controls break full-name
+  checks and the momentum index on common reads, collision comparison,
+  returned indices, defaults, argument selection, and initialization. The test
+  covers field-name resolution. Operations on game objects and custom
+  variables are outside its scope.
 
 - **Waypoint pathfinding.** `pathfind` compares the production A* search with
   the frozen copy in `fixtures/pathfind-baseline.c`. Both use the production
