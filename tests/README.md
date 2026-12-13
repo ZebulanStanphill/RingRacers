@@ -769,6 +769,13 @@ Use the CTest filter under Running to select the cases below by name.
   than by the engine's `P_GetLightZAt`; every submitted piece must have height; draw stubs check opaque/queued/fog
   dispatch, texture IDs, colormaps, and alpha. These tests verify submitted
   geometry, not Xbox visuals or performance.
+- **Lua player extra variables.** `player_extra` and `player_extra_hw` compare
+  the original name scan with the extracted read and write cache probes,
+  fills, and jumps. They check every field, read-only names, cache collisions,
+  31- and 32-byte keys, embedded NULs, and random byte strings. A control
+  accepts an unrelated name in the same slot. The comparison ends at the
+  choice between a built-in field and the Lua extra-variable table.
+
 - **Lua player reads.** `player_reads` and `player_reads_hw` compare the
   getter selected by each name with the original order, with and without
   hardware renderer fields. They extract the player lookup chain, restore the

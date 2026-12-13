@@ -1,0 +1,110 @@
+#include <cassert>
+#include <cstring>
+#include <random>
+#include <string>
+#include "doomtype.h"
+#include "fastcmp.h"
+
+@@HELPER@@
+
+// Each built-in dispatch tests distinct literals. Observe only whether the
+// chain reaches the extra-variable path. The Lua operations stay in place.
+static const char *const reads[] = {
+@@READS@@
+	nullptr
+};
+static const char *const writes[] = {
+@@WRITES@@
+	nullptr
+};
+
+static bool Original(const char *const *names, const char *field)
+{
+	for (; *names; ++names)
+		if (fastcmp(field, *names))
+			return false;
+	return true;
+}
+
+static int scans;
+static bool Read(const char *field)
+{
+@@GET_PROBE@@
+	++scans;
+	if (!Original(reads, field))
+		return false;
+@@GET_FILL@@
+	return true;
+}
+
+static bool Write(const char *field)
+{
+@@SET_PROBE@@
+	++scans;
+	if (!Original(writes, field))
+		return false;
+@@SET_FILL@@
+	return true;
+}
+
+static bool WrongHit(const char *field)
+{
+@@CONTROL@@
+	if (!Original(reads, field))
+		return false;
+@@GET_FILL@@
+	return true;
+}
+
+static void Check(const char *field)
+{
+	for (int i = 0; i < 2; ++i)
+	{
+		assert(Write(field) == Original(writes, field));
+		assert(Read(field) == Original(reads, field));
+	}
+}
+
+int main()
+{
+	// Writing "name" reaches Lua's extra table. Reading it never does.
+	assert(Write("name") && !Read("name"));
+	player_extra_cache_t cache = {};
+	for (const auto &key : {std::string(), std::string(31, 'a'), std::string(32, 'a'),
+		std::string(1024, 'a'), std::string("name\0suffix", 11), std::string("pflags\0suffix", 13)})
+	{
+		const int before = scans;
+		Check(key.c_str());
+		if (key.size() == 31) assert(scans == before + 2);
+		if (key.empty() || key.size() >= 32) assert(scans == before + 4);
+	}
+
+	for (auto list : {reads, writes})
+		for (auto key = list; *key; ++key)
+		{
+			Check(*key);
+			Check((std::string(*key) + "_custom").c_str());
+		}
+
+	// Prime a colliding extra name, then read a built-in. A control that
+	// treats any occupied slot as a hit must get this wrong.
+	for (int i = 0; ; ++i)
+	{
+		assert(i < 4096);
+		const auto extra = "custom_" + std::to_string(i);
+		if (PlayerExtraSlot(cache, extra.c_str()) != PlayerExtraSlot(cache, "mo"))
+			continue;
+		assert(Read(extra.c_str()) && !Read("mo"));
+		assert(WrongHit(extra.c_str()) && WrongHit("mo"));
+		break;
+	}
+	std::mt19937 random(771);
+	for (int i = 0; i < 10000; ++i)
+	{
+		std::string key(random() % 65, '\0');
+		for (char &c : key)
+			c = static_cast<char>(random() & 255u);
+		Check(key.c_str());
+		Check(reads[random() % (sizeof reads / sizeof *reads - 1)]);
+	}
+}

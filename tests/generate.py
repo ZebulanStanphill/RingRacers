@@ -181,6 +181,29 @@ def generate_mobj_fields(engine, templates, output):
                output / f"mobj_fields_{name}.cpp")
 
 
+def generate_player_extras(engine, templates, output):
+    source = Source(engine / "src/lua_playerlib.c")
+    parts = {"HELPER": source.section("#define PLAYER_EXTRA_LIMIT", "static int player_get(")}
+    for action, fields, guard in (("get", "READS", "if (!plr)"), ("set", "WRITES", "if (constplayer)")):
+        body = source.function("player_" + action)
+        probe = body.index("static player_extra_cache_t extras;")
+        chain = body.index("\n\tif (fastcmp(field,", probe)
+        fill = body.index("\n\telse {", chain)
+        original = body[chain:fill]
+        if body.index(guard) >= probe or original.count("fastcmp(") != original.count("fastcmp(field,"):
+            raise ValueError("Recheck player extra-variable dispatch")
+        keys = re.findall(r'^\t(?:else )?if \(fastcmp\(field,\s*"(\w+)"\)\)', original, re.M)
+        if len(keys) != original.count("fastcmp(") or len(keys) != len(set(keys)):
+            raise ValueError("Expected unique, exact player field tests")
+        parts[fields] = "\n".join('#ifdef HWRENDER\n\t"fovadd",\n#endif' if k == "fovadd"
+                                  else f'\t"{k}",' for k in keys)
+        parts[action.upper() + "_PROBE"] = body[probe:chain]
+        parts[action.upper() + "_FILL"] = body[body.index("if (slot)", fill):
+                                                body.index("lua_getfield(L, LUA_REGISTRYINDEX, LREG_EXTVARS)", fill)]
+    parts["CONTROL"] = parts["GET_PROBE"].replace("fastcmp(slot, field)", "*slot")
+    render(templates / "player_extra.cpp.in", parts, output / "player_extra.cpp")
+
+
 def generate_pathfind(engine, templates, output):
     def implementation(source, first):
         start = source.text.index(first)
@@ -1695,6 +1718,7 @@ def generate(engine, output):
             "\t\t// Get correct light level!", "\n\t\tif (lightnum < 0)"),
     }, output / "translucent_wall_light.cpp")
     user = Source(engine / "src/p_user.c")
+    generate_player_extras(engine, templates, output)
     # Reinsert the seven original tests at their old positions in the shared chain.
     player = Source(engine / "src/lua_playerlib.c").function("player_get")
     dispatch = player[player.index('if (fastcmp(field,"valid"))\n'):player.index("\n\telse {")]

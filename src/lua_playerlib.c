@@ -160,6 +160,27 @@ static int lib_lenDisplayplayers(lua_State *L)
 	return 1;
 }
 
+// [ZE]: Remember only names that failed every built-in test. A setter
+// can miss a read-only field such as "name", so keep the two lists apart.
+// No Lua strings, tables, player pointers, or field values are retained.
+#define PLAYER_EXTRA_LIMIT 32
+#define PLAYER_EXTRA_SLOTS 128
+typedef char player_extra_cache_t[PLAYER_EXTRA_SLOTS][PLAYER_EXTRA_LIMIT];
+
+static char *PlayerExtraSlot(player_extra_cache_t cache, const char *field)
+{
+	UINT32 hash = 5381;
+	if (!*field)
+		return NULL;
+	for (int i = 0; i < PLAYER_EXTRA_LIMIT; ++i)
+	{
+		if (!field[i])
+			return cache[hash % PLAYER_EXTRA_SLOTS];
+		hash = 33u * hash + (UINT8)field[i];
+	}
+	return NULL;
+}
+
 static int player_get(lua_State *L)
 {
 	player_t *plr = *((player_t **)luaL_checkudata(L, 1, META_PLAYER));
@@ -172,6 +193,12 @@ static int player_get(lua_State *L)
 		}
 		return LUA_ErrInvalid(L, "player_t");
 	}
+
+	// [ZE]: Only a full name match can bypass the fixed built-in tests.
+	static player_extra_cache_t extras;
+	char *slot = PlayerExtraSlot(extras, field);
+	if (slot && fastcmp(slot, field))
+		goto extra_field;
 
 	if (fastcmp(field,"valid"))
 		lua_pushboolean(L, true);
@@ -882,6 +909,10 @@ static int player_get(lua_State *L)
 	else if (fastcmp(field,"darkness_end"))
 		lua_pushinteger(L, plr->darkness_end);
 	else {
+		// [ZE]: A non-null slot fits the entire name and its terminator.
+		if (slot)
+			strcpy(slot, field);
+	extra_field: // Always perform the original Lua table access.
 		lua_getfield(L, LUA_REGISTRYINDEX, LREG_EXTVARS);
 		I_Assert(lua_istable(L, -1));
 		lua_pushlightuserdata(L, plr);
@@ -912,6 +943,12 @@ static int player_set(lua_State *L)
 		return luaL_error(L, "Do not alter player_t in CMD building code!");
 	if (constplayer)
 		return luaL_error(L, "Do not alter player_t while modifying the roulette!");
+
+	// [ZE]: Only a full name match can bypass the fixed built-in tests.
+	static player_extra_cache_t extras;
+	char *slot = PlayerExtraSlot(extras, field);
+	if (slot && fastcmp(slot, field))
+		goto extra_field;
 
 	if (fastcmp(field,"mo")) {
 		mobj_t *newmo = *((mobj_t **)luaL_checkudata(L, 3, META_MOBJ));
@@ -1706,6 +1743,10 @@ static int player_set(lua_State *L)
 	else if (fastcmp(field, "darkness_end"))
 		plr->darkness_end = luaL_checkinteger(L, 3);
 	else {
+		// [ZE]: A non-null slot fits the entire name and its terminator.
+		if (slot)
+			strcpy(slot, field);
+	extra_field: // Always perform the original Lua table access.
 		lua_getfield(L, LUA_REGISTRYINDEX, LREG_EXTVARS);
 		I_Assert(lua_istable(L, -1));
 		lua_pushlightuserdata(L, plr);
