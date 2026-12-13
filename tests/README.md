@@ -493,6 +493,13 @@ Use the CTest filter under Running to select the cases below by name.
   empty-page reset. GPU sampling and Xbox resource creation timing require
   renderer captures and device testing; see [atlas notes](../docs/viberant-texture-atlas.md).
 
+- **Driver queue offsets.** `viberant_queue_offset` compares the real
+  queue offset and record address with the old remainder for the normal
+  ring, every permitted test capacity, and random 64-bit positions.
+  It runs the production enqueue template with synchronous wait and
+  publication stubs to check padding, payloads, wrap counts, and exact
+  fits. It rejects a smaller normal ring and a mask for irregular sizes.
+  This test covers address calculations and record layout only.
 - **Texture uploads on the driver thread:** `viberant_texture_upload` tests what the
   main thread works out when it queues an upload (`texture_upload.h`, a header with no
   dependencies). The bytes it copies equal what the driver's conversion reads, for each

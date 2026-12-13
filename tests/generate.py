@@ -2336,6 +2336,17 @@ def generate(engine, output):
             "        bool extend=RenderHorizonCondition(&seg,&a);",
             "        assert(extend==SoftwareDrawsLine(&seg,&a));",
             "        ++cases;if(!extend)++skipped;", "    }"])
+    thread = Source(engine / "src/hardware/r_viberant/viberant_thread.cpp")
+    offset = thread.function("QueueOffset")
+    render(templates / "viberant_queue_offset.cpp.in", {
+        "SIZES": thread.section("constexpr size_t kAlignment =", "#ifdef _UWP"),
+        "RECORD": thread.section("enum class RecordKind", "class Wakeup"),
+        "OFFSET": offset,
+        "WRONG_SIZE": offset.replace("QueueOffset(", "WrongSize(").replace("% kQueueBytes", "% (kQueueBytes / 2)"),
+        "MASK_ALL": offset.replace("QueueOffset(", "MaskAll(").replace("% capacity", "& (capacity - 1)"),
+        "AT": thread.section("std::byte *At(", "bool Done("),
+        "ENQUEUE": thread.section("template<class Command, class Copy>", "template<class Command>"),
+    }, output / "viberant_queue_offset.cpp")
     hints = Source(engine / "src/m_prefetch.h")
     span = hints.function("M_PrefetchSpan")
     render(templates / "prefetch_span.cpp.in", {

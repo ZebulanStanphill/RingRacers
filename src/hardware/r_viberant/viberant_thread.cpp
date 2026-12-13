@@ -160,6 +160,15 @@ private:
 	std::condition_variable condition;
 };
 
+// [ZE]: Expose the normal ring size to the compiler so both threads can wrap with a mask.
+// The test harness can request other sizes, including non-powers of two.
+size_t QueueOffset(UINT64 position, size_t capacity)
+{
+	if (capacity == kQueueBytes)
+		return position % kQueueBytes;
+	return position % capacity;
+}
+
 struct Queue;
 thread_local Queue *workerQueue = nullptr;
 
@@ -191,7 +200,8 @@ struct Queue
 
 	std::byte *At(UINT64 position)
 	{
-		return data + (position % capacity);
+		// [ZE]: Use the same offset as the producer's padding check.
+		return data + QueueOffset(position, capacity);
 	}
 
 	bool Done(UINT64 position) const
@@ -416,7 +426,8 @@ void Enqueue(Command command, size_t extra, RecordKind kind, Copy copy)
 	static_assert(alignof(Command) <= kAlignment);
 	constexpr size_t overhead = sizeof(Record) + sizeof(Command);
 	const size_t size = (overhead + extra + kAlignment - 1) & ~(kAlignment - 1);
-	const size_t remaining = queue->capacity - (queue->tail % queue->capacity);
+	// [ZE]: Use the fixed-size remainder for the normal queue.
+	const size_t remaining = queue->capacity - QueueOffset(queue->tail, queue->capacity);
 
 	if (size > remaining)
 	{

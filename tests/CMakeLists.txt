@@ -74,6 +74,7 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     "${RR_SOURCE_DIR}/src/d_main.cpp"
     "${RR_SOURCE_DIR}/src/d_frame_schedule.h"
     "${RR_SOURCE_DIR}/src/m_prefetch.h"
+    "${RR_SOURCE_DIR}/src/hardware/r_viberant/viberant_thread.cpp"
     "${RR_SOURCE_DIR}/src/hardware/hw_main.c"
     "${RR_SOURCE_DIR}/src/p_spec.c"
     "${RR_SOURCE_DIR}/src/r_segs.cpp"
@@ -448,6 +449,8 @@ endif()
 add_test(NAME viberant_texture_atlas COMMAND viberant_texture_atlas)
 set_tests_properties(viberant_texture_atlas PROPERTIES TIMEOUT 60
     ENVIRONMENT "UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1")
+
+regression(viberant_queue_offset viberant_queue_offset)
 
 # What the main thread works out when it queues a texture upload for the VibeRant driver thread: a header with no dependencies.
 add_executable(viberant_texture_upload viberant-texture-upload.cpp)

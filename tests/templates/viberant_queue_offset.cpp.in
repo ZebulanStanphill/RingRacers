@@ -1,0 +1,129 @@
+// [ZE]: Test production record placement without starting a graphics driver.
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <new>
+#include <random>
+#include <type_traits>
+#include <vector>
+
+using UINT32 = uint32_t;
+using UINT64 = uint64_t;
+
+@@SIZES@@
+@@RECORD@@
+@@OFFSET@@
+@@WRONG_SIZE@@
+@@MASK_ALL@@
+
+alignas(kAlignment) static std::byte storage[kQueueBytes];
+static std::vector<UINT64> waits, publications;
+static UINT64 totalWraps;
+
+struct Queue
+{
+	const size_t capacity;
+	UINT64 tail, frameBytes = 0;
+	std::byte *data = storage;
+	@@AT@@
+	void Publish(size_t bytes)
+	{
+		tail += bytes;
+		publications.push_back(tail);
+	}
+};
+
+static Queue *queue;
+static void WaitForSpace(UINT64 end) { waits.push_back(end); }
+
+@@ENQUEUE@@
+
+// Frozen offset used by both Queue::At and Enqueue.
+static size_t Baseline(UINT64 position, size_t capacity)
+{
+	return position % capacity;
+}
+
+static void CheckOffset(UINT64 position, size_t capacity)
+{
+	Queue ring{capacity, position};
+	const auto expected = Baseline(position, capacity);
+	assert(QueueOffset(position, capacity) == expected);
+	assert(ring.At(position) == storage + expected);
+}
+
+struct alignas(kAlignment) Command
+{
+	UINT64 tag;
+	void operator()(std::byte *) {}
+};
+
+static void CheckRecord(UINT64 start, size_t capacity, size_t extra)
+{
+	Queue ring{capacity, start};
+	queue = &ring;
+	waits.clear();
+	publications.clear();
+	totalWraps = 0;
+	const size_t bytes = sizeof(Record) + sizeof(Command) + extra;
+	const size_t size = (bytes + kAlignment - 1) / kAlignment * kAlignment;
+	const size_t remaining = capacity - Baseline(start, capacity);
+	const size_t padding = size > remaining ? remaining : 0;
+	const UINT64 position = start + padding;
+	const UINT64 end = position + size;
+
+	Enqueue(Command{start}, extra, RecordKind::Finish, [=](std::byte *out) {
+		assert(out == storage + Baseline(position, capacity) + sizeof(Record) + sizeof(Command));
+		if (extra)
+			out[extra - 1] = std::byte{42};
+	});
+	assert(waits == publications);
+	assert(waits.size() == (padding ? 2 : 1));
+	assert(waits.back() == end && ring.tail == end);
+	assert(ring.frameBytes == size && totalWraps == (size >= remaining));
+	if (padding)
+	{
+		assert(waits.front() == position);
+		// The synchronous consumer can release the padding before the next record overwrites it.
+		if (size <= capacity - padding)
+		{
+			const auto *skip = std::launder(reinterpret_cast<Record *>(ring.At(start)));
+			assert(!skip->execute && skip->size == padding && skip->kind == RecordKind::Draw);
+		}
+	}
+	const auto *record = std::launder(reinterpret_cast<Record *>(ring.At(position)));
+	assert(record->execute && record->size == size && record->kind == RecordKind::Finish);
+	const auto *command = std::launder(reinterpret_cast<const Command *>(record + 1));
+	assert(command->tag == start);
+	if (extra)
+		assert(reinterpret_cast<const std::byte *>(command + 1)[extra - 1] == std::byte{42});
+	queue = nullptr;
+}
+
+int main()
+{
+	std::mt19937_64 rng(0xdec13);
+	for (size_t capacity = 4096; capacity <= kQueueBytes; capacity += kAlignment)
+	{
+		CheckOffset(capacity - 1, capacity);
+		CheckOffset(capacity, capacity);
+		CheckOffset(capacity + 1, capacity);
+		CheckOffset(UINT64_MAX, capacity);
+		CheckOffset(rng(), capacity);
+	}
+	for (size_t capacity : {size_t(4096), size_t(4112), kQueueBytes - kAlignment, kQueueBytes})
+	{
+		const UINT64 boundary = capacity * UINT64(1048583);
+		CheckRecord(boundary, capacity, 0);
+		CheckRecord(boundary - 64, capacity, 32);
+		CheckRecord(boundary - 64, capacity, 33);
+		CheckRecord(boundary - kAlignment, capacity, 0);
+		for (int i = 0; i < 10000; ++i)
+		{
+			CheckOffset(rng(), capacity);
+			CheckRecord((rng() >> 16) & ~UINT64(kAlignment - 1), capacity, rng() % 2048);
+		}
+	}
+	assert(WrongSize(kQueueBytes - 1, kQueueBytes) != Baseline(kQueueBytes - 1, kQueueBytes));
+	assert(MaskAll(4112, 4112) != Baseline(4112, 4112));
+}
