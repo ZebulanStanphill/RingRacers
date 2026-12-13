@@ -8,6 +8,7 @@ set(SRB2_MAIN_SOURCES
 	fork_version.h
 	cxxutil.hpp
 	md5.c
+	md5_cache.cpp # [ZE]: Share file digests between verification and loading.
 	config.h.in
 	string.c
 	d_main.cpp

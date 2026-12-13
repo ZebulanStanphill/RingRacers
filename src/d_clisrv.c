@@ -50,6 +50,7 @@
 #include "lua_script.h"
 #include "lua_hook.h"
 #include "md5.h"
+#include "md5_cache.h" // [ZE]: Shared file digests.
 #include "m_perfstats.h"
 #include "m_bench.h" // [ZE]: The replay benchmark
 #include "monocypher/monocypher.h"
@@ -2440,6 +2441,7 @@ static void CL_ConnectToServer(void)
 		// If the connection was aborted for some reason, leave
 		if (!CL_ServerConnectionTicker(tmpsave, &oldtic, &asksent))
 		{
+			M_FlushMD5Cache(); // [ZE]: Preserve completed checks on abort.
 			if (P_PartialAddGetStage() >= 0)
 				P_MultiSetupWadFiles(true); // in case any partial adds were done
 

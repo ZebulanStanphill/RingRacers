@@ -53,6 +53,7 @@
 #include "m_misc.h"
 #include "k_menu.h"
 #include "md5.h"
+#include "md5_cache.h" // [ZE]: Shared file digests.
 #include "filesrch.h"
 #include "stun.h"
 
@@ -539,7 +540,8 @@ boolean PT_RequestFile(INT32 node)
   * 		4 still checking, continuing next tic
   *
   */
-INT32 CL_CheckFiles(void)
+// [ZE]: Wrap the check so all terminal results flush the cache.
+static INT32 CL_CheckFilesStep(void)
 {
 	INT32 i, j;
 	char wadfilename[MAX_WADPATH];
@@ -648,6 +650,15 @@ INT32 CL_CheckFiles(void)
 		return 0; //some stuff is FS_NOTFOUND, needs download
 	else
 		return 1; //everything is FS_OPEN or FS_FOUND, proceed to loading
+}
+
+// [ZE]: Keep the cache in memory between tics and persist it once per check.
+INT32 CL_CheckFiles(void)
+{
+	INT32 status = CL_CheckFilesStep();
+	if (status != 4)
+		M_FlushMD5Cache();
+	return status;
 }
 
 // Load it now
@@ -1735,21 +1746,17 @@ filestatus_t checkfilemd5(char *filename, const UINT8 *wantedmd5sum)
 	(void)wantedmd5sum;
 	(void)filename;
 #else
-	FILE *fhandle;
+	// [ZE]: The shared helper owns the file handle.
 	UINT8 md5sum[16];
+	int status;
 
 	if (!wantedmd5sum)
 		return FS_FOUND;
 
-	fhandle = fopen(filename, "rb");
-	if (fhandle)
-	{
-		md5_stream(fhandle,md5sum);
-		fclose(fhandle);
-		if (!memcmp(wantedmd5sum, md5sum, 16))
-			return FS_FOUND;
-		return FS_MD5SUMBAD;
-	}
+	// [ZE]: Preserve fatal open errors and never compare an unread digest.
+	status = M_GetFileMD5(filename, md5sum);
+	if (status != MD5_FILE_OPEN_ERROR)
+		return status == MD5_FILE_OK && !memcmp(wantedmd5sum, md5sum, 16) ? FS_FOUND : FS_MD5SUMBAD;
 
 	I_Error("Couldn't open %s for md5 check", filename);
 #endif

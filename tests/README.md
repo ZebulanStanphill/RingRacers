@@ -77,6 +77,13 @@ For one group, use a filter such as `ctest --test-dir build/regression -R '^onli
 
 Use the CTest filter under Running to select the cases below by name.
 
+- **File digest cache.** `md5_cache` counts calls to the production hash
+  routine on hits, misses, size-only and time-only changes, interrupted
+  reads, and a change during hashing. It reloads an isolated cache, checks
+  oldest-entry eviction, tests failed writes, and rejects malformed headers,
+  corrupt digests, and truncation. Controls plant a stale digest and forge
+  matching size metadata to show the comparison catches both.
+
 - **MD5 stream reads.** `md5_stream` compares the digest, stream position,
   and error result with the frozen 4 KiB loop on seeded random data, padding
   and buffer boundaries, nonzero offsets, short reads, and read errors.

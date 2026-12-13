@@ -181,6 +181,7 @@ static char returnWadPath[256];
 #include "../i_video.h"
 #include "../i_sound.h"
 #include "../i_system.h"
+#include "../md5_cache.h" // [ZE]: Persist file digests on clean exit.
 // [UWP]: Check USB responsiveness and mirror error.txt into LocalState\logs.
 #ifdef _UWP
 #include "../i_uwpdata.h"
@@ -2096,6 +2097,7 @@ FUNCNORETURN void ATTRNORETURN I_Quit(void)
 	R_PrintTextureDuplicates();
 #endif
 
+	M_FlushMD5Cache(); // [ZE]: Include add-ons loaded outside netgames.
 	D_QuitNetGame();
 	CL_AbortDownloadResume();
 	I_ShutdownMusic();

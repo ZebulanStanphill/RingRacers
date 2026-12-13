@@ -80,6 +80,7 @@
 #include "i_time.h"
 #include "i_system.h"
 #include "md5.h"
+#include "md5_cache.h" // [ZE]: Shared file digests.
 #include "lua_script.h"
 #include "g_game.h" // G_SetGameModified
 #include "d_main.h"
@@ -98,7 +99,9 @@
 // [UWP]: Windows headers for the background file check.
 #ifdef _UWP
 // After the engine headers: Windows' rpcndr.h defines a "small" macro that breaks st_stuff.h's ST_getRoundPicture
+#ifndef NOMINMAX // [UWP]: Some toolchains already define it.
 #define NOMINMAX
+#endif
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #undef small
@@ -153,7 +156,8 @@ static FILE *g_shaderspk3file;
 static UINT16 g_shaderspk3numlumps;
 static lumpinfo_t *g_shaderspk3lumps;
 
-#ifndef NOMD5
+// [UWP]: The background asset worker also formats digests in NOMD5 builds.
+#if !defined(NOMD5) || defined(_UWP)
 static void PrintMD5String(const UINT8 *md5, char *buf);
 #endif
 
@@ -661,20 +665,14 @@ static inline INT32 W_MakeFileMD5(const char *filename, void *resblock)
 	(void)filename;
 	memset(resblock, 0x00, 16);
 #else
-	FILE *fhandle;
-
-	if ((fhandle = fopen(filename, "rb")) != NULL)
+	// [ZE]: Reuse the digest from the server check instead of reopening and hashing here.
+	tic_t t = I_GetTime();
+	CONS_Debug(DBG_SETUP, "Making MD5 for %s\n",filename);
+	if (M_GetFileMD5(filename, resblock) == MD5_FILE_OK)
 	{
-		tic_t t = I_GetTime();
-		CONS_Debug(DBG_SETUP, "Making MD5 for %s\n",filename);
-		if (md5_stream(fhandle, resblock) == 1)
-		{
-			fclose(fhandle);
-			return 1;
-		}
+		// [ZE]: The shared helper owns the stream and closes it on both paths.
 		CONS_Debug(DBG_SETUP, "MD5 calc for %s took %f seconds\n",
 			filename, (float)(I_GetTime() - t)/NEWTICRATE);
-		fclose(fhandle);
 		return 0;
 	}
 #endif
@@ -2761,7 +2759,8 @@ void *W_CachePatchLongName(const char *name, INT32 tag)
 	return W_CachePatchNum(num, tag);
 }
 
-#ifndef NOMD5
+// [UWP]: Keep the formatter available to the background worker.
+#if !defined(NOMD5) || defined(_UWP)
 
 /**
   * Prints an MD5 string into a human-readable textual format.
