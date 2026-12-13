@@ -785,7 +785,7 @@ Use the CTest filter under Running to select the cases below by name.
 - **Lua player reads.** `player_reads` and `player_reads_hw` compare the
   getter selected by each name with the original order, with and without
   hardware renderer fields. They extract the player lookup chain, restore the
-  seven moved branches from a frozen copy at their old positions, and compare
+  fourteen moved branches from a frozen copy at their old positions, and compare
   the Lua call and its arguments for every field, custom keys, embedded NULs,
   and random byte strings. A control reads the wrong flags. Player state and
   Lua itself are outside this dispatch test.

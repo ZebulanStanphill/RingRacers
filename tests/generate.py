@@ -1723,7 +1723,7 @@ def generate(engine, output):
     }, output / "translucent_wall_light.cpp")
     user = Source(engine / "src/p_user.c")
     generate_player_extras(engine, templates, output)
-    # Reinsert the seven original tests at their old positions in the shared chain.
+    # Reinsert the original tests at their old positions in the shared chain.
     player = Source(engine / "src/lua_playerlib.c").function("player_get")
     dispatch = player[player.index('if (fastcmp(field,"valid"))\n'):player.index("\n\telse {")]
     old = dispatch[:dispatch.index("// [ZE]: Check common collision")] + dispatch[dispatch.index('else if (fastcmp(field,"cmd"))'):]
@@ -1736,6 +1736,9 @@ def generate(engine, output):
     fields = re.findall(r'fastcmp\(field,\s*"(\w+)"\)', old)
     if len(fields) != len(set(fields)) or len(fields) != old.count("fastcmp("):
         raise ValueError("Recheck the player field names for aliases or duplicates")
+    # Ensure no moved getter disappears from the reconstructed baseline or the game.
+    if sorted(fields) != sorted(re.findall(r'fastcmp\(field,\s*"(\w+)"\)', dispatch)):
+        raise ValueError("Player field names differ from the original chain")
     render(templates / "player_reads.cpp.in", {
         "FIELDS": ", ".join(map(json.dumps, fields)),
         "ORIGINAL": old,

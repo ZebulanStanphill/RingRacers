@@ -221,6 +221,21 @@ static int player_get(lua_State *L)
 		lua_pushinteger(L, plr->justbumped);
 	else if (fastcmp(field,"hyudorotimer"))
 		lua_pushinteger(L, plr->hyudorotimer);
+	// [ZE]: These fields are also read frequently by add-ons during races.
+	else if (fastcmp(field,"gradingpointnum"))
+		lua_pushinteger(L, plr->gradingpointnum);
+	else if (fastcmp(field,"skincolor"))
+		lua_pushinteger(L, plr->skincolor);
+	else if (fastcmp(field,"follower"))
+		LUA_PushUserdata(L, plr->follower, META_MOBJ);
+	else if (fastcmp(field,"speed"))
+		lua_pushfixed(L, plr->speed);
+	else if (fastcmp(field,"deadtimer"))
+		lua_pushinteger(L, plr->deadtimer);
+	else if (fastcmp(field,"followerskin"))
+		lua_pushinteger(L, plr->followerskin);
+	else if (fastcmp(field,"fakeskin"))
+		lua_pushinteger(L, plr->fakeskin);
 	else if (fastcmp(field,"cmd"))
 		LUA_PushUserdata(L, &plr->cmd, META_TICCMD);
 	else if (fastcmp(field,"oldcmd"))
@@ -665,12 +680,10 @@ static int player_get(lua_State *L)
 		lua_pushinteger(L, plr->flashcount);
 	else if (fastcmp(field,"flashpal"))
 		lua_pushinteger(L, plr->flashpal);
-	else if (fastcmp(field,"skincolor"))
-		lua_pushinteger(L, plr->skincolor);
+	// [ZE]: Moved skincolor up with the other frequent player reads.
 	else if (fastcmp(field,"skin"))
 		lua_pushinteger(L, plr->skin);
-	else if (fastcmp(field,"fakeskin"))
-		lua_pushinteger(L, plr->fakeskin);
+	// [ZE]: Moved fakeskin up with the other frequent player reads.
 	else if (fastcmp(field,"lastfakeskin"))
 		lua_pushinteger(L, plr->lastfakeskin);
 	else if (fastcmp(field,"score"))
@@ -680,14 +693,12 @@ static int player_get(lua_State *L)
 		lua_pushinteger(L, plr->kartspeed);
 	else if (fastcmp(field,"kartweight"))
 		lua_pushinteger(L, plr->kartweight);
-	else if (fastcmp(field,"followerskin"))
-		lua_pushinteger(L, plr->followerskin);
+	// [ZE]: Moved followerskin up with the other frequent player reads.
 	else if (fastcmp(field,"followerready"))
 		lua_pushboolean(L, plr->followerready);
 	else if (fastcmp(field,"followercolor"))
 		lua_pushinteger(L, plr->followercolor);
-	else if (fastcmp(field,"follower"))
-		LUA_PushUserdata(L, plr->follower, META_MOBJ);
+	// [ZE]: Moved follower up with the other frequent player reads.
 	else if (fastcmp(field,"prefskin"))
 		lua_pushinteger(L, plr->prefskin);
 	else if (fastcmp(field,"prefcolor"))
@@ -786,12 +797,10 @@ static int player_get(lua_State *L)
 		lua_pushinteger(L, plr->lives);
 	else if (fastcmp(field,"xtralife"))
 		lua_pushinteger(L, plr->xtralife);
-	else if (fastcmp(field,"speed"))
-		lua_pushfixed(L, plr->speed);
+	// [ZE]: Moved speed up with the other frequent player reads.
 	else if (fastcmp(field,"lastspeed"))
 		lua_pushfixed(L, plr->lastspeed);
-	else if (fastcmp(field,"deadtimer"))
-		lua_pushinteger(L, plr->deadtimer);
+	// [ZE]: Moved deadtimer up with the other frequent player reads.
 	else if (fastcmp(field,"exiting"))
 		lua_pushinteger(L, plr->exiting);
 	else if (fastcmp(field,"cmomx"))
@@ -814,8 +823,7 @@ static int player_get(lua_State *L)
 		lua_pushinteger(L, plr->exp);
 	else if (fastcmp(field,"gradingfactor"))
 		lua_pushfixed(L, plr->gradingfactor);
-	else if (fastcmp(field,"gradingpointnum"))
-		lua_pushinteger(L, plr->gradingpointnum);
+	// [ZE]: Moved gradingpointnum up with the other frequent player reads.
 	else if (fastcmp(field,"checkpointid"))
 		lua_pushinteger(L, plr->checkpointId);
 	else if (fastcmp(field,"team"))

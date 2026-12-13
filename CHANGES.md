@@ -296,6 +296,7 @@ VibeRant aims to match Software. The following differences are intentional and c
 - **Lua object fields** *(untested on Xbox)*. On every platform, scripts reading or changing fields on game objects use an index of the built-in names. Custom fields still use the script’s own table.
 - **Custom Lua player fields** *(untested on Xbox)*. On every platform, the game remembers short field names that scripts added to players. Repeat accesses can skip the built-in names. The scripts still read and write their current values.
 - **Lua player fields** *(untested on Xbox)*. On every platform, scripts reading common collision fields such as `pflags` and `tumblebounces` check fewer names. Some other fields take a few more comparisons.
+- **Lua reads during modded races** *(untested on Xbox)*. On every platform, the engine checks seven more player fields near the start of the Lua lookup, including speed, skin color, and the player's follower. It still reads each value when the script asks for it.
 - **Lua userdata** *(works on Xbox)*. Every platform tracks pointers with Lua userdata, so freeing a pointer without userdata skips Lua.
 - **State bookkeeping** *(works on Xbox)*. Every platform gives each `P_SetMobjState`/`P_SetPlayerMobjState` nesting depth its own table and clears only recorded states. Calls that remove an mobj balance the nesting count instead of making later calls look nested.
 - **Interpolation list** *(works on Xbox)*. Every platform records each mobj's interpolation-list slot so removal needs no search.
