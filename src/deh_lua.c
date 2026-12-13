@@ -377,14 +377,14 @@ static inline int lib_getenum(lua_State *L)
 		// is a valid first candidate. Check the complete immutable name.
 		static INT32 flag_hint[256];
 		p = word+3;
-		i = flag_hint[(UINT8)*p];
+		i = flag_hint[(UINT8)*p]; // [ZE]: Try the hint before scanning.
 		if (fastcmp(p, PLAYERFLAG_LIST[i])) {
 			lua_pushinteger(L, ((lua_Integer)1<<i));
 			return 1;
 		}
 		for (i = 0; PLAYERFLAG_LIST[i]; i++)
 			if (fastcmp(p, PLAYERFLAG_LIST[i])) {
-				flag_hint[(UINT8)*p] = i;
+				flag_hint[(UINT8)*p] = i; // [ZE]: Keep only confirmed matches.
 				lua_pushinteger(L, ((lua_Integer)1<<i));
 				return 1;
 			}
