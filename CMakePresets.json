@@ -26,6 +26,7 @@
 				"CMAKE_C_FLAGS_RELWITHDEBINFO": "-O3 -g -DNDEBUG",
 				"CMAKE_CXX_FLAGS_RELWITHDEBINFO": "-O3 -g -DNDEBUG",
 				"SRB2_CONFIG_DEV_BUILD": "OFF",
+				"SRB2_CONFIG_LTO": "ON",
 				"CMAKE_BUILD_TYPE": "RelWithDebInfo"
 			}
 		},
@@ -67,6 +68,7 @@
 				"CMAKE_C_FLAGS_RELWITHDEBINFO": "/MD /Zi /O2 /Ob2 /DNDEBUG",
 				"CMAKE_CXX_FLAGS_RELWITHDEBINFO": "/MD /Zi /O2 /Ob2 /DNDEBUG",
 				"SRB2_CONFIG_DEV_BUILD": "OFF",
+				"SRB2_CONFIG_LTO": "ON",
 				"CMAKE_BUILD_TYPE": "RelWithDebInfo"
 			}
 		},
@@ -237,7 +239,10 @@
 			"name": "ninja-x64_windows_vcpkg-release",
 			"hidden": false,
 			"binaryDir": "${sourceDir}/build/${presetName}",
-			"inherits": [ "__release-cl", "__ninja", "__vcpkg-toolchain", "__x64-windows" ]
+			"inherits": [ "__release-cl", "__ninja", "__vcpkg-toolchain", "__x64-windows" ],
+			"cacheVariables": {
+				"CMAKE_LINKER": "lld-link"
+			}
 		},
 		{
 			"name": "ninja-x64_windows_uwp_vcpkg-release",

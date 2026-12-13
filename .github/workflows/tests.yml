@@ -276,6 +276,9 @@ jobs:
           if grep -q HAVE_VIBERANT_D3D $commands; then
             echo "A Linux build must not include the Direct3D 12 backend"; exit 1
           fi
+          if ! grep -q -e '-flto=auto' $commands || ! grep -q -e '-fwrapv' $commands; then
+            echo "A Linux release build must enable LTO (-flto=auto) and -fwrapv"; exit 1
+          fi
 
       - name: Build
         run: cmake --build build/ninja-release --parallel 4
@@ -310,6 +313,9 @@ jobs:
           fi
           if grep -q -e HAVE_VIBERANT_D3D -e HAVE_VIBERANT_VULKAN $commands; then
             echo "A macOS build must not include the Direct3D 12 or the Vulkan backend"; exit 1
+          fi
+          if ! grep -q -e '-flto=thin' $commands || ! grep -q -e '-fwrapv' $commands; then
+            echo "A macOS release build must enable ThinLTO (-flto=thin) and -fwrapv"; exit 1
           fi
           # The backend's Objective-C++ files rely on automatic reference counting to keep Metal's objects alive
           python3 - $commands <<'PY'
@@ -372,7 +378,7 @@ jobs:
           }
           # fxc compiles the Direct3D 12 backend's shaders: the developer shell has it on PATH, and CMake also looks in
           # WindowsSdkVerBinPath
-          Get-Command cl.exe, clang-cl.exe, cmake.exe, ninja.exe, fxc.exe -ErrorAction Stop | Select-Object Name, Source
+          Get-Command cl.exe, clang-cl.exe, lld-link.exe, cmake.exe, ninja.exe, fxc.exe -ErrorAction Stop | Select-Object Name, Source
           "WindowsSdkVerBinPath=$env:WindowsSdkVerBinPath"
           clang-cl --version
           "RR_IMAGE_VERSION=$env:ImageOS-$env:ImageVersion" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
@@ -433,6 +439,12 @@ jobs:
           }
           if (Select-String -Path $commands -Pattern 'd3d_present_uwp\.cpp' -Quiet -ErrorAction Stop) {
             Write-Error "The desktop build must not compile the UWP presenter, d3d_present_uwp.cpp"; exit 1
+          }
+          if (-not (Select-String -Path $commands -Pattern '/clang:-flto=thin' -SimpleMatch -Quiet -ErrorAction Stop)) {
+            Write-Error "The Windows desktop release build must enable ThinLTO (/clang:-flto=thin)"; exit 1
+          }
+          if (-not (Select-String -Path $commands -Pattern '/clang:-fwrapv' -SimpleMatch -Quiet -ErrorAction Stop)) {
+            Write-Error "The Windows desktop release build must enable -fwrapv (/clang:-fwrapv)"; exit 1
           }
 
       - name: Build
