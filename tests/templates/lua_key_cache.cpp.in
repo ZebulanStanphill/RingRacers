@@ -1,0 +1,342 @@
+// lua_getfield's key cache (src/blua/lstring.c, luaS_newcached) against upstream's lua_getfield, on the real Lua core.
+//
+// Pairs of states run the same seeded operations in lockstep: one through the production lua_getfield, one through
+// upstream's body (luaS_new on every call), and must agree after every step on the value read and on everything the
+// GC and string table keep: totalbytes, GCthreshold, estimate, gcdept, gcstate, and the string table's size and use.
+// Before every read, each cached entry of a live state must still be one of its strings and not dead. The operations
+// churn garbage, take incremental and full collections, delete and recreate keys, rewrite one key buffer in place,
+// read through freed-and-reused heap buffers, run two production states over the same cache slots, and close and
+// reopen states. tests/generate.py also builds negative controls that must fail.
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <string>
+#include <vector>
+
+// The Lua core in one translation unit, like upstream's etc/all.c. The files the cache touches are the production
+// text that tests/generate.py pastes in (mutated in the controls); the rest are included from the checkout.
+@@LAPI@@
+#include "blua/lcode.c"
+#include "blua/ldebug.c"
+#include "blua/ldo.c"
+#include "blua/ldump.c"
+#include "blua/lfunc.c"
+@@LGC@@
+#include "blua/llex.c"
+#include "blua/lmem.c"
+#include "blua/lobject.c"
+#include "blua/lopcodes.c"
+#include "blua/lparser.c"
+@@LSTATE@@
+static long hits_seen = 0;
+@@LSTRING@@
+#include "blua/ltable.c"
+#include "blua/ltm.c"
+#include "blua/lundump.c"
+#include "blua/lvm.c"
+#include "blua/lzio.c"
+
+static void Check(bool ok, const char *what, long step = -1)
+{
+	if (!ok)
+	{
+		std::fprintf(stderr, "CHECK FAILED: %s (step %ld)\n", what, step);
+		std::exit(1);
+	}
+}
+
+// Upstream's lua_getfield, as it was before the cache.
+static void UpstreamGetField(lua_State *L, int idx, const char *k)
+{
+	StkId t;
+	TValue key;
+	t = index2adr(L, idx);
+	api_checkvalidindex(L, t);
+	setsvalue(L, &key, luaS_new(L, k));
+	luaV_gettable(L, t, &key, L->top);
+	api_incr_top(L);
+}
+
+static void *Alloc(void *, void *ptr, size_t, size_t nsize)
+{
+	if (nsize == 0)
+	{
+		std::free(ptr);
+		return nullptr;
+	}
+	return std::realloc(ptr, nsize);
+}
+
+static int Panic(lua_State *L)
+{
+	std::fprintf(stderr, "CHECK FAILED: Lua panic: %s\n", lua_tostring(L, -1));
+	std::exit(1);
+}
+
+static bool InStringTable(global_State *g, const TString *ts)
+{
+	for (int i = 0; i < g->strt.size; i++)
+		for (GCObject *o = g->strt.hash[i]; o != nullptr; o = o->gch.next)
+			if (rawgco2ts(o) == ts)
+				return true;
+	return false;
+}
+
+// Every entry of a live state must name one of its strings, alive and not dead (compares pointers before reading).
+static void CheckCache(lua_State *L, long step)
+{
+	global_State *g = G(L);
+	for (const ZE_CacheEntry &e : ze_cache)
+	{
+		if (e.g != g)
+			continue;
+		Check(InStringTable(g, e.ts), "cached string is not in its state's string table", step);
+		Check(!isdead(g, obj2gco(e.ts)), "cached string is dead", step);
+	}
+}
+
+static int CacheEntries(const global_State *g)
+{
+	int n = 0;
+	for (const ZE_CacheEntry &e : ze_cache)
+		n += e.g == g;
+	return n;
+}
+
+static std::string Describe(lua_State *L, int idx)
+{
+	switch (lua_type(L, idx))
+	{
+		case LUA_TNIL: return "nil";
+		case LUA_TBOOLEAN: return lua_toboolean(L, idx) ? "true" : "false";
+		case LUA_TNUMBER: return "n" + std::to_string((long)lua_tonumber(L, idx));
+		case LUA_TSTRING:
+		{
+			size_t len;
+			const char *s = lua_tolstring(L, idx, &len);
+			return "s" + std::string(s, len);
+		}
+		case LUA_TTABLE:
+		{
+			lua_rawgeti(L, idx, 1);
+			std::string d = "t" + std::to_string((long)lua_tonumber(L, -1));
+			lua_pop(L, 1);
+			return d;
+		}
+		default: return "?";
+	}
+}
+
+static std::string GcState(lua_State *L)
+{
+	global_State *g = G(L);
+	char buf[160];
+	std::snprintf(buf, sizeof buf, "%zu %zu %zu %zu %d %d %u %d", (size_t)g->totalbytes, (size_t)g->GCthreshold,
+		(size_t)g->estimate, (size_t)g->gcdept, g->gcstate, g->strt.size, (unsigned)g->strt.nuse, lua_gettop(L));
+	return buf;
+}
+
+// Literal keys, as the engine passes them; several of these are the engine's own metatable names.
+static const char *const literals[] = {
+	"MOBJ_T*", "PLAYER_T*", "SECTOR_T*", "LINE_T*", "V_VALID", "TICCMD_T*", "SKIN_T*", "a", "", "MAPTHING_T*",
+	"x", "y", "z", "momx", "momy", "health", "flags", "flags2", "eflags", "target", "tracer", "type", "state",
+	"sprite", "frame", "angle", "radius", "height", "scale", "destscale", "colorized", "translation", "longername",
+};
+constexpr int nliterals = sizeof(literals) / sizeof(literals[0]);
+
+struct Pair
+{
+	lua_State *prod;  // reads through the production lua_getfield
+	lua_State *ref;   // reads through upstream's
+};
+
+static lua_State *NewState()
+{
+	lua_State *L = lua_newstate(Alloc, nullptr);
+	Check(L != nullptr, "lua_newstate failed");
+	lua_atpanic(L, Panic);
+	return L;
+}
+
+static Pair NewPair()
+{
+	return {NewState(), NewState()};
+}
+
+// One seeded operation, applied identically to both states of a pair.
+struct Op
+{
+	int kind;
+	int a, b;
+	std::string text;
+};
+
+
+static void Apply(lua_State *L, bool production, const Op &op, const char *key, std::vector<std::string> &reads,
+	long step)
+{
+	switch (op.kind)
+	{
+		case 0: // read the registry, or a table in it
+		case 1:
+		{
+			if (production)
+				CheckCache(L, step);
+			int idx = LUA_REGISTRYINDEX;
+			if (op.kind == 1)
+			{
+				lua_rawgeti(L, LUA_REGISTRYINDEX, 1);  // the shared table
+				idx = -1;
+			}
+			if (production)
+			{
+				lua_getfield(L, idx, key);
+			}
+			else
+				UpstreamGetField(L, idx, key);
+			reads.push_back(Describe(L, -1));
+			lua_pop(L, op.kind == 1 ? 2 : 1);
+			break;
+		}
+		case 2: // write the registry or the shared table: number, string, table, or nil (removing the key)
+		case 3:
+		{
+			int t = LUA_REGISTRYINDEX;
+			if (op.kind == 3)
+			{
+				lua_rawgeti(L, LUA_REGISTRYINDEX, 1);
+				t = -2;
+			}
+			switch (op.a % 4)
+			{
+				case 0: lua_pushnumber(L, op.b); break;
+				case 1: lua_pushstring(L, op.text.c_str()); break;
+				case 2: lua_newtable(L); lua_pushnumber(L, op.b); lua_rawseti(L, -2, 1); break;
+				default: lua_pushnil(L); break;
+			}
+			lua_setfield(L, t, key);
+			if (op.kind == 3)
+				lua_pop(L, 1);
+			break;
+		}
+		case 4: // garbage: strings (some equal to keys) and tables nobody keeps
+			for (int i = 0; i < op.a; i++)
+			{
+				if (i & 1)
+					lua_pushfstring(L, "%s%d", op.text.c_str(), op.b + i);
+				else
+					lua_pushstring(L, key);
+				lua_newtable(L);
+				lua_pop(L, 2);
+			}
+			break;
+		case 5:
+			lua_gc(L, LUA_GCSTEP, op.a);
+			break;
+		case 6:
+			lua_gc(L, LUA_GCCOLLECT, 0);
+			break;
+	}
+}
+
+static void Compare(const Pair &p, const std::vector<std::string> &prod, const std::vector<std::string> &ref,
+	long step)
+{
+	Check(prod == ref, "production lua_getfield read a different value than upstream's", step);
+	Check(GcState(p.prod) == GcState(p.ref), "GC or string table state differs from upstream's", step);
+}
+
+static void SetUp(lua_State *L)
+{
+	lua_newtable(L);
+	lua_pushnumber(L, -1);
+	lua_rawseti(L, -2, 1);
+	lua_rawseti(L, LUA_REGISTRYINDEX, 1);
+	for (int i = 0; i < nliterals; i++)
+	{
+		lua_pushnumber(L, i);
+		lua_setfield(L, LUA_REGISTRYINDEX, literals[i]);
+	}
+}
+
+int main()
+{
+	std::mt19937 rng(0x5eedcafe);
+	Pair pairs[2] = {NewPair(), NewPair()};
+	for (Pair &p : pairs)
+	{
+		SetUp(p.prod);
+		SetUp(p.ref);
+	}
+
+	char mutable_key[24] = "MOBJ_T*";     // one address whose bytes change
+	std::vector<char *> heap_keys(8, nullptr);  // freed and reallocated, so addresses come back with other bytes
+	long step = 0;
+
+	for (int round = 0; round < 4; round++)
+	{
+		for (int i = 0; i < 50000; i++, step++)
+		{
+			Pair &p = pairs[rng() % 2];
+			Op op;
+			unsigned r = rng() % 100;
+			op.kind = r < 55 ? (rng() % 4 ? 0 : 1) : r < 75 ? (rng() % 3 ? 2 : 3) : r < 92 ? 4 : r < 99 ? 5 : 6;
+			op.a = (int)(rng() % 12);
+			op.b = (int)(rng() % 1000);
+			op.text = "k" + std::to_string(rng() % 50);
+
+			const char *key;
+			unsigned which = rng() % 10;
+			if (which < 6)
+				key = literals[rng() % nliterals];
+			else if (which < 8)
+			{
+				if (rng() % 3 == 0)
+					std::snprintf(mutable_key, sizeof mutable_key, "%s", rng() % 2 ? literals[rng() % nliterals]
+						: ("k" + std::to_string(rng() % 50)).c_str());
+				key = mutable_key;
+			}
+			else
+			{
+				char *&h = heap_keys[rng() % heap_keys.size()];
+				if (h == nullptr || rng() % 4 == 0)
+				{
+					std::free(h);
+					std::string s = rng() % 2 ? literals[rng() % nliterals] : "k" + std::to_string(rng() % 50);
+					h = (char *)std::malloc(s.size() + 1);
+					std::memcpy(h, s.c_str(), s.size() + 1);
+				}
+				key = h;
+			}
+
+			std::vector<std::string> prod_reads, ref_reads;
+			Apply(p.prod, true, op, key, prod_reads, step);
+			Apply(p.ref, false, op, key, ref_reads, step);
+			Compare(p, prod_reads, ref_reads, step);
+		}
+
+		// Close one pair and open it again: its entries must go, and the new state must not see any.
+		Pair &p = pairs[round % 2];
+		global_State *old = G(p.prod);
+		lua_close(p.prod);
+		lua_close(p.ref);
+		Check(CacheEntries(old) == 0, "a closed state left cache entries", step);
+		p = NewPair();
+		SetUp(p.prod);
+		SetUp(p.ref);
+		CheckCache(p.prod, step);
+	}
+
+	// Collections are frequent with heaps this small, and each one empties the cache, but most reads between them hit.
+	Check(hits_seen > 10000, "the production lua_getfield seldom or never used the cache");
+	for (Pair &p : pairs)
+	{
+		lua_close(p.prod);
+		lua_close(p.ref);
+	}
+	for (char *h : heap_keys)
+		std::free(h);
+	std::printf("lua_key_cache: %ld steps, %ld cache hits, all equal to upstream\n", step, hits_seen);
+	return 0;
+}

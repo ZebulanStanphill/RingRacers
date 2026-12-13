@@ -769,6 +769,21 @@ Use the CTest filter under Running to select the cases below by name.
   than by the engine's `P_GetLightZAt`; every submitted piece must have height; draw stubs check opaque/queued/fog
   dispatch, texture IDs, colormaps, and alpha. These tests verify submitted
   geometry, not Xbox visuals or performance.
+- **Lua field name cache.** `lua_key_cache` builds the real Lua core in one
+  file, compiled as C++, and runs pairs of states in lockstep. One reads
+  through the production `lua_getfield` and the other through upstream's body,
+  which interns its key on every call. After each of 200,000 seeded steps the
+  pair must agree on the value read and on the collector's and string table's
+  state (allocated bytes, threshold, estimate, debt, phase, and table size and
+  use). Before each read, every cached entry of a live state must be one of
+  its strings and not dead. The steps cover literal keys, one buffer whose
+  bytes change in place, freed and reallocated key buffers, deleted and
+  recreated keys, garbage, incremental and full collections, two production
+  states over the same cache slots, and states closed and opened again. The
+  test counts actual cache hits. Five controls remove clearing before
+  collection, clearing on close, owner checks, byte comparison, or use of
+  the cache. Each must fail.
+
 - **Lua player extra variables.** `player_extra` and `player_extra_hw` compare
   the original name scan with the extracted read and write cache probes,
   fills, and jumps. They check every field, read-only names, cache collisions,

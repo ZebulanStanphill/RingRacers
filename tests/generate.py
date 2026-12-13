@@ -181,6 +181,35 @@ def generate_mobj_fields(engine, templates, output):
                output / f"mobj_fields_{name}.cpp")
 
 
+def generate_lua_key_cache(engine, templates, output):
+    """lua_getfield's key cache on the real Lua core, with negative controls that must each fail."""
+    def text(name):
+        path = engine / "src/blua" / name
+        return f'#line 1 "{path.as_posix()}"\n' + path.read_text(encoding="utf-8")
+    parts = {"LAPI": text("lapi.c"), "LGC": text("lgc.c"), "LSTATE": text("lstate.c"), "LSTRING": text("lstring.c")}
+    # Count actual hits in the test only, including same-content buffers that share a slot.
+    parts["LSTRING"] = parts["LSTRING"].replace("return e->ts;", "return (++hits_seen, e->ts);")
+    template = templates / "lua_key_cache.cpp.in"
+    render(template, parts, output / "lua_key_cache.cpp")
+    mutations = {
+        # Keep entries across the white flip, so a string can die and be freed while cached.
+        "no_atomic_clear": ("LGC", "  luaS_clearcache(g);  /* [ZE]: Strings can become dead now", "  /* [ZE]:"),
+        # Keep a closed state's entries.
+        "no_close_clear": ("LSTATE", "  luaS_clearcache(g);  /* [ZE]: luaC_freeall", "  /* [ZE]:"),
+        # Let one state use another's entry.
+        "no_owner": ("LSTRING", "if (e->g == g) {", "if (e->g != NULL) {"),
+        # Trust the address without comparing the bytes.
+        "no_content": ("LSTRING", "if (*a == *b && (size_t)(a - getstr(e->ts)) == e->ts->tsv.len)", "if (1)"),
+        # Bypass the cache: the test must see it used.
+        "unused": ("LAPI", "luaS_newcached(L, k)", "luaS_new(L, k)"),
+    }
+    for name, (part, original, replacement) in mutations.items():
+        if parts[part].count(original) != 1:
+            raise ValueError("Could not mutate the Lua key cache: " + name)
+        render(template, {**parts, part: parts[part].replace(original, replacement)},
+               output / f"lua_key_cache_{name}.cpp")
+
+
 def generate_player_extras(engine, templates, output):
     source = Source(engine / "src/lua_playerlib.c")
     parts = {"HELPER": source.section("#define PLAYER_EXTRA_LIMIT", "static int player_get(")}
@@ -889,6 +918,7 @@ def generate(engine, output):
     generate_blended_texture(engine, templates, output)
     generate_lua_constants(engine, templates, output)
     generate_mobj_fields(engine, templates, output)
+    generate_lua_key_cache(engine, templates, output)
     generate_pathfind(engine, templates, output)
     generate_waypoint_memo(engine, templates, output)
     generate_waypoint_best(engine, templates, output)
