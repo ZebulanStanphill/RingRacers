@@ -398,14 +398,15 @@ Use the CTest filter under Running to select the cases below by name.
   radius sum fit in signed 32-bit values. The 100,000 seeded random scenarios vary
   self-collision, spectators, hitlag, collision flags, respawn through a punt
   reference, positions, and radii. The test compares the extracted early
-  distance check in isolation with a 64-bit model on every random scenario
-  and on 195 directed cases, including cases around the arithmetic limits.
+  distance check and its frozen predecessor with a 64-bit model on every
+  random scenario and on 197 directed cases, including cases around the
+  arithmetic limits.
   The model requires the early check to defer to the original guards on every
   out-of-range input. The full guard comparison also runs on seven directed cases.
   A call count confirms that a distant thing bypasses the hitlag and respawn
   helpers. Generated negative controls detect a missed skip at a touching edge
-  on either axis, an early skip when the radius sum underflows, and fall-through
-  while respawning.
+  on either axis, choosing the smaller magnitude, accepting an out-of-range
+  magnitude or an underflowing radius sum, and falling through while respawning.
 
 - **Blockmap thing walk.** `thing_walk` compares the position check's own walk over a cell's things
   (`P_BlockThingsIteratorCheck`) with a frozen copy of upstream's `P_BlockThingsIterator` calling

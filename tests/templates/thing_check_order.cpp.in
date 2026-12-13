@@ -72,7 +72,23 @@ static bool P_MobjIsReappearing(const mobj_t *thing)
 	return (P_MobjWasRemoved(punt) ? thing : punt)->reappearing;
 }
 
+// Frozen before combining the two axis checks (f94fd5dec).
+static boolean FrozenPrefilter(const mobj_t *thing)
+{
+	const INT64 blockdist = (INT64)thing->radius + g_tm.thing->radius;
+	const INT64 dx = (INT64)thing->x - g_tm.x;
+	const INT64 dy = (INT64)thing->y - g_tm.y;
+
+	if (blockdist > INT32_MAX || blockdist < INT32_MIN
+		|| dx <= INT32_MIN || dx > INT32_MAX || dy <= INT32_MIN || dy > INT32_MAX)
+		return false; // Leave it to upstream's own test.
+
+	return (dx < 0 ? -dx : dx) >= blockdist || (dy < 0 ? -dy : dy) >= blockdist;
+}
+
 @@PREFILTER@@
+@@UNCHECKED_AXES@@
+@@SMALLER_AXIS@@
 @@STRICT_PREFILTER@@
 @@UNCHECKED_RADII@@
 
@@ -191,7 +207,7 @@ static void ComparePrefilter(const Scenario &s, const WideDistance &d)
 {
 	++prefilterComparisons;
 	undefinedDistances += !d.Defined();
-	if (!PrefilterMatches(s, d, P_ThingSurelyOutOfReach))
+	if (!PrefilterMatches(s, d, P_ThingSurelyOutOfReach) || !PrefilterMatches(s, d, FrozenPrefilter))
 	{
 		std::fprintf(stderr, "Pre-filter case %u disagrees with the 64-bit model. "
 			"Radius sum=%lld, dx=%lld, dy=%lld, defined=%d, expected skip=%d.\n",
@@ -243,12 +259,14 @@ static void DirectedCases()
 	assert(!CompareGuards(touching));
 	ComparePrefilter(touching, Distance(touching));
 	assert(!PrefilterMatches(touching, Distance(touching), StrictPrefilter));
+	assert(!PrefilterMatches(touching, Distance(touching), SmallerAxisPrefilter));
 	touching.thing.x = 0;
 	touching.thing.y = -10;
 	assert(!CompareGuards(touching));
 	ComparePrefilter(touching, Distance(touching));
 	assert(!PrefilterMatches(touching, Distance(touching), StrictPrefilter));
-	std::puts("Strict pre-filter control: comparison detected a missed skip at a touching edge on each axis.");
+	assert(!PrefilterMatches(touching, Distance(touching), SmallerAxisPrefilter));
+	std::puts("Strict and smaller-axis controls each missed a touching edge on both axes.");
 
 	// A distant thing bypasses the hitlag and respawn helpers in the new order.
 	assert(!Run(touching, Production));
@@ -264,6 +282,15 @@ static void DirectedCases()
 	// With two zero deltas and a negative wide sum, omitting the sum check skips the thing.
 	assert(!d.Defined() && !PrefilterMatches(underflow, d, UncheckedRadiiPrefilter));
 	std::puts("Unchecked radii control: comparison detected a skip when the radius sum underflows.");
+
+	Scenario extreme = touching;
+	extreme.thing.x = INT32_MIN;
+	ComparePrefilter(extreme, Distance(extreme));
+	assert(!PrefilterMatches(extreme, Distance(extreme), UncheckedAxesPrefilter));
+	extreme.queryX = INT32_MAX;
+	ComparePrefilter(extreme, Distance(extreme));
+	assert(!PrefilterMatches(extreme, Distance(extreme), UncheckedAxesPrefilter));
+	std::puts("Unchecked axes skipped INT32_MIN and a difference below it despite a valid touching y.");
 
 	constexpr fixed_t half = 1 << 30;
 	constexpr std::array<fixed_t, 8> edges{INT32_MIN, -INT32_MAX, -half, -1, 0, 1, half, INT32_MAX};

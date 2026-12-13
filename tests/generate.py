@@ -992,10 +992,12 @@ def generate(engine, output):
                                     "\t// don't clip against self", "\tif (thing->flags & MF_PAPERCOLLISION)")
     prefilter = game_map.function("P_ThingSurelyOutOfReach")
     respawn_guard = "\tif (P_MobjIsReappearing(thing))\n\t\treturn BMIT_CONTINUE;"
-    touching_edge = ") >= blockdist"
-    sum_range = "blockdist > INT32_MAX || blockdist < INT32_MIN\n\t\t|| "
-    if (thing_guards.count(respawn_guard) != 1 or prefilter.count(touching_edge) != 2
-            or prefilter.count(sum_range) != 1):
+    touching_edge = "distance >= blockdist"
+    sum_range = " && blockdist >= INT32_MIN"
+    axis_range = "distance <= INT32_MAX && "
+    if (thing_guards.count(respawn_guard) != 1 or prefilter.count(touching_edge) != 1
+            or prefilter.count(sum_range) != 1 or prefilter.count(axis_range) != 1
+            or prefilter.count("ax > ay") != 1):
         raise ValueError("Could not inject the thing check order negative controls")
     render(templates / "thing_check_order.cpp.in", {
         "PREFILTER": prefilter,
@@ -1003,9 +1005,13 @@ def generate(engine, output):
         "REFERENCE": (templates.parent / "fixtures/thing-check-order-baseline.inc").read_text(encoding="utf-8"),
         "NO_RESPAWN": thing_guards.replace(respawn_guard, "\n"),
         "STRICT_PREFILTER": prefilter.replace("P_ThingSurelyOutOfReach", "StrictPrefilter")
-            .replace(touching_edge, ") > blockdist"),
+            .replace(touching_edge, "distance > blockdist"),
         "UNCHECKED_RADII": prefilter.replace("P_ThingSurelyOutOfReach", "UncheckedRadiiPrefilter")
-            .replace(sum_range, "\n\t\t"),
+            .replace(sum_range, ""),
+        "UNCHECKED_AXES": prefilter.replace("P_ThingSurelyOutOfReach", "UncheckedAxesPrefilter")
+            .replace(axis_range, ""),
+        "SMALLER_AXIS": prefilter.replace("P_ThingSurelyOutOfReach", "SmallerAxisPrefilter")
+            .replace("ax > ay", "ax < ay"),
     }, output / "thing_check_order.cpp")
     thing_walk = game_map.function("P_BlockThingsIteratorCheck")
     opening = function_section(game_map, "PIT_CheckThing", "\tif (g_tm.thing == NULL", "\t// Ignore spectators")

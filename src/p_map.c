@@ -529,11 +529,14 @@ static boolean P_ThingSurelyOutOfReach(const mobj_t *thing)
 	const INT64 dx = (INT64)thing->x - g_tm.x;
 	const INT64 dy = (INT64)thing->y - g_tm.y;
 
-	if (blockdist > INT32_MAX || blockdist < INT32_MIN
-		|| dx <= INT32_MIN || dx > INT32_MAX || dy <= INT32_MIN || dy > INT32_MAX)
-		return false; // Leave it to upstream's own test.
+	// [ZE]: The larger magnitude must fit for both differences and both absolute
+	// values to fit. It also decides whether either axis reaches the radius sum.
+	const INT64 ax = dx < 0 ? -dx : dx;
+	const INT64 ay = dy < 0 ? -dy : dy;
+	const INT64 distance = ax > ay ? ax : ay;
 
-	return (dx < 0 ? -dx : dx) >= blockdist || (dy < 0 ? -dy : dy) >= blockdist;
+	// [ZE]: A sum above INT32_MAX cannot pass both distance comparisons.
+	return distance <= INT32_MAX && distance >= blockdist && blockdist >= INT32_MIN;
 }
 
 //
