@@ -147,10 +147,11 @@ static ZE_CacheEntry *ze_cacheslot (const char *str) {
   return &ze_cache[(a ^ (a >> 8) ^ (a >> 16)) & (ZE_CACHESIZE - 1)];
 }
 
-TString *luaS_newcached (lua_State *L, const char *str) {
+/* [ZE]: Split the lookup out so a failed type check can take the
+** original API path without creating a string or changing the cache. */
+TString *luaS_probeonly (lua_State *L, const char *str) {
   global_State *g = G(L);
   ZE_CacheEntry *e = ze_cacheslot(str);
-  TString *ts;
   if (e->g == g) {
     const char *a = getstr(e->ts);
     const char *b = str;
@@ -158,8 +159,17 @@ TString *luaS_newcached (lua_State *L, const char *str) {
     if (*a == *b && (size_t)(a - getstr(e->ts)) == e->ts->tsv.len)
       return e->ts;  /* both ended together: the same bytes (see above) */
   }
+  /* [ZE]: Only luaS_newcached fills the slot on a miss. */
+  return NULL;
+}
+
+TString *luaS_newcached (lua_State *L, const char *str) {
+  TString *ts = luaS_probeonly(L, str);
+  ZE_CacheEntry *e;
+  if (ts) return ts;
+  e = ze_cacheslot(str);
   ts = luaS_new(L, str);
-  e->g = g;
+  e->g = G(L);
   e->ts = ts;
   return ts;
 }

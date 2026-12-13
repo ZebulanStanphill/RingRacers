@@ -24,6 +24,7 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     fixtures/mapped-patch-baseline.c fixtures/thing-check-order-baseline.inc fixtures/thing-walk-baseline.c fixtures/node-walk-baseline.inc fixtures/sight-lines-baseline.c fixtures/sight-nodewalk-baseline.c fixtures/waypoint-best-baseline.inc fixtures/fixed-hypot-baseline.c fixtures/angle-fixed-baseline.c fixtures/fixed-angle-baseline.c fixtures/line-opening-baseline.c fixtures/thing-dist-baseline.c fixtures/scroll-baseline.c fixtures/texture-anim-baseline.c
     "${RR_SOURCE_DIR}/src/deh_lua.c"
     "${RR_SOURCE_DIR}/src/blua/lapi.c"
+    "${RR_SOURCE_DIR}/src/blua/lauxlib.c" fixtures/lua-checkudata-baseline.c
     "${RR_SOURCE_DIR}/src/blua/lgc.c"
     "${RR_SOURCE_DIR}/src/blua/lstate.c"
     "${RR_SOURCE_DIR}/src/blua/lstring.c"
@@ -258,6 +259,13 @@ endfunction()
 lua_core_regression(lua_key_cache lua_key_cache)
 file(GLOB lua_key_cache_controls "${CMAKE_CURRENT_BINARY_DIR}/generated/lua_key_cache_*.cpp")
 foreach(control ${lua_key_cache_controls})
+    get_filename_component(control_name "${control}" NAME_WE)
+    lua_core_regression(${control_name}_control ${control_name})
+    set_tests_properties(${control_name}_control PROPERTIES PASS_REGULAR_EXPRESSION "CHECK FAILED:")
+endforeach()
+lua_core_regression(lua_userdata lua_userdata)
+file(GLOB lua_userdata_controls "${CMAKE_CURRENT_BINARY_DIR}/generated/lua_userdata_*.cpp")
+foreach(control ${lua_userdata_controls})
     get_filename_component(control_name "${control}" NAME_WE)
     lua_core_regression(${control_name}_control ${control_name})
     set_tests_properties(${control_name}_control PROPERTIES PASS_REGULAR_EXPRESSION "CHECK FAILED:")

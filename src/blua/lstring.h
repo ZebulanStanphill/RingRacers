@@ -28,6 +28,8 @@ LUAI_FUNC Udata *luaS_newudata (lua_State *L, size_t s, Table *e);
 LUAI_FUNC TString *luaS_newlstr (lua_State *L, const char *str, size_t l);
 /* [ZE]: luaS_new for a C string, through a cache of earlier results keyed by the string's address; see lstring.c. */
 LUAI_FUNC TString *luaS_newcached (lua_State *L, const char *str);
+/* [ZE]: Return a live, equal key on a hit, without interning on a miss. */
+LUAI_FUNC TString *luaS_probeonly (lua_State *L, const char *str);
 /* [ZE]: Forgets every cached result of the state. lgc.c's atomic and lstate.c's close_state call it. */
 LUAI_FUNC void luaS_clearcache (global_State *g);
 

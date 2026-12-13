@@ -796,6 +796,18 @@ Use the CTest filter under Running to select the cases below by name.
   collection, clearing on close, owner checks, byte comparison, or use of
   the cache. Each must fail.
 
+- **Lua userdata type checks.** `lua_userdata` compares the production
+  `luaL_checkudata` with its frozen earlier body on the real Lua core.
+  It checks the returned address, stack contents, exact errors, registry
+  `__index` calls, and GC and string-table accounting. Cases cover replacing
+  and removing registry entries, tables with `__eq`, table and function
+  `__index`, light userdata with a metatable, missing and invalid arguments,
+  warm and cold names, full collection, and a name buffer rewritten in place.
+  It also runs 5,000 seeded checks across main threads and coroutines and
+  verifies when the shortcut runs. Four controls accept a different
+  metatable, accept a missing raw entry, drop a stack write, or disable the
+  shortcut.
+
 - **Lua player extra variables.** `player_extra` and `player_extra_hw` compare
   the original name scan with the extracted read and write cache probes,
   fills, and jumps. They check every field, read-only names, cache collisions,

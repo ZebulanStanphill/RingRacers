@@ -573,6 +573,29 @@ LUA_API void lua_createtable (lua_State *L, int narray, int nrec) {
 }
 
 
+/* [ZE]: Collapse the two pushes, raw comparison, and pop only when
+** lua_getfield would find the current metatable directly. With a live
+** interned key the lookup cannot allocate, revive a string, or call
+** __index. Keep even the writes to the two popped stack slots. */
+void *luaA_tryudata (lua_State *L, int idx, const char *name) {
+  const TValue *obj = index2adr(L, idx);
+  const TValue *r = registry(L);
+  if (ttisuserdata(obj) && uvalue(obj)->metatable && ttistable(r)) {
+    TString *key = luaS_probeonly(L, name);
+    if (key) {
+      const TValue *v = luaH_getstr(hvalue(r), key);
+      if (ttistable(v) && hvalue(v) == uvalue(obj)->metatable) {
+        api_check(L, L->ci->top - L->top >= 2);
+        sethvalue(L, L->top, uvalue(obj)->metatable);
+        setobj2s(L, L->top + 1, v);
+        return rawuvalue(obj) + 1;
+      }
+    }
+  }
+  return NULL;
+}
+
+
 LUA_API int lua_getmetatable (lua_State *L, int objindex) {
   const TValue *obj;
   Table *mt = NULL;

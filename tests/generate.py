@@ -210,6 +210,36 @@ def generate_lua_key_cache(engine, templates, output):
                output / f"lua_key_cache_{name}.cpp")
 
 
+def generate_lua_userdata(engine, templates, output):
+    """Check the full-userdata shortcut through the public Lua auxiliary API."""
+    def text(path):
+        return f'#line 1 {json.dumps(path.as_posix())}\n' + path.read_text(encoding="utf-8")
+
+    parts = {
+        "LAPI": text(engine / "src/blua/lapi.c"),
+        "LAUXLIB": text(engine / "src/blua/lauxlib.c"),
+        "BASELINE": text(templates.parent / "fixtures/lua-checkudata-baseline.c"),
+    }
+    hit = "if (p != NULL) return p;"
+    if parts["LAUXLIB"].count(hit) != 1:
+        raise ValueError("Could not instrument the Lua userdata fast return")
+    parts["LAUXLIB"] = parts["LAUXLIB"].replace(hit, "if (p != NULL) return (++fast_hits, p);")
+    template = templates / "lua_userdata.cpp.in"
+    render(template, parts, output / "lua_userdata.cpp")
+    guard = "if (ttistable(v) && hvalue(v) == uvalue(obj)->metatable) {"
+    mutations = {
+        "different_metatable": ("LAPI", guard, "if (ttistable(v)) {"),
+        "skip_index": ("LAPI", guard, "if (ttisnil(v)) return rawuvalue(obj) + 1;\n      " + guard),
+        "no_scratch": ("LAPI", "setobj2s(L, L->top + 1, v);", ""),
+        "unused": ("LAUXLIB", "void *p = luaA_tryudata(L, ud, tname);", "void *p = NULL;"),
+    }
+    for name, (part, original, replacement) in mutations.items():
+        if parts[part].count(original) != 1:
+            raise ValueError("Could not mutate the Lua userdata checker: " + name)
+        render(template, {**parts, part: parts[part].replace(original, replacement)},
+               output / f"lua_userdata_{name}.cpp")
+
+
 def generate_player_extras(engine, templates, output):
     source = Source(engine / "src/lua_playerlib.c")
     parts = {"HELPER": source.section("#define PLAYER_EXTRA_LIMIT", "static int player_get(")}
@@ -930,6 +960,7 @@ def generate(engine, output):
     generate_lua_constants(engine, templates, output)
     generate_mobj_fields(engine, templates, output)
     generate_lua_key_cache(engine, templates, output)
+    generate_lua_userdata(engine, templates, output)
     generate_pathfind(engine, templates, output)
     generate_waypoint_memo(engine, templates, output)
     generate_waypoint_best(engine, templates, output)

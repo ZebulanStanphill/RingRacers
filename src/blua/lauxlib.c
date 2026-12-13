@@ -13,8 +13,8 @@
 #include <string.h>
 
 
-/* This file uses only the official API of Lua.
-** Any function declared here could be written as an application function.
+/* [ZE]: luaL_checkudata can use a private helper for an exact match.
+** The remaining auxiliary functions only use the official API.
 */
 
 #define lauxlib_c
@@ -23,6 +23,7 @@
 #include "lua.h"
 
 #include "lauxlib.h"
+#include "lapi.h"  /* [ZE]: luaA_tryudata */
 
 
 #define FREELIST_REF	0	/* free list of references */
@@ -122,7 +123,10 @@ LUALIB_API int luaL_newmetatable (lua_State *L, const char *tname) {
 
 
 LUALIB_API void *luaL_checkudata (lua_State *L, int ud, const char *tname) {
-  void *p = lua_touserdata(L, ud);
+  /* [ZE]: All other cases, including registry __index, use the original code. */
+  void *p = luaA_tryudata(L, ud, tname);
+  if (p != NULL) return p;
+  p = lua_touserdata(L, ud);
   if (p != NULL) {  /* value is a userdata? */
     if (lua_getmetatable(L, ud)) {  /* does it have a metatable? */
       lua_getfield(L, LUA_REGISTRYINDEX, tname);  /* get correct metatable */

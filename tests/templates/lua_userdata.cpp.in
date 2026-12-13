@@ -1,0 +1,323 @@
+// Compare the public userdata checker with the earlier implementation on the real Lua core.
+#include <array>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <string>
+
+static int fast_hits;
+@@LAPI@@
+@@LAUXLIB@@
+#include "blua/lcode.c"
+#include "blua/ldebug.c"
+#include "blua/ldo.c"
+#include "blua/ldump.c"
+#include "blua/lfunc.c"
+#include "blua/lgc.c"
+#include "blua/llex.c"
+#include "blua/lmem.c"
+#include "blua/lobject.c"
+#include "blua/lopcodes.c"
+#include "blua/lparser.c"
+#include "blua/lstate.c"
+#include "blua/lstring.c"
+#include "blua/ltable.c"
+#include "blua/ltm.c"
+#include "blua/lundump.c"
+#include "blua/lvm.c"
+#include "blua/lzio.c"
+
+@@BASELINE@@
+
+enum class Object { Full, Bare, Wrong, Light, Table, Nil, Absent, ZeroSize };
+enum class Mapping { Match, Other, Number, Missing };
+enum class Index { None, Function, Table, Error, NonTableRegistry };
+enum class Cache { Cold, Warm, Collect, Renamed };
+
+struct Scenario
+{
+	Object object;
+	Mapping mapping = Mapping::Match;
+	Index fallback = Index::None;
+	Cache cache = Cache::Warm;
+	bool relative = false;
+};
+
+static int step;
+static const char name[] = "MOBJ_T*";
+static const char alternate[] = "LINE_T*";
+static int light;
+
+static void Check(bool ok, const char *what)
+{
+	if (!ok)
+	{
+		std::fprintf(stderr, "CHECK FAILED: %s (step %d)\n", what, step);
+		std::exit(1);
+	}
+}
+
+struct Context
+{
+	Scenario scenario;
+	bool production;
+	int index_calls = 0;
+	bool returned_argument = false;
+	bool same_stack = false;
+	bool same_scratch = false;
+};
+
+static Context &GetContext(lua_State *L)
+{
+	return *static_cast<Context *>(lua_touserdata(L, lua_upvalueindex(1)));
+}
+
+static int RegistryIndex(lua_State *L)
+{
+	Context &context = GetContext(L);
+	++context.index_calls;
+	const char *key = lua_tostring(L, 2);
+	Check(lua_rawequal(L, 1, LUA_REGISTRYINDEX) && key != nullptr && std::strcmp(key, name) == 0,
+		"registry __index received different arguments");
+	if (context.scenario.fallback == Index::Error)
+		return luaL_error(L, "registry lookup failed");
+	lua_rawgeti(L, LUA_GLOBALSINDEX, 1);
+	return 1;
+}
+
+static int AlwaysEqual(lua_State *L)
+{
+	lua_pushboolean(L, 1);
+	return 1;
+}
+
+static lua_State *NewState()
+{
+	lua_State *L = luaL_newstate();
+	Check(L != nullptr, "luaL_newstate failed");
+	lua_newtable(L);
+	lua_pushcfunction(L, AlwaysEqual);
+	lua_setfield(L, -2, "__eq");
+	for (int i = 1; i <= 2; ++i)
+	{
+		lua_newtable(L);
+		lua_pushvalue(L, -2);
+		lua_setmetatable(L, -2);
+		lua_rawseti(L, LUA_GLOBALSINDEX, i);
+	}
+	lua_pop(L, 1);
+	return L;
+}
+
+static int CheckType(lua_State *L)
+{
+	Context &context = GetContext(L);
+	const Scenario &s = context.scenario;
+	int count = lua_gettop(L);
+	int idx = s.relative ? -1 : 2;
+	void *argument = lua_touserdata(L, idx);
+
+	char buffer[sizeof name];
+	const char *requested = name;
+	luaS_clearcache(G(L));
+	switch (s.cache)
+	{
+		case Cache::Cold: break;
+		case Cache::Warm:
+			luaS_newcached(L, requested);
+			break;
+		case Cache::Collect:
+			luaS_newcached(L, requested);
+			lua_gc(L, LUA_GCCOLLECT, 0);
+			break;
+		case Cache::Renamed:
+			std::strcpy(buffer, alternate);
+			luaS_newcached(L, buffer);
+			std::strcpy(buffer, name);
+			requested = buffer;
+			break;
+	}
+
+	lua_pushnil(L);
+	lua_pushnil(L);
+	lua_pop(L, 2);
+	void *p = context.production ? luaL_checkudata(L, idx, requested) : BaselineCheckUdata(L, idx, requested);
+	context.returned_argument = p == argument && p != nullptr;
+	context.same_stack = lua_gettop(L) == count && lua_tointeger(L, 1) == 719
+		&& lua_touserdata(L, idx) == argument;
+	context.same_scratch = ttistable(L->top) && ttistable(L->top + 1)
+		&& hvalue(L->top) == hvalue(L->top + 1);
+	return 0;
+}
+
+static void SetRegistry(lua_State *L, Context &context)
+{
+	const Scenario &s = context.scenario;
+	lua_pushstring(L, name);
+	switch (s.mapping)
+	{
+		case Mapping::Match: lua_rawgeti(L, LUA_GLOBALSINDEX, 1); break;
+		case Mapping::Other: lua_rawgeti(L, LUA_GLOBALSINDEX, 2); break;
+		case Mapping::Number: lua_pushinteger(L, 23); break;
+		case Mapping::Missing: lua_pushnil(L); break;
+	}
+	lua_rawset(L, LUA_REGISTRYINDEX);
+	lua_pushstring(L, alternate);
+	lua_rawgeti(L, LUA_GLOBALSINDEX, 1);
+	lua_rawset(L, LUA_REGISTRYINDEX);
+
+	lua_newtable(L);
+	switch (s.fallback)
+	{
+		case Index::Function:
+		case Index::Error:
+			lua_pushlightuserdata(L, &context);
+			lua_pushcclosure(L, RegistryIndex, 1);
+			lua_setfield(L, -2, "__index");
+			break;
+		case Index::Table:
+			lua_newtable(L);
+			lua_rawgeti(L, LUA_GLOBALSINDEX, 1);
+			lua_setfield(L, -2, name);
+			lua_setfield(L, -2, "__index");
+			break;
+		default: break;
+	}
+	lua_setmetatable(L, LUA_REGISTRYINDEX);
+}
+
+static void PushObject(lua_State *L, Object object)
+{
+	switch (object)
+	{
+		case Object::Absent: return;
+		case Object::Nil: lua_pushnil(L); return;
+		case Object::Table: lua_newtable(L); break;
+		case Object::Light: lua_pushlightuserdata(L, &light); break;
+		case Object::ZeroSize: lua_newuserdata(L, 0); break;
+		default: lua_newuserdata(L, sizeof(int)); break;
+	}
+	if (object != Object::Bare)
+	{
+		lua_rawgeti(L, LUA_GLOBALSINDEX, object == Object::Wrong ? 2 : 1);
+		lua_setmetatable(L, -2);
+	}
+}
+
+struct Result
+{
+	int status;
+	std::string error;
+	std::array<size_t, 7> gc;
+	int index_calls;
+	bool returned_argument;
+	bool same_stack;
+	bool same_scratch;
+	bool fast;
+};
+
+static Result Run(lua_State *L, const Scenario &s, bool production)
+{
+	Context context{s, production};
+	SetRegistry(L, context);
+	lua_pushvalue(L, LUA_REGISTRYINDEX);
+	if (s.fallback == Index::NonTableRegistry)
+	{
+		lua_pushnil(L);
+		lua_replace(L, LUA_REGISTRYINDEX);
+	}
+	lua_pushlightuserdata(L, &context);
+	lua_pushcclosure(L, CheckType, 1);
+	lua_pushinteger(L, 719);
+	PushObject(L, s.object);
+	fast_hits = 0;
+	int status = lua_pcall(L, s.object == Object::Absent ? 1 : 2, 0, 0);
+	const bool fast = fast_hits != 0;
+	std::string error;
+	if (status != 0)
+	{
+		Check(lua_type(L, -1) == LUA_TSTRING, "userdata check raised a non-string error");
+		error = lua_tostring(L, -1);
+		lua_pop(L, 1);
+	}
+	lua_replace(L, LUA_REGISTRYINDEX);
+	Check(lua_gettop(L) == 0, "protected call left a different stack height");
+	global_State *g = G(L);
+	return {status, error, {g->totalbytes, g->GCthreshold, g->estimate, g->gcdept,
+		static_cast<size_t>(g->gcstate), static_cast<size_t>(g->strt.size),
+		static_cast<size_t>(g->strt.nuse)}, context.index_calls, context.returned_argument,
+		context.same_stack, context.same_scratch, fast};
+}
+
+static void Compare(lua_State *prod, lua_State *ref, const Scenario &s)
+{
+	++step;
+	Result actual = Run(prod, s, true);
+	Result expected = Run(ref, s, false);
+	Check(actual.status == expected.status && actual.error == expected.error,
+		"userdata check returned a different status or error");
+	Check(actual.index_calls == expected.index_calls, "userdata check changed registry __index calls");
+	if (actual.status == 0)
+	{
+		Check(actual.returned_argument && expected.returned_argument, "userdata check returned a different pointer");
+		Check(actual.same_stack && expected.same_stack, "userdata check changed the visible stack");
+		Check(actual.same_scratch && expected.same_scratch, "userdata check left different metatable slots");
+	}
+	Check(actual.gc == expected.gc, "userdata check changed GC or string table accounting");
+	bool raw_match = ((s.object == Object::Full || s.object == Object::ZeroSize) && s.mapping == Mapping::Match)
+		|| (s.object == Object::Wrong && s.mapping == Mapping::Other);
+	bool should_hit = raw_match && s.fallback != Index::NonTableRegistry && s.cache == Cache::Warm;
+	Check(actual.fast == should_hit, "userdata check used a different path");
+}
+
+int main()
+{
+	lua_State *prod = NewState();
+	lua_State *ref = NewState();
+	lua_State *prod_thread = lua_newthread(prod);
+	lua_State *ref_thread = lua_newthread(ref);
+	lua_rawseti(prod, LUA_GLOBALSINDEX, 3);
+	lua_rawseti(ref, LUA_GLOBALSINDEX, 3);
+
+	const Scenario fixed[] = {
+		{Object::Full, Mapping::Match, Index::None, Cache::Cold},
+		{Object::Full},
+		{Object::Full, Mapping::Other},
+		{Object::Full, Mapping::Number, Index::Function},
+		{Object::Full, Mapping::Missing, Index::Function},
+		{Object::Full, Mapping::Missing, Index::Table},
+		{Object::Full, Mapping::Missing, Index::Error},
+		{Object::Full, Mapping::Missing},
+		{Object::Full, Mapping::Match, Index::NonTableRegistry},
+		{Object::Full, Mapping::Match, Index::None, Cache::Collect, true},
+		{Object::Full, Mapping::Other, Index::None, Cache::Renamed},
+		{Object::ZeroSize},
+		{Object::Wrong},
+		{Object::Wrong, Mapping::Other},
+		{Object::Bare},
+		{Object::Light},
+		{Object::Table},
+		{Object::Nil},
+		{Object::Absent},
+	};
+	for (const Scenario &s : fixed)
+		Compare(prod, ref, s);
+
+	std::mt19937 rng(0x5eedda7a);
+	for (int i = 0; i < 5000; ++i)
+	{
+		Scenario s{static_cast<Object>(rng() % 8), static_cast<Mapping>(rng() % 4),
+			static_cast<Index>(rng() % 5), static_cast<Cache>(rng() % 4), (rng() % 2) != 0};
+		if (s.object == Object::Absent)
+			s.relative = false;
+		if (rng() % 2)
+			Compare(prod_thread, ref_thread, s);
+		else
+			Compare(prod, ref, s);
+	}
+
+	lua_close(prod);
+	lua_close(ref);
+	std::printf("lua_userdata: %d comparisons match the earlier checker\n", step);
+}

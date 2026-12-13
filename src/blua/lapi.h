@@ -11,6 +11,8 @@
 #include "lobject.h"
 
 
+/* [ZE]: Try the side-effect-free success case of luaL_checkudata. */
+LUAI_FUNC void *luaA_tryudata (lua_State *L, int idx, const char *name);
 LUAI_FUNC void luaA_pushobject (lua_State *L, const TValue *o);
 
 #endif
