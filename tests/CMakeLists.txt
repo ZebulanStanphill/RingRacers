@@ -58,7 +58,7 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     "${RR_SOURCE_DIR}/src/g_game.c"
     "${RR_SOURCE_DIR}/src/r_debug.cpp"
     "${RR_SOURCE_DIR}/src/r_main.cpp"
-    "${RR_SOURCE_DIR}/src/r_fps.cpp"
+    "${RR_SOURCE_DIR}/src/r_fps.cpp" fixtures/mobj-interpolation-baseline.cpp
     "${RR_SOURCE_DIR}/src/v_video.cpp"
     "${RR_SOURCE_DIR}/src/hardware/hw_bsp.c"
     "${RR_SOURCE_DIR}/src/hardware/hw_glob.h"
@@ -250,6 +250,7 @@ foreach(control ${sector_actions_fast_controls})
     regression(${control_name}_control ${control_name})
     set_tests_properties(${control_name}_control PROPERTIES PASS_REGULAR_EXPRESSION "CHECK FAILED:")
 endforeach()
+regression(mobj_interpolation mobj_interpolation)
 regression(interp_static interp_static)
 # The same test against copies of the production text with one piece of the shortcut's condition broken each (tests/generate.py)
 file(GLOB interp_static_controls "${CMAKE_CURRENT_BINARY_DIR}/generated/interp_static_*.cpp")

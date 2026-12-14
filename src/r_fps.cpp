@@ -14,6 +14,7 @@
 /// \brief Uncapped framerate stuff.
 
 #include "r_fps.h"
+#include "m_prefetch.h" // [ZE]: Read ahead in the interpolation list.
 
 #include <vector>
 
@@ -723,11 +724,39 @@ void R_InitMobjInterpolators(void)
 	interpolated_mobjs.clear();
 }
 
+// [ZE]: Ask for the lines used by removal, history, and reset checks.
+// The update never changes the vector or the lifetime of an object.
+static inline void R_PrefetchInterpolator(size_t i)
+{
+	constexpr size_t ahead = 8;
+	if (interpolated_mobjs.size() - i > ahead)
+		M_PrefetchBytes(interpolated_mobjs[i + ahead], offsetof(mobj_t, resetinterp) + sizeof(boolean));
+}
+
+// [ZE]: A stationary object can still have a different second sample.
+// Keep the full reset for players (including their draw angles) and
+// newly added objects. Check the actual fields every time, even after
+// a stationary tic, because scripts can change them independently.
+static inline bool R_InterpolationUnchanged(const mobj_t *m)
+{
+	return m->x == m->old_x && m->y == m->old_y && m->z == m->old_z
+		&& m->angle == m->old_angle && m->pitch == m->old_pitch && m->roll == m->old_roll
+		&& m->scale == m->old_scale && !m->player && !m->resetinterp
+		&& m->old_x == m->old_x2 && m->old_y == m->old_y2 && m->old_z == m->old_z2
+		&& m->old_angle == m->old_angle2 && m->old_pitch == m->old_pitch2 && m->old_roll == m->old_roll2
+		&& m->old_scale == m->old_scale2
+		&& m->spritexscale == m->old_spritexscale && m->spriteyscale == m->old_spriteyscale
+		&& m->spritexoffset == m->old_spritexoffset && m->spriteyoffset == m->old_spriteyoffset;
+}
+
 void R_UpdateMobjInterpolators(void)
 {
-	for (mobj_t* mobj : interpolated_mobjs)
+	// [ZE]: Replace the range loop with the same walk by index for lookahead.
+	for (size_t i = 0; i < interpolated_mobjs.size(); ++i)
 	{
-		if (!P_MobjWasRemoved(mobj))
+		R_PrefetchInterpolator(i);
+		mobj_t *mobj = interpolated_mobjs[i];
+		if (!P_MobjWasRemoved(mobj) && !R_InterpolationUnchanged(mobj))
 			R_ResetMobjInterpolationState(mobj);
 	}
 }
