@@ -24,6 +24,7 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     fixtures/mapped-patch-baseline.c fixtures/thing-check-order-baseline.inc fixtures/thing-walk-baseline.c fixtures/node-walk-baseline.inc fixtures/sight-lines-baseline.c fixtures/sight-nodewalk-baseline.c fixtures/waypoint-best-baseline.inc fixtures/fixed-hypot-baseline.c fixtures/angle-fixed-baseline.c fixtures/fixed-angle-baseline.c fixtures/line-opening-baseline.c fixtures/thing-dist-baseline.c fixtures/scroll-baseline.c fixtures/texture-anim-baseline.c
     "${RR_SOURCE_DIR}/src/d_netfil.c"
     "${RR_SOURCE_DIR}/src/filesrch.c"
+    "${RR_SOURCE_DIR}/src/w_wad.cpp"
     "${RR_SOURCE_DIR}/src/deh_lua.c"
     "${RR_SOURCE_DIR}/src/blua/lapi.c"
     "${RR_SOURCE_DIR}/src/blua/lauxlib.c" fixtures/lua-checkudata-baseline.c
@@ -151,6 +152,10 @@ target_sources(md5_stream PRIVATE md5-stream.c)
 configure_file(md5-cache.cpp generated/md5-cache.cpp COPYONLY)
 regression(md5_cache md5-cache STDC_HEADERS)
 target_sources(md5_cache PRIVATE "${RR_SOURCE_DIR}/src/md5.c")
+
+regression(archive_load archive-load STDC_HEADERS HAVE_ZLIB)
+target_sources(archive_load PRIVATE "${RR_SOURCE_DIR}/src/md5.c" "${RR_SOURCE_DIR}/src/md5_cache.cpp")
+target_include_directories(archive_load PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 
 configure_file(filesearch.cpp generated/filesearch.cpp COPYONLY)
 regression(filesearch filesearch)

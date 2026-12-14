@@ -195,6 +195,8 @@ VibeRant aims to match Software. The following differences are intentional and c
 
 ## Files and startup
 
+- **Loading WAD and PK3 files** *(untested on Xbox)*. The game reads each directory once when adding a file and keeps all its lump names in one allocation. This saves a second trip through the archive and leaves fewer memory blocks to visit during races.
+
 - **Windows save paths**. On Windows desktop, the save and backup code now uses the same code page as the game's normal file operations. A non-ASCII path that also happened to be valid UTF-8 could point to the wrong folder, making saves appear missing or preventing a config rename. Xbox paths are unchanged.
 - **Save recovery messages** *(untested on Xbox)*. On every platform, an error loading game data or profiles now explains how to move both the primary file and its backup aside. Moving just the primary could leave the game trying the same damaged backup at every launch.
 - **Game data backups for mods** *(untested on Xbox)*. On every platform, a mod and `-gamedata` can use the same filename for different time attack folders. If recovery finds a backup for the other folder, the game stops and explains how to move the files aside. This keeps the other mod’s progress safe. Previously, the game could restore that backup at every launch and then reject it as corrupt.

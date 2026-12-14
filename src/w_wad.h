@@ -128,6 +128,7 @@ struct wadfile_t
 	char *filename;
 	restype_t type;
 	lumpinfo_t *lumpinfo;
+	char *lumpnamebuf; // [ZE]: Owns all longname and fullname strings.
 	lumpcache_t *lumpcache;
 	lumpcache_t *patchcache;
 	UINT16 numlumps; // this wad's number of resources

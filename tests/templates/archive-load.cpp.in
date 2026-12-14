@@ -1,0 +1,375 @@
+#include <algorithm>
+#include <cassert>
+#include <cstdarg>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <string>
+#include <vector>
+#include "doomdef.h"
+#include "cxxutil.hpp"
+#include "w_wad.h"
+#include "z_zone.h"
+#include "md5.h"
+#include "md5_cache.h"
+
+namespace fs = std::filesystem;
+extern "C" { char srb2home[256] = ""; }
+UINT16 numwadfiles;
+wadfile_t *wadfiles[MAX_WADFILES];
+static lumpnum_t wadnamelump;
+static FILE *g_shaderspk3file;
+static UINT16 g_shaderspk3numlumps;
+static lumpinfo_t *g_shaderspk3lumps;
+static char *g_shaderspk3names;
+static std::vector<int> g_lumpNameIndex, g_folderStarts;
+static int refreshdirmenu, modified, saved, hashes;
+static char *refreshdirname;
+static bool dirmenu;
+static struct Game { bool everloadedaddon; } data, *gamedata = &data;
+static std::vector<std::string> alerts;
+static std::map<void *, size_t> live;
+static int allocations;
+
+void *Z_Malloc2(size_t n, INT32, void *user, INT32, const char *, INT32)
+{
+	void *p = malloc(n ? n : 1);
+	assert(p && live.emplace(p, n).second);
+	if (user)
+		*static_cast<void **>(user) = p;
+	++allocations;
+	return p;
+}
+void *Z_Calloc2(size_t n, INT32 t, void *user, INT32 a, const char *file, INT32 line)
+{
+	return memset(Z_Malloc2(n, t, user, a, file, line), 0, n);
+}
+char *Z_StrDup(const char *name)
+{
+	return strcpy(static_cast<char *>(Z_Malloc(strlen(name) + 1, PU_STATIC, nullptr)), name);
+}
+void Z_Free2(void *p, const char *, INT32)
+{
+	if (p)
+		assert(live.erase(p) == 1);
+	free(p);
+}
+
+void CONS_Alert(alerttype_t, const char *fmt, ...)
+{
+	char msg[1024];
+	va_list args;
+	va_start(args, fmt);
+	vsnprintf(msg, sizeof msg, fmt, args);
+	va_end(args);
+	alerts.emplace_back(msg);
+}
+void CONS_Printf(const char *, ...) {}
+void CONS_Debug(UINT32, const char *, ...) {}
+void I_Error(const char *message, ...) { throw std::string(message); }
+FILE *W_OpenWadFile(const char **path, const char *, boolean) { return fopen(*path, "rb"); }
+static int W_MakeFileMD5(const char *path, void *out)
+{
+	++hashes;
+	return M_GetFileMD5(path, out);
+}
+static void PrintMD5String(const UINT8 *, char *out) { *out = 0; }
+#define M_FileError(file) (ferror(file) ? "error" : "end-of-file")
+#define WADNAMECHECK(name) (!strncmp(name, "WADNAME", 7))
+#define nameonly(x) ((void)0)
+#define findfile(...) false
+#define REFRESHDIR_NORMAL 0
+#define REFRESHDIR_ADDFILE 1
+#define REFRESHDIR_MAX 2
+#define M_UpdateUnlockablesAndExtraEmblems(...) ((void)0)
+#define G_SaveGameData() (++saved)
+#define G_SetGameModified(...) (++modified)
+#define M_Memcpy memcpy
+
+struct IO
+{
+	int localReads = 0, localSeeks = 0, centralReads = 0, wadHeaders = 0;
+};
+static IO io;
+static std::vector<long> locals;
+static long central;
+static int seek(FILE *fp, long off, int origin)
+{
+	if (origin == SEEK_SET && std::find(locals.begin(), locals.end(), off) != locals.end())
+		++io.localSeeks;
+	return fseek(fp, off, origin);
+}
+static size_t readBytes(void *p, size_t size, size_t count, FILE *fp)
+{
+	if (size * count == 30 && std::find(locals.begin(), locals.end(), ftell(fp)) != locals.end())
+		++io.localReads;
+	if (ftell(fp) == central)
+		++io.centralReads;
+	if (size * count == sizeof(wadinfo_t) && ftell(fp) == 0)
+		++io.wadHeaders;
+	return fread(p, size, count, fp);
+}
+
+#define fseek seek
+#define fread readBytes
+@@TYPES@@
+@@READERS@@
+@@VERIFY@@
+@@INIT@@
+	// Stop after publication, before the game's metadata, Lua, and graphics hooks.
+	wadfiles[numwadfiles++] = wadfile;
+	return numlumps;
+}
+@@SHUTDOWN@@
+@@SHADER@@
+
+namespace frozen
+{
+// The original strlcpy reads beyond a length-delimited ZIP name to
+// compute an unused return value. Copy exactly the bytes it would keep.
+static void copyName(char *to, const char *from, size_t n)
+{
+	strncpy(to, from, n - 1);
+	to[n - 1] = 0;
+}
+#define strlcpy copyName
+#define W_VerifyName FrozenVerifyName
+#include "fixtures/archive-baseline.inc"
+#undef strlcpy
+#undef W_VerifyName
+}
+#undef fseek
+#undef fread
+
+using Bytes = std::vector<char>;
+template<class T> static void append(Bytes &out, const T &entry)
+{
+	const char *p = reinterpret_cast<const char *>(&entry);
+	out.insert(out.end(), p, p + sizeof entry);
+}
+static void write(const char *path, const Bytes &bytes)
+{
+	assert(std::ofstream(path, std::ios::binary).write(bytes.data(), bytes.size()));
+}
+static Bytes zip(const std::vector<std::string> &names, int method = 0)
+{
+	locals.clear();
+	Bytes bytes, cd;
+	for (auto &name : names)
+	{
+		locals.push_back(bytes.size());
+		zlentry_t local{};
+		memcpy(local.signature, "PK\x03\x04", 4);
+		local.namelen = name.size();
+		local.xtralen = 3;
+		local.compsize = local.size = 4;
+		local.compression = method;
+		zentry_t entry{};
+		memcpy(entry.signature, "PK\x01\x02", 4);
+		entry.offset = bytes.size();
+		entry.compsize = local.compsize;
+		entry.size = method ? 10 : 4;
+		entry.namelen = name.size();
+		entry.compression = method;
+		entry.commlen = 1;
+		append(bytes, local);
+		bytes.insert(bytes.end(), name.begin(), name.end());
+		bytes.insert(bytes.end(), {'x','t','r','d','a','t','a'});
+		append(cd, entry);
+		cd.insert(cd.end(), name.begin(), name.end());
+		cd.push_back(0);
+	}
+	zend_t end{};
+	memcpy(end.signature, "PK\x05\x06", 4);
+	central = bytes.size();
+	end.cdiroffset = central;
+	end.cdirsize = cd.size();
+	end.entries = names.size();
+	bytes.insert(bytes.end(), cd.begin(), cd.end());
+	append(bytes, end);
+	return bytes;
+}
+static Bytes wad(const std::vector<std::string> &names, bool compressed = false)
+{
+	locals.clear();
+	Bytes bytes;
+	wadinfo_t header{};
+	memcpy(header.identification, compressed ? "ZWAD" : "PWAD", 4);
+	header.numlumps = names.size();
+	header.infotableofs = central = sizeof header + 8;
+	append(bytes, header);
+	append(bytes, UINT32{12});
+	append(bytes, UINT32{0});
+	for (auto &name : names)
+	{
+		filelump_t entry{};
+		entry.filepos = sizeof header;
+		entry.size = name == "EMPTY" ? 0 : 8;
+		strncpy(entry.name, name.c_str(), 8);
+		append(bytes, entry);
+	}
+	return bytes;
+}
+
+static bool same(const lumpinfo_t &a, const lumpinfo_t &b)
+{
+	return !memcmp(a.name, b.name, 9) && !strcmp(a.longname, b.longname)
+		&& !strcmp(a.fullname, b.fullname) && a.hash == b.hash && a.position == b.position
+		&& a.disksize == b.disksize && a.size == b.size && a.compression == b.compression;
+}
+static void shutdown()
+{
+	W_Shutdown();
+	numwadfiles = 0;
+	assert(live.empty());
+}
+static void compare(const char *path, const Bytes &bytes, int expected, bool valid = true)
+{
+	M_SetMD5CachePath("");
+	write(path, bytes);
+	FILE *fp = fopen(path, "rb");
+	assert(fp);
+	const bool pk3 = ResourceFileDetect(path) == RET_PK3;
+	alerts.clear();
+	io = {};
+	wadnamelump = LUMPERROR;
+	int status = frozen::W_VerifyNMUSlumps(path, fp, false);
+	assert(status == expected);
+	UINT16 count = 0;
+	lumpinfo_t *old = nullptr;
+	if (status != -1)
+		old = pk3 ? frozen::ResGetLumpsZip(fp, &count) : frozen::ResGetLumpsWad(fp, &count, path);
+	assert(bool(old) == valid);
+	auto oldIO = io;
+	auto oldAlerts = alerts;
+	auto oldWadname = wadnamelump;
+	// The frozen error paths can lose earlier strings. Account for and
+	// dispose of those separately so they cannot hide production leaks.
+	auto original = live;
+	live.clear();
+	alerts.clear();
+	wadnamelump = LUMPERROR;
+	rewind(fp);
+	allocations = 0;
+	assert(W_VerifyNMUSlumps(path, fp, false) == status);
+	assert(ftell(fp) == 0 && live.empty() && !allocations); // Before Z_Init.
+	fclose(fp);
+	alerts.clear();
+	io = {};
+	data = {};
+	allocations = modified = saved = hashes = 0;
+	UINT16 result = W_InitFile(path, false, false, nullptr);
+	assert(alerts == oldAlerts && wadnamelump == oldWadname);
+	assert(hashes == (status != -1) && saved == hashes && data.everloadedaddon == bool(saved));
+	assert(modified == (valid && !status));
+	if (valid)
+	{
+		assert(result == count && numwadfiles == 1 && wadfiles[0]->important == !status);
+		assert(allocations == 4); // Directory, arena, wadfile, and filename.
+		auto *names = wadfiles[0]->lumpnamebuf;
+		for (UINT16 i = 0; i < count; ++i)
+		{
+			auto &lump = wadfiles[0]->lumpinfo[i];
+			for (char *name : {lump.longname, lump.fullname})
+				assert(name >= names && name + strlen(name) < names + live.at(names));
+			assert(same(lump, old[i]));
+			auto changed = lump;
+			++changed.position;
+			assert(!same(changed, old[i]));
+			changed = lump;
+			changed.hash ^= 1;
+			assert(!same(changed, old[i]));
+		}
+		if (pk3)
+		{
+			assert(io.centralReads == 1 && oldIO.centralReads == 2);
+			// Offset zero also occurs during the end-signature search and rewind.
+			assert(io.localReads == count && oldIO.localReads == 2 * count);
+			assert(oldIO.localSeeks == io.localSeeks + count + 1);
+		}
+		else
+			assert(io.wadHeaders == 1 && oldIO.wadHeaders == 2);
+		shutdown();
+	}
+	else
+		assert(result == INT16_MAX && !numwadfiles && live.empty());
+	for (auto &block : original)
+		free(block.first);
+}
+
+int main()
+{
+	char temp[] = "/tmp/rr-archive-XXXXXX";
+	auto cwd = fs::current_path();
+	assert(mkdtemp(temp));
+	fs::current_path(temp);
+	const char *pk3 = "test.pk3";
+	const char *file = "GreenHills.beta3.wad";
+	compare(pk3, zip({"Music/", "Music/O_track.ogg", "DSBEEP", "modinfo.txt"}), 1);
+	compare(pk3, zip({"Lua/", "Lua/O_track.ogg"}), 0);
+	compare(pk3, zip({"Textures/DSBEEP"}), 0);
+	compare(pk3, zip({"Music/O_track.ogg", "maps/Long.Name.ext", "NoExtension", ".hidden"}), 0);
+	for (int method : {8, 14, 99})
+		compare(pk3, zip({"O_song"}, method), 1);
+	// SHORT is signed in the original byte count. A long final comment
+	// affects the hole check even though it fits in the ZIP record.
+	auto longComment = zip({"O_track"});
+	UINT16 commentSize = 32768;
+	memcpy(longComment.data() + central + offsetof(zentry_t, commlen), &commentSize, sizeof commentSize);
+	longComment.insert(longComment.end() - sizeof(zend_t), commentSize - 1, 'c');
+	UINT32 directorySize = longComment.size() - central - sizeof(zend_t);
+	memcpy(longComment.data() + longComment.size() - sizeof(zend_t) + offsetof(zend_t, cdirsize),
+		&directorySize, sizeof directorySize);
+	compare(pk3, longComment, -1, false);
+	auto bad = zip({"O_track"});
+	++bad[central + offsetof(zentry_t, commlen)];
+	compare(pk3, bad, -1, false);
+	bad = zip({"O_a", "DSb"}, 99);
+	bad[central + sizeof(zentry_t) + 4] = '!';
+	compare(pk3, bad, 1, false);
+	bad = zip({"DSb"});
+	bad.push_back('!');
+	compare(pk3, bad, -1, false);
+	bad = zip({"O_a"});
+	++bad[offsetof(zlentry_t, compsize)];
+	compare(pk3, bad, -1, false);
+	bad = zip({"O_bad"});
+	memset(&bad[central + offsetof(zentry_t, offset)], 0x7f, 4);
+	compare(pk3, bad, 1, false);
+	compare(pk3, Bytes(16, 'x'), 1, false);
+	compare(file, wad({"O_TRACK", "EMPTY", "DSBEEP"}), 1);
+	compare(file, wad({"WADNAME", "MAP01", "12345678"}), 0);
+	compare(file, wad({"O_TRACK", "DSBEEP"}, true), 1);
+	bad = wad({"O_TRACK"});
+	bad.pop_back();
+	compare(file, bad, 1, false);
+	compare(file, Bytes(12, 0), 1, false);
+
+	// A rejected duplicate never commits WADNAME or warns for unsupported methods.
+	for (auto path : {file, pk3})
+	{
+		write(path, path == file ? wad({"WADNAME"}) : zip({"O_song"}, 99));
+		assert(W_InitFile(path, false, false, nullptr) == 1);
+		auto before = live;
+		data = {};
+		wadnamelump = LUMPERROR;
+		alerts.clear();
+		assert(W_InitFile(path, false, false, nullptr) == INT16_MAX);
+		assert(!data.everloadedaddon && wadnamelump == LUMPERROR && live == before);
+		assert(alerts.size() == 1 && alerts[0].find("already loaded") != std::string::npos);
+		assert(W_InitFile(path, false, false, "00000000000000000000000000000000") == INT16_MAX);
+		assert(!data.everloadedaddon && wadnamelump == LUMPERROR && live == before);
+		shutdown();
+	}
+	write(pk3, zip({"shader.vert"}));
+	W_InitShaderLookup(pk3);
+	assert(g_shaderspk3numlumps == 1 && live.size() == 2);
+	shutdown();
+	write(pk3, Bytes(32, 0));
+	W_InitShaderLookup(pk3);
+	assert(!g_shaderspk3file && live.empty());
+	fs::current_path(cwd);
+	fs::remove_all(temp);
+}

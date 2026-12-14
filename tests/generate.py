@@ -951,6 +951,15 @@ def generate_blended_texture(engine, templates, output):
 def generate(engine, output):
     output.mkdir(parents=True, exist_ok=True)
     templates = Path(__file__).parent / "templates"
+    wad = Source(engine / "src/w_wad.cpp")
+    render(templates / "archive-load.cpp.in", {
+        "TYPES": wad.section("typedef struct\n{\n\tconst char *name;\n\tsize_t len;", "// Must be a power"),
+        "READERS": wad.section("/** Detect a file type.", "//  Allocate a wadfile"),
+        "VERIFY": wad.function("W_VerifyNMUSlumps"),
+        "INIT": wad.section("UINT16 W_InitFile(const char *filename", "\n\t//\n\t// set up caching"),
+        "SHUTDOWN": wad.function("W_Shutdown"),
+        "SHADER": wad.function("W_InitShaderLookup"),
+    }, output / "archive-load.cpp")
     walk = Source(engine / "src/filesrch.c").section("static const char *filesearch_exclude", "char exttable")
     render(templates / "filesearch.c.in", {"WALK": walk}, output / "filesearch.c")
     netfil = Source(engine / "src/d_netfil.c")

@@ -75,6 +75,16 @@ For one group, use a filter such as `ctest --test-dir build/regression -R '^onli
 
 ## Coverage
 
+- **Archive loading.** `archive_load` runs the production loader through
+  file registration, with game-data, console, and zone hooks, and compares
+  names, hashes, offsets, sizes, compression, importance, and alerts with
+  the frozen readers from f94c66a195. It counts directory and local-header
+  reads, checks the single name allocation, and exercises shutdown, shader
+  lookup, early music checks before zone initialization, duplicate files,
+  and mismatched digests. Cases include blacklisted folders, WADNAME,
+  ZWAD, unsupported compression, corrupt entries, holes, and oversized
+  contents. Altered offsets and hashes must fail the comparison.
+
 Use the CTest filter under Running to select the cases below by name.
 
 - **Server add-on verification.** `netfil_index` compares the indexed search

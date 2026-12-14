@@ -45,6 +45,7 @@
 #include <cstddef>
 // [ZE]: std::optional and std::vector for the per-file name indexes, and the Xbox build's background file check headers.
 #include <optional>
+#include <string>
 #include <vector>
 #ifdef _UWP
 #include <atomic>
@@ -148,13 +149,14 @@ static std::vector<std::optional<name_index::FolderStarts>> g_folderStarts;
 
 #ifdef _UWP
 // [UWP]: Set while W_InitFile checks and reads the directory of a main file verified in the background, so that
-// W_VerifyPK3 and ResGetLumpsZip don't read every zip entry's local header, which reads most of the file
+// ResGetLumpsZip skips every local header, which would read most of the file.
 static boolean w_uwptrustlayout = false;
 #endif
 
 static FILE *g_shaderspk3file;
 static UINT16 g_shaderspk3numlumps;
 static lumpinfo_t *g_shaderspk3lumps;
+static char *g_shaderspk3names; // [ZE]: The shader directory owns one name buffer too.
 
 // [UWP]: The background asset worker also formats digests in NOMD5 builds.
 #if !defined(NOMD5) || defined(_UWP)
@@ -474,15 +476,7 @@ void W_Shutdown(void)
 
 		fclose(wad->handle);
 		Z_Free(wad->filename);
-		while (wad->numlumps--)
-		{
-			Z_Free(wad->lumpinfo[wad->numlumps].longname);
-			if (wad->lumpinfo[wad->numlumps].fullname != wad->lumpinfo[wad->numlumps].longname)
-			{
-				Z_Free(wad->lumpinfo[wad->numlumps].fullname);
-			}
-		}
-
+		Z_Free(wad->lumpnamebuf); // [ZE]: Both names of every lump live in this buffer.
 		Z_Free(wad->lumpinfo);
 		Z_Free(wad);
 	}
@@ -493,15 +487,9 @@ void W_Shutdown(void)
 	// Cleanup the separate shader lookup
 	if (g_shaderspk3file)
 	{
-		while (g_shaderspk3numlumps--)
-		{
-			lumpinfo_t *lump = &g_shaderspk3lumps[g_shaderspk3numlumps];
-			Z_Free(lump->longname);
-			if (lump->fullname != lump->longname)
-			{
-				Z_Free(lump->fullname);
-			}
-		}
+		Z_Free(g_shaderspk3names); // [ZE]: Replaces the per-lump frees.
+		g_shaderspk3names = NULL;
+		g_shaderspk3numlumps = 0;
 		Z_Free(g_shaderspk3lumps);
 		g_shaderspk3lumps = NULL;
 		fclose(g_shaderspk3file);
@@ -702,7 +690,7 @@ static restype_t ResourceFileDetect (const char* filename)
 
 /** Create a 1-lump lumpinfo_t for standalone files.
  */
-static lumpinfo_t* ResGetLumpsStandalone (FILE* handle, UINT16* numlumps, const char* lumpname)
+static lumpinfo_t* ResGetLumpsStandalone (FILE* handle, UINT16* numlumps, const char* lumpname, char *&names) // [ZE]: One buffer.
 {
 	lumpinfo_t* lumpinfo = static_cast<lumpinfo_t*>(Z_Calloc(sizeof (*lumpinfo), PU_STATIC, NULL));
 	lumpinfo->position = 0;
@@ -712,74 +700,177 @@ static lumpinfo_t* ResGetLumpsStandalone (FILE* handle, UINT16* numlumps, const 
 	strcpy(lumpinfo->name, lumpname);
 	lumpinfo->hash = quickncasehash(lumpname, 8);
 
-	// Allocate the lump's long name.
-	lumpinfo->longname = static_cast<char*>(Z_Malloc(9 * sizeof(char), PU_STATIC, NULL));
-	strcpy(lumpinfo->longname, lumpname);
-	lumpinfo->longname[8] = '\0';
-
-	// Allocate the lump's full name.
-	lumpinfo->fullname = static_cast<char*>(Z_Malloc(9 * sizeof(char), PU_STATIC, NULL));
-	strcpy(lumpinfo->fullname, lumpname);
-	lumpinfo->fullname[8] = '\0';
+	// [ZE]: Like a WAD lump, a standalone file has identical long and full names.
+	names = lumpinfo->longname = lumpinfo->fullname = Z_StrDup(lumpname);
 
 	*numlumps = 1;
 	return lumpinfo;
 }
 
-/** Create a lumpinfo_t array for a WAD file.
- */
-static lumpinfo_t* ResGetLumpsWad (FILE* handle, UINT16* nlmp, const char* filename)
+// [ZE]: Hold the parsed directory until the MD5 and duplicate checks succeed.
+// Only hole/size failures are verification errors. Other diagnostics belong
+// after everloadedaddon, and must be silent for duplicates and verify-only calls.
+struct archive_directory // [ZE]: Own both zone blocks until Finish succeeds.
 {
-	UINT16 numlumps = *nlmp;
-	lumpinfo_t* lumpinfo;
-	size_t i;
-	INT32 compressed = 0;
+	lumpinfo_t *lumps = nullptr;
+	char *names = nullptr;
+	UINT16 count = 0;
+	bool compressed = false;
+	size_t namebytes = 0;
+	std::vector<const char *> unsupported;
+	const char *error = nullptr;
+	std::string detail;
 
-	wadinfo_t header;
-	lumpinfo_t *lump_p;
-	filelump_t *fileinfo;
-	void *fileinfov;
+	// [ZE]: IdentifyVersion checks music before Z_Init. Only directories
+	// that can become game or shader resources may use the zone.
+	enum class Mode { Load, VerifyOnly };
+	const Mode mode;
 
-	// read the header
+	explicit archive_directory(Mode m = Mode::Load) : mode(m) {}
+	archive_directory(const archive_directory &) = delete;
+	archive_directory &operator=(const archive_directory &) = delete;
+
+	~archive_directory()
+	{
+		if (mode == Mode::VerifyOnly)
+		{
+			free(names);
+			free(lumps);
+		}
+		else
+		{
+			Z_Free(names);
+			Z_Free(lumps);
+		}
+	}
+
+	void *Allocate(size_t bytes)
+	{
+		if (mode == Mode::Load)
+			return Z_Malloc(bytes, PU_STATIC, NULL);
+		void *p = malloc(bytes ? bytes : 1);
+		if (!p)
+			I_Error("Out of memory verifying archive directory");
+		return p;
+	}
+
+	int Fail(const char *message, const char *reason = "")
+	{
+		error = message;
+		detail = reason;
+		return true; // Upstream verification leaves these errors to the loader.
+	}
+
+	lumpinfo_t *Finish(UINT16 *numlumps, char *&buffer)
+	{
+		for (const char *name : unsupported)
+			CONS_Alert(CONS_WARNING, "%s: Unsupported compression method\n", name);
+		if (error)
+		{
+			CONS_Alert(CONS_ERROR, error, detail.c_str());
+			return nullptr;
+		}
+		*numlumps = count;
+		buffer = names;
+		names = nullptr;
+		lumpinfo_t *result = lumps;
+		lumps = nullptr;
+		return result;
+	}
+};
+
+static int
+W_VerifyName (const char *name, lumpchecklist_t *checklist, boolean status)
+{
+	size_t j;
+	for (j = 0; checklist[j].len && checklist[j].name; ++j)
+	{
+		if (( strncasecmp(name, checklist[j].name,
+						checklist[j].len) != false ) == status)
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+// List of blacklisted folders to use when checking the PK3
+static lumpchecklist_t folderblacklist[] =
+{
+	{"Lua/", 4},
+	{"SOC/", 4},
+	{"Sprites/",  8},
+	{"Textures/", 9},
+	{"Patches/", 8},
+	{"Flats/", 6},
+	{"Fades/", 6},
+	{NULL, 0},
+};
+
+// [ZE]: Classify the raw entries as they are read. Compressed lump sizes and
+// WADNAME have observable effects, so leave those to the original load point.
+static int W_VerifyWAD(FILE *handle, lumpchecklist_t *checklist, archive_directory &dir)
+{
+	wadinfo_t header; // [ZE]: Read it once, keeping any failure for Finish.
 	if (fread(&header, 1, sizeof header, handle) < sizeof header)
-	{
-		CONS_Alert(CONS_ERROR, M_GetText("Can't read wad header because %s\n"), M_FileError(handle));
-		return NULL;
-	}
+		return dir.Fail(M_GetText("Can't read wad header because %s\n"), M_FileError(handle));
 
-	if (memcmp(header.identification, "ZWAD", 4) == 0)
-		compressed = 1;
-	else if (memcmp(header.identification, "IWAD", 4) != 0
-		&& memcmp(header.identification, "PWAD", 4) != 0
-		&& memcmp(header.identification, "SDLL", 4) != 0)
-	{
-		CONS_Alert(CONS_ERROR, M_GetText("Invalid WAD header\n"));
-		return NULL;
-	}
+	// [ZE]: Record the format without touching compressed data yet.
+	dir.compressed = !memcmp(header.identification, "ZWAD", 4);
+	if ((header.numlumps < INT16_MAX || dir.mode == archive_directory::Mode::Load)
+		&& !dir.compressed && memcmp(header.identification, "IWAD", 4)
+		&& memcmp(header.identification, "PWAD", 4) && memcmp(header.identification, "SDLL", 4))
+		return dir.Fail(M_GetText("Invalid WAD header\n"));
 
+	// [ZE]: The directory seek now also serves the loader.
 	header.numlumps = LONG(header.numlumps);
 	header.infotableofs = LONG(header.infotableofs);
+	if (fseek(handle, header.infotableofs, SEEK_SET) != 0)
+		return dir.Fail(M_GetText("Corrupt wadfile directory (%s)\n"), M_FileError(handle));
 
-	// read wad file directory
-	i = header.numlumps * sizeof (*fileinfo);
-	fileinfov = fileinfo = static_cast<filelump_t*>(malloc(i));
-	if (fseek(handle, header.infotableofs, SEEK_SET) == -1
-		|| fread(fileinfo, 1, i, handle) < i)
+	// [ZE]: Bound temporary storage even for a corrupt count.
+	dir.count = static_cast<UINT16>(header.numlumps);
+	dir.lumps = static_cast<lumpinfo_t *>(dir.Allocate(dir.count * sizeof(lumpinfo_t)));
+	int verified = true;
+	filelump_t entries[256];
+	for (size_t start = 0; start < header.numlumps;)
 	{
-		CONS_Alert(CONS_ERROR, M_GetText("Corrupt wadfile directory (%s)\n"), M_FileError(handle));
-		free(fileinfov);
-		return NULL;
+		// [ZE]: Keep the verifier's result even for a partially readable directory.
+		const size_t n = std::min<size_t>(256, header.numlumps - start);
+		const size_t got = fread(entries, sizeof(filelump_t), n, handle);
+		for (size_t j = 0; j < got; ++j)
+		{
+			const filelump_t &entry = entries[j];
+			if (verified && entry.size && !W_VerifyName(entry.name, checklist, false))
+				verified = false;
+			if (start + j >= dir.count)
+				continue; // The loader uses a 16-bit count, verification uses the full count.
+			lumpinfo_t &lump = dir.lumps[start + j];
+			lump.position = LONG(entry.filepos);
+			lump.size = lump.disksize = LONG(entry.size);
+			strncpy(lump.name, entry.name, 8);
+			lump.name[8] = '\0';
+			// W_OpenWadFile bounds both the original and Zone Builder paths.
+			dir.namebytes += WADNAMECHECK(entry.name) ? MAX_WADPATH : 9;
+		}
+		if (got != n)
+		{
+			dir.Fail(M_GetText("Corrupt wadfile directory (%s)\n"), M_FileError(handle));
+			return verified;
+		}
+		start += n; // [ZE]: No separate loader pass over the file.
 	}
+	return verified;
+}
 
-	numlumps = header.numlumps;
-
-	// fill in lumpinfo for this wad
-	lump_p = lumpinfo = static_cast<lumpinfo_t*>(Z_Malloc(numlumps * sizeof (*lumpinfo), PU_STATIC, NULL));
-	for (i = 0; i < numlumps; i++, lump_p++, fileinfo++)
+// [ZE]: Finish the WAD from the directory already read by W_VerifyWAD.
+static void ResGetLumpsWad(FILE *handle, archive_directory &dir, const char *filename)
+{
+	char *next = dir.names = static_cast<char *>(Z_Malloc(dir.namebytes, PU_STATIC, NULL));
+	for (size_t i = 0; i < dir.count; ++i)
 	{
-		lump_p->position = LONG(fileinfo->filepos);
-		lump_p->size = lump_p->disksize = LONG(fileinfo->size);
-		if (compressed) // wad is compressed, lump might be
+		lumpinfo_t *lump_p = dir.lumps + i;
+		if (dir.compressed) // [ZE]: Use the saved WAD format.
 		{
 			UINT32 realsize = 0;
 			if (fseek(handle, lump_p->position, SEEK_SET)
@@ -807,14 +898,13 @@ static lumpinfo_t* ResGetLumpsWad (FILE* handle, UINT16* nlmp, const char* filen
 		else
 			lump_p->compression = CM_NOCOMPRESSION;
 
-		memset(lump_p->name, 0x00, 9);
-		strncpy(lump_p->name, fileinfo->name, 8);
+		// [ZE]: The short name was copied during verification.
 // [UWP]: A lump in a WAD has no zip local header to find.
 #ifdef _UWP
 		lump_p->uwplocalheader = false;
 #endif
 
-		if (WADNAMECHECK(fileinfo->name))
+		if (WADNAMECHECK(lump_p->name)) // [ZE]: Use the retained entry.
 		{
 			size_t namelen;
 			const char *trimname, *dotpos;
@@ -858,8 +948,9 @@ static lumpinfo_t* ResGetLumpsWad (FILE* handle, UINT16* nlmp, const char* filen
 			else
 				namelen = strlen(trimname);
 
-			// Allocate the lump's long and full name (save on memory).
-			lump_p->longname = lump_p->fullname = static_cast<char*>(Z_Calloc(namelen * sizeof(char), PU_STATIC, NULL));
+			// [ZE]: Carve both names from the WAD buffer.
+			lump_p->longname = lump_p->fullname = next;
+			next += namelen;
 			strncpy(lump_p->longname, trimname, namelen);
 			lump_p->longname[namelen-1] = '\0';
 
@@ -875,15 +966,12 @@ static lumpinfo_t* ResGetLumpsWad (FILE* handle, UINT16* nlmp, const char* filen
 			// Set up true hash
 			lump_p->hash = quickncasehash(lump_p->name, 8);
 
-			// Allocate the lump's long and full name (save on memory).
-			lump_p->longname = lump_p->fullname = static_cast<char*>(Z_Malloc(9 * sizeof(char), PU_STATIC, NULL));
-			strncpy(lump_p->longname, fileinfo->name, 8);
-			lump_p->longname[8] = '\0';
+			// [ZE]: Normal WAD names occupy nine bytes each, including the terminator.
+			lump_p->longname = lump_p->fullname = next;
+			memcpy(next, lump_p->name, 9);
+			next += 9; // [ZE]: No temporary fileinfo array to free.
 		}
 	}
-	free(fileinfov);
-	*nlmp = numlumps;
-	return lumpinfo;
 }
 
 /** Optimized pattern search in a file.
@@ -990,67 +1078,65 @@ typedef struct zlentry_s
 #pragma pack()
 #endif
 
-/** Create a lumpinfo_t array for a PKZip file.
- */
-static lumpinfo_t* ResGetLumpsZip (FILE* handle, UINT16* nlmp)
+// [ZE]: Verify the layout and retain the parsed names and offsets together.
+// The separate shader lookup passes no checklist and never checks for holes.
+static int ResGetLumpsZip(FILE *handle, archive_directory &dir, lumpchecklist_t *checklist)
 {
-    zend_t zend;
-    zlentry_t zlentry;
-
-	UINT16 numlumps = *nlmp;
-	lumpinfo_t* lumpinfo;
-	lumpinfo_t *lump_p;
-	size_t i;
-
+	zend_t zend; // [ZE]: One directory end record for both checks and loading.
+	int verified = true;
+	long data_size = sizeof zend;
 	char pat_central[] = {0x50, 0x4b, 0x01, 0x02, 0x00};
 	char pat_end[] = {0x50, 0x4b, 0x05, 0x06, 0x00};
 
 	// Look for central directory end signature near end of file.
 	// Contains entry number (number of lumps), and central directory start offset.
 	fseek(handle, 0, SEEK_END);
-	if (!ResFindSignature(handle, pat_end, std::max(0l, ftell(handle) - (22 + 65536))))
-	{
-		CONS_Alert(CONS_ERROR, "Missing central directory\n");
-		return NULL;
-	}
+	// [ZE]: Account for every byte using the same local sizes as W_VerifyPK3.
+	const long file_size = ftell(handle);
+	if (!ResFindSignature(handle, pat_end, std::max(0l, file_size - (22 + 65536))))
+		return dir.Fail("Missing central directory\n");
 
-	fseek(handle, -4, SEEK_CUR);
+	fseek(handle, -4, SEEK_CUR); // [ZE]: Save any read error until Finish.
 	if (fread(&zend, 1, sizeof zend, handle) < sizeof zend)
-	{
-		CONS_Alert(CONS_ERROR, "Corrupt central directory (%s)\n", M_FileError(handle));
-		return NULL;
-	}
-	numlumps = SHORT(zend.entries);
+		return dir.Fail("Corrupt central directory (%s)\n", M_FileError(handle));
 
-	lump_p = lumpinfo = static_cast<lumpinfo_t*>(Z_Malloc(numlumps * sizeof (*lumpinfo), PU_STATIC, NULL));
-
+	// [ZE]: Bound variable-length records before copying names into one arena.
+	dir.count = SHORT(zend.entries);
+	const size_t bytes = static_cast<UINT32>(LONG(zend.cdirsize));
+	const size_t fixed = dir.count * sizeof(zentry_t);
+	if (file_size < 0 || bytes > static_cast<size_t>(file_size))
+		return dir.Fail("Failed to read central directory (%s)\n", "end-of-file");
 	fseek(handle, LONG(zend.cdiroffset), SEEK_SET);
+	// [ZE]: Temporary central bytes need no zone owner.
+	std::vector<char> cdir(bytes);
+	if (bytes && fread(cdir.data(), 1, bytes, handle) < bytes)
+		return dir.Fail("Failed to read central directory (%s)\n", M_FileError(handle));
 
-	char *cdir = static_cast<char*>(Z_MallocAlign(LONG(zend.cdirsize), PU_STATIC, &cdir, 7));
-	auto cdir_finally = srb2::finally([cdir] { Z_Free(cdir); });
+	// [ZE]: Neither name is longer than the central name. Exclude the fixed
+	// headers, and reserve two terminators per entry.
+	if (bytes < fixed || bytes - fixed > SIZE_MAX / 2 - dir.count)
+		return dir.Fail("Central directory is corrupt\n");
+	dir.lumps = static_cast<lumpinfo_t *>(dir.Allocate(dir.count * sizeof(lumpinfo_t)));
+	char *next = dir.names = static_cast<char *>(dir.Allocate(2 * (bytes - fixed + dir.count)));
+	size_t offset = 0; // [ZE]: Decode each central entry once.
 
-	if (fread(cdir, 1, LONG(zend.cdirsize), handle) < static_cast<UINT32>(LONG(zend.cdirsize)))
+	for (size_t i = 0; i < dir.count; ++i)
 	{
-		CONS_Alert(CONS_ERROR, "Failed to read central directory (%s)\n", M_FileError(handle));
-		Z_Free(lumpinfo);
-		return NULL;
-	}
-
-	size_t offset = 0;
-
-	for (i = 0; i < numlumps; i++, lump_p++)
-	{
-		zentry_t *zentry = reinterpret_cast<zentry_t*>(cdir + offset);
-		char* fullname;
-		char* trimname;
-		char* dotpos;
-
-		if (memcmp(zentry->signature, pat_central, 4))
-		{
-			CONS_Alert(CONS_ERROR, "Central directory is corrupt\n");
-			Z_Free(lumpinfo);
-			return NULL;
-		}
+		// [ZE]: A truncated record cannot provide a name or a local offset.
+		if (offset > bytes || bytes - offset < sizeof(zentry_t))
+			return dir.Fail("Central directory is corrupt\n");
+		const zentry_t *zentry = reinterpret_cast<const zentry_t *>(cdir.data() + offset);
+		const size_t len = static_cast<UINT16>(SHORT(zentry->namelen));
+		const size_t record = sizeof *zentry + len + static_cast<UINT16>(SHORT(zentry->xtralen))
+			+ static_cast<UINT16>(SHORT(zentry->commlen));
+		if (sizeof *zentry + len > bytes - offset || memcmp(zentry->signature, pat_central, 4))
+			return dir.Fail("Central directory is corrupt\n");
+		offset += record;
+		// [ZE]: Keep the verifier's signed SHORT arithmetic for the byte
+		// count. An overstated final comment can itself cause a size error.
+		data_size += sizeof *zentry + SHORT(zentry->namelen) + SHORT(zentry->xtralen) + SHORT(zentry->commlen);
+		lumpinfo_t *lump_p = dir.lumps + i;
+		char *trimname, *dotpos;
 
 		lump_p->position = LONG(zentry->offset); // NOT ACCURATE YET: we still need to read the local entry to find our true position
 		lump_p->disksize = LONG(zentry->compsize);
@@ -1061,8 +1147,11 @@ static lumpinfo_t* ResGetLumpsZip (FILE* handle, UINT16* nlmp)
 		lump_p->uwpcrc32 = LONG(zentry->CRC32);
 #endif
 
-		fullname = static_cast<char*>(malloc(SHORT(zentry->namelen) + 1));
-		strlcpy(fullname, (char*)(zentry + 1), SHORT(zentry->namelen) + 1);
+		// [ZE]: ZIP names are length-delimited. Copy directly to the final buffer.
+		char *fullname = lump_p->fullname = next;
+		memcpy(fullname, zentry + 1, len);
+		fullname[len] = '\0';
+		next += len + 1;
 
 		// Strip away file address and extension for the 8char name.
 		if ((trimname = strrchr(fullname, '/')) != 0)
@@ -1077,11 +1166,14 @@ static lumpinfo_t* ResGetLumpsZip (FILE* handle, UINT16* nlmp)
 		strncpy(lump_p->name, trimname, std::min(static_cast<std::ptrdiff_t>(8), dotpos - trimname));
 		lump_p->hash = quickncasehash(lump_p->name, 8);
 
-		lump_p->longname = static_cast<char*>(Z_Calloc(dotpos - trimname + 1, PU_STATIC, NULL));
-		strlcpy(lump_p->longname, trimname, dotpos - trimname + 1);
-
-		lump_p->fullname = static_cast<char*>(Z_Calloc(SHORT(zentry->namelen) + 1, PU_STATIC, NULL));
-		strncpy(lump_p->fullname, fullname, SHORT(zentry->namelen));
+		// [ZE]: Share name splitting with the music and folder checks.
+		lump_p->longname = next;
+		memcpy(next, trimname, dotpos - trimname);
+		next += dotpos - trimname;
+		*next++ = '\0';
+		if (checklist && verified && *trimname && (!W_VerifyName(lump_p->name, checklist, false)
+			|| W_VerifyName(fullname, folderblacklist, false)))
+			verified = false;
 
 		switch(SHORT(zentry->compression))
 		{
@@ -1097,41 +1189,41 @@ static lumpinfo_t* ResGetLumpsZip (FILE* handle, UINT16* nlmp)
 			lump_p->compression = CM_LZF;
 			break;
 		default:
-			CONS_Alert(CONS_WARNING, "%s: Unsupported compression method\n", fullname);
+			dir.unsupported.push_back(fullname); // [ZE]: Warn only if loading proceeds.
 			lump_p->compression = CM_UNSUPPORTED;
 			break;
 		}
-
-		free(fullname);
-
-		// skip and ignore comments/extra fields
-		offset += sizeof *zentry + SHORT(zentry->namelen) + SHORT(zentry->xtralen) + SHORT(zentry->commlen);
-	}
-
-	// Adjust lump position values properly
+	} // [ZE]: Names already occupy their final storage.
 #ifdef _UWP
-	// [UWP]: Or leave that until each lump is first read (W_UWPSeekLumpData)
+	// [UWP]: Main files still resolve local headers on first read.
 	if (w_uwptrustlayout)
-	{
-		*nlmp = numlumps;
-		return lumpinfo;
-	}
+		return verified;
 #endif
-	for (i = 0, lump_p = lumpinfo; i < numlumps; i++, lump_p++)
+	for (size_t i = 0; i < dir.count; ++i)
 	{
-		// skip and ignore comments/extra fields
-		if ((fseek(handle, lump_p->position, SEEK_SET) != 0) || (fread(&zlentry, 1, sizeof(zlentry_t), handle) < sizeof(zlentry_t)))
-		{
-			CONS_Alert(CONS_ERROR, "Local headers for lump %s are corrupt\n", lump_p->fullname);
-			Z_Free(lumpinfo);
-			return NULL;
-		}
+		// [ZE]: Keep the original load error separate from hole failures.
+		lumpinfo_t *lump_p = dir.lumps + i;
+		zlentry_t zlentry;
+		if (fseek(handle, lump_p->position, SEEK_SET) != 0 || fread(&zlentry, 1, sizeof zlentry, handle) < sizeof zlentry)
+			return dir.Fail("Local headers for lump %s are corrupt\n", lump_p->fullname);
 
 		lump_p->position += sizeof(zlentry_t) + SHORT(zlentry.namelen) + SHORT(zlentry.xtralen);
+		// [ZE]: Count local sizes even when they differ from the directory.
+		data_size += sizeof zlentry + SHORT(zlentry.namelen) + SHORT(zlentry.xtralen) + LONG(zlentry.compsize);
 	}
 
-	*nlmp = numlumps;
-	return lumpinfo;
+	// [ZE]: The standalone shader directory has never required a hole check.
+	if (checklist && data_size < file_size)
+	{
+		CONS_Alert(CONS_ERROR, "ZIP file has holes (%ld extra bytes)\n", file_size - data_size);
+		return -1;
+	}
+	if (checklist && data_size > file_size)
+	{
+		CONS_Alert(CONS_ERROR, "Reported size of ZIP file contents exceeds file size (%ld extra bytes)\n", data_size - file_size);
+		return -1;
+	}
+	return verified;
 }
 
 static UINT16 W_InitFileError (const char *filename, boolean exitworthy)
@@ -1147,6 +1239,74 @@ static UINT16 W_InitFileError (const char *filename, boolean exitworthy)
 	else
 		CONS_Printf(M_GetText("Errors occurred while loading %s; not added.\n"), filename);
 	return INT16_MAX;
+}
+
+// [ZE]: Keep the same NMUS rules for verification-only and loading callers.
+static int W_ReadDirectory(const char *filename, FILE *handle, boolean exit_on_error,
+	restype_t type, archive_directory &dir)
+{
+	lumpchecklist_t NMUSlist[] =
+	{
+		{"O_", 2}, // Digital music
+		{"DS", 2}, // Sound effects
+
+		{"ENDOOM", 6}, // ENDOOM text lump
+		{"PLAYPAL", 7}, // Palette
+		{"COLORMAP", 8}, // Colormap
+		{"PAL", 3}, // Palette changes
+		{"CLM", 3}, // Colormap changes
+		{"TRANS", 5}, // Translucency map
+
+		{"CONSBACK", 8}, // Console Background graphic
+
+		{"SAVE", 4}, // Save Select graphics here and below
+		{"BLACXLVL", 8},
+		{"GAMEDONE", 8},
+		{"CONT", 4}, // Continue icons on saves (probably not used anymore)
+		{"STNONEX", 7}, // "X" graphic
+		{"ULTIMATE", 8}, // Ultimate no-save
+
+		{"CRFNT", 5}, // Sonic 1 font changes
+		{"NTFNT", 5}, // Character Select font changes
+		{"NTFNO", 5}, // Character Select font (outline)
+		{"LTFNT", 5}, // Level title font changes
+		{"TTL", 3}, // Act number changes
+		{"STCFN", 5}, // Console font changes
+		{"TNYFN", 5}, // Tiny console font changes
+
+		{"STLIVE", 6}, // Life graphics, background and the "X" that shows under skin's HUDNAME
+		{"CROSHAI", 7}, // First person crosshairs
+		{"INTERSC", 7}, // Default intermission backgrounds (co-op)
+		{"STT", 3}, // Acceptable HUD changes (Score Time Rings)
+		{"YB_", 3}, // Intermission graphics, goes with the above
+		{"M_", 2}, // As does menu stuff
+		{"MKFNT", 5}, // Kart font changes
+		{"K_", 2}, // Kart graphic changes
+		{"MUSICDEF", 8}, // Kart song definitions
+		{"RVFXANIM", 8}, // Photosensitivity texture animation changes
+
+		{"TLG_", 4}, // Generic button legends
+
+		{"MODINFO", 7}, // Addon metadata
+		{"MODICON", 7}, // Addon icon
+
+#ifdef HWRENDER
+		{"SHADERS", 7},
+		{"SH_", 3},
+#endif
+		{NULL, 0},
+	};
+
+	// [ZE]: Return the directory to W_InitFile instead of throwing it away.
+	int status = 0;
+	if (type == RET_PK3)
+		status = ResGetLumpsZip(handle, dir, NMUSlist);
+	else if (type == RET_WAD)
+		status = W_VerifyWAD(handle, NMUSlist, dir);
+	fseek(handle, 0, SEEK_SET);
+	if (status == -1)
+		W_InitFileError(filename, exit_on_error);
+	return status;
 }
 
 //  Allocate a wadfile, setup the lumpinfo (directory) and
@@ -1212,7 +1372,10 @@ UINT16 W_InitFile(const char *filename, boolean mainfile, boolean startup, const
 
 	w_uwptrustlayout = uwptrusted;
 #endif
-	important = W_VerifyNMUSlumps(filename, handle, startup);
+	// [ZE]: Early returns discard the uncommitted directory and its name arena.
+	archive_directory directory;
+	type = ResourceFileDetect(filename);
+	important = W_ReadDirectory(filename, handle, startup, type, directory);
 // [UWP]: Ends the layout trust set above.
 #ifdef _UWP
 	w_uwptrustlayout = false;
@@ -1323,27 +1486,22 @@ UINT16 W_InitFile(const char *filename, boolean mainfile, boolean startup, const
 		G_SaveGameData();
 	}
 
-	switch(type = ResourceFileDetect(filename))
+	// [ZE]: Finish loading only after verification, duplicates, and game data.
+	char *names = nullptr;
+	switch(type)
 	{
-	case RET_SOC:
-		lumpinfo = ResGetLumpsStandalone(handle, &numlumps, "SOC_INIT");
+	case RET_SOC: // [ZE]: Return the name buffer alongside the lump.
+		lumpinfo = ResGetLumpsStandalone(handle, &numlumps, "SOC_INIT", names);
 		break;
-	case RET_LUA:
-		lumpinfo = ResGetLumpsStandalone(handle, &numlumps, "LUA_INIT");
+	case RET_LUA: // [ZE]: Same ownership as SOC files.
+		lumpinfo = ResGetLumpsStandalone(handle, &numlumps, "LUA_INIT", names);
 		break;
-	case RET_PK3:
-// [UWP]: Reads a main PK3's directory without reading every zip entry's local header.
-#ifdef _UWP
-		w_uwptrustlayout = uwptrusted;
-#endif
-		lumpinfo = ResGetLumpsZip(handle, &numlumps);
-// [UWP]: Ends the layout trust set above.
-#ifdef _UWP
-		w_uwptrustlayout = false;
-#endif
-		break;
+	case RET_PK3: // [ZE]: Both formats already have a directory.
 	case RET_WAD:
-		lumpinfo = ResGetLumpsWad(handle, &numlumps, filename);
+		// [ZE]: No second directory read or local-header scan.
+		if (type == RET_WAD && !directory.error)
+			ResGetLumpsWad(handle, directory, filename);
+		lumpinfo = directory.Finish(&numlumps, names);
 		break;
 	default:
 		CONS_Alert(CONS_ERROR, "Unsupported file format\n");
@@ -1369,6 +1527,7 @@ UINT16 W_InitFile(const char *filename, boolean mainfile, boolean startup, const
 	wadfile->handle = handle;
 	wadfile->numlumps = (UINT16)numlumps;
 	wadfile->lumpinfo = lumpinfo;
+	wadfile->lumpnamebuf = names; // [ZE]: Transfer both allocations to the file.
 	wadfile->important = important;
 	fseek(handle, 0, SEEK_END);
 	wadfile->filesize = (unsigned)ftell(handle);
@@ -2781,217 +2940,7 @@ static void PrintMD5String(const UINT8 *md5, char *buf)
 }
 #endif
 
-// Verify versions for different archive
-// formats. checklist assumed to be valid.
-
-static int
-W_VerifyName (const char *name, lumpchecklist_t *checklist, boolean status)
-{
-	size_t j;
-	for (j = 0; checklist[j].len && checklist[j].name; ++j)
-	{
-		if (( strncasecmp(name, checklist[j].name,
-						checklist[j].len) != false ) == status)
-		{
-			return true;
-		}
-	}
-	return false;
-}
-
-static int
-W_VerifyWAD (FILE *fp, lumpchecklist_t *checklist, boolean status)
-{
-	size_t i;
-
-	// assume wad file
-	wadinfo_t header;
-	filelump_t lumpinfo;
-
-	// read the header
-	if (fread(&header, 1, sizeof header, fp) == sizeof header
-			&& header.numlumps < INT16_MAX
-			&& strncmp(header.identification, "ZWAD", 4)
-			&& strncmp(header.identification, "IWAD", 4)
-			&& strncmp(header.identification, "PWAD", 4)
-			&& strncmp(header.identification, "SDLL", 4))
-	{
-		return true;
-	}
-
-	header.numlumps = LONG(header.numlumps);
-	header.infotableofs = LONG(header.infotableofs);
-
-	// let seek to the lumpinfo list
-	if (fseek(fp, header.infotableofs, SEEK_SET) == -1)
-		return true;
-
-	for (i = 0; i < header.numlumps; i++)
-	{
-		// fill in lumpinfo for this wad file directory
-		if (fread(&lumpinfo, sizeof (lumpinfo), 1 , fp) != 1)
-			return true;
-
-		lumpinfo.filepos = LONG(lumpinfo.filepos);
-		lumpinfo.size = LONG(lumpinfo.size);
-
-		if (lumpinfo.size == 0)
-			continue;
-
-		if (! W_VerifyName(lumpinfo.name, checklist, status))
-			return false;
-	}
-
-	return true;
-}
-
-// List of blacklisted folders to use when checking the PK3
-static lumpchecklist_t folderblacklist[] =
-{
-	{"Lua/", 4},
-	{"SOC/", 4},
-	{"Sprites/",  8},
-	{"Textures/", 9},
-	{"Patches/", 8},
-	{"Flats/", 6},
-	{"Fades/", 6},
-	{NULL, 0},
-};
-
-static int
-W_VerifyPK3 (FILE *fp, lumpchecklist_t *checklist, boolean status)
-{
-	int verified = true;
-
-    zend_t zend;
-    zlentry_t zlentry;
-
-	long file_size;/* size of zip file */
-	long data_size;/* size of data inside zip file */
-
-	UINT16 numlumps;
-	size_t i;
-
-	char pat_central[] = {0x50, 0x4b, 0x01, 0x02, 0x00};
-	char pat_end[] = {0x50, 0x4b, 0x05, 0x06, 0x00};
-
-	char lumpname[9];
-
-	// Haha the ResGetLumpsZip function doesn't
-	// check for file errors, so neither will I.
-
-	// Central directory bullshit
-
-	fseek(fp, 0, SEEK_END);
-	file_size = ftell(fp);
-
-	if (!ResFindSignature(fp, pat_end, std::max(0l, ftell(fp) - (22 + 65536))))
-		return true;
-
-	fseek(fp, -4, SEEK_CUR);
-	if (fread(&zend, 1, sizeof zend, fp) < sizeof zend)
-		return true;
-
-	data_size = sizeof zend;
-
-	numlumps = SHORT(zend.entries);
-
-	fseek(fp, LONG(zend.cdiroffset), SEEK_SET);
-
-	char *cdir = static_cast<char*>(malloc(LONG(zend.cdirsize)));
-	auto cdir_finally = srb2::finally([cdir] { free(cdir); });
-
-	if (fread(cdir, 1, LONG(zend.cdirsize), fp) < static_cast<UINT32>(LONG(zend.cdirsize)))
-		return true;
-
-	size_t offset = 0;
-
-	for (i = 0; i < numlumps; i++)
-	{
-		zentry_t *zentry = reinterpret_cast<zentry_t*>(cdir + offset);
-		char* fullname;
-		char* trimname;
-		char* dotpos;
-
-		if (memcmp(zentry->signature, pat_central, 4) != 0)
-			return true;
-
-		if (verified == true)
-		{
-			fullname = static_cast<char*>(malloc(SHORT(zentry->namelen) + 1));
-			strlcpy(fullname, (char*)(zentry + 1), SHORT(zentry->namelen) + 1);
-
-			// Strip away file address and extension for the 8char name.
-			if ((trimname = strrchr(fullname, '/')) != 0)
-				trimname++;
-			else
-				trimname = fullname; // Care taken for root files.
-
-			if (*trimname) // Ignore directories, well kinda
-			{
-				if ((dotpos = strrchr(trimname, '.')) == 0)
-					dotpos = fullname + strlen(fullname); // Watch for files without extension.
-
-				memset(lumpname, '\0', 9); // Making sure they're initialized to 0. Is it necessary?
-				strncpy(lumpname, trimname, std::min(static_cast<std::ptrdiff_t>(8), dotpos - trimname));
-
-				if (! W_VerifyName(lumpname, checklist, status))
-					verified = false;
-
-				// Check for directories next, if it's blacklisted it will return false
-				else if (W_VerifyName(fullname, folderblacklist, status))
-					verified = false;
-			}
-
-			free(fullname);
-		}
-
-		offset += sizeof *zentry + SHORT(zentry->namelen) + SHORT(zentry->xtralen) + SHORT(zentry->commlen);
-
-		data_size +=
-			sizeof *zentry + SHORT(zentry->namelen) + SHORT(zentry->xtralen) + SHORT(zentry->commlen);
-
-#ifdef _UWP
-		// [UWP]: The local headers are only needed for the size check below, which is skipped too
-		if (w_uwptrustlayout)
-			continue;
-#endif
-
-		if (fseek(fp, LONG(zentry->offset), SEEK_SET) != 0)
-			return true;
-
-		if (fread(&zlentry, 1, sizeof(zlentry_t), fp) < sizeof (zlentry_t))
-			return true;
-
-		data_size +=
-			sizeof zlentry + SHORT(zlentry.namelen) + SHORT(zlentry.xtralen) + LONG(zlentry.compsize);
-	}
-
-// [UWP]: Skips the check for holes when the file's layout is trusted, since it would read most of the file.
-#ifdef _UWP
-	if (w_uwptrustlayout)
-		return verified;
-#endif
-
-	if (data_size < file_size)
-	{
-		const char * error = "ZIP file has holes (%ld extra bytes)\n";
-		CONS_Alert(CONS_ERROR, error, (file_size - data_size));
-		return -1;
-	}
-	else if (data_size > file_size)
-	{
-		const char * error = "Reported size of ZIP file contents exceeds file size (%ld extra bytes)\n";
-		CONS_Alert(CONS_ERROR, error, (data_size - file_size));
-		return -1;
-	}
-	else
-	{
-		return verified;
-	}
-}
-
-
+// [ZE]: Verification and loading share the archive readers above.
 /** Checks a wad for lumps other than music and sound.
   * Used during game load to verify music.dta is a good file and during a
   * netgame join (on the server side) to see if a wad is important enough to
@@ -3006,81 +2955,9 @@ W_VerifyPK3 (FILE *fp, lumpchecklist_t *checklist, boolean status)
   */
 int W_VerifyNMUSlumps(const char *filename, FILE *handle, boolean exit_on_error)
 {
-	lumpchecklist_t NMUSlist[] =
-	{
-		{"O_", 2}, // Digital music
-		{"DS", 2}, // Sound effects
-
-		{"ENDOOM", 6}, // ENDOOM text lump
-		{"PLAYPAL", 7}, // Palette
-		{"COLORMAP", 8}, // Colormap
-		{"PAL", 3}, // Palette changes
-		{"CLM", 3}, // Colormap changes
-		{"TRANS", 5}, // Translucency map
-
-		{"CONSBACK", 8}, // Console Background graphic
-
-		{"SAVE", 4}, // Save Select graphics here and below
-		{"BLACXLVL", 8},
-		{"GAMEDONE", 8},
-		{"CONT", 4}, // Continue icons on saves (probably not used anymore)
-		{"STNONEX", 7}, // "X" graphic
-		{"ULTIMATE", 8}, // Ultimate no-save
-
-		{"CRFNT", 5}, // Sonic 1 font changes
-		{"NTFNT", 5}, // Character Select font changes
-		{"NTFNO", 5}, // Character Select font (outline)
-		{"LTFNT", 5}, // Level title font changes
-		{"TTL", 3}, // Act number changes
-		{"STCFN", 5}, // Console font changes
-		{"TNYFN", 5}, // Tiny console font changes
-
-		{"STLIVE", 6}, // Life graphics, background and the "X" that shows under skin's HUDNAME
-		{"CROSHAI", 7}, // First person crosshairs
-		{"INTERSC", 7}, // Default intermission backgrounds (co-op)
-		{"STT", 3}, // Acceptable HUD changes (Score Time Rings)
-		{"YB_", 3}, // Intermission graphics, goes with the above
-		{"M_", 2}, // As does menu stuff
-		{"MKFNT", 5}, // Kart font changes
-		{"K_", 2}, // Kart graphic changes
-		{"MUSICDEF", 8}, // Kart song definitions
-		{"RVFXANIM", 8}, // Photosensitivity texture animation changes
-
-		{"TLG_", 4}, // Generic button legends
-
-		{"MODINFO", 7}, // Addon metadata
-		{"MODICON", 7}, // Addon icon
-
-#ifdef HWRENDER
-		{"SHADERS", 7},
-		{"SH_", 3},
-#endif
-		{NULL, 0},
-	};
-
-	int status = 0;
-
-	if (stricmp(&filename[strlen(filename) - 4], ".pk3") == 0)
-	{
-		status = W_VerifyPK3(handle, NMUSlist, false);
-	}
-	else
-	{
-		// detect wad file by the absence of the other supported extensions
-		if (stricmp(&filename[strlen(filename) - 4], ".soc")
-		&& stricmp(&filename[strlen(filename) - 4], ".lua"))
-		{
-			status = W_VerifyWAD(handle, NMUSlist, false);
-		}
-	}
-
-	// repair file handle so we don't have to open a new one
-	fseek(handle, 0, SEEK_SET);
-
-	if (status == -1)
-		W_InitFileError(filename, exit_on_error);
-
-	return status;
+	// [ZE]: Verification-only callers discard the directory and never emit load diagnostics.
+	archive_directory directory(archive_directory::Mode::VerifyOnly);
+	return W_ReadDirectory(filename, handle, exit_on_error, ResourceFileDetect(filename), directory);
 }
 
 void W_InitShaderLookup(const char *filename)
@@ -3112,10 +2989,14 @@ void W_InitShaderLookup(const char *filename)
 	// The shader pk3 lookup is only needed to build a lookup directory of the zip
 	// for later. We always check for the flat file shader anyway.
 
+	// [ZE]: The shader directory shares the parser and owns its own name buffer.
 	UINT16 numlumps;
-	lumpinfo_t *shader_lumps = ResGetLumpsZip(handle, &numlumps);
+	archive_directory directory;
+	ResGetLumpsZip(handle, directory, nullptr);
+	lumpinfo_t *shader_lumps = directory.Finish(&numlumps, g_shaderspk3names);
 	if (shader_lumps == NULL)
 	{
+		fclose(handle); // [ZE]: The failed lookup has no owner.
 		return;
 	}
 	g_shaderspk3file = handle;
