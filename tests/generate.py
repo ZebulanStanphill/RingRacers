@@ -120,6 +120,40 @@ def function_section(source, name, first, after):
 
 
 
+def generate_lua_enums(engine, templates, output):
+    tables = Source(engine / "src/deh_tables.c")
+    lua = Source(engine / "src/deh_lua.c")
+    info = Source(engine / "src/info.c")
+    sounds = Source(engine / "src/sounds.c")
+    game = Source(engine / "src/g_game.c")
+
+    def array(source, start):
+        return source.section(start, "\n};") + "};\n"
+
+    # Keep the actual action names and addresses of the unions, without linking the action functions.
+    actions = re.sub(r"\{\{A_\w+\}", "{{NULL}", array(tables, "actionpointer_t actionpointers[]"))
+    parts = {
+        "TABLES": tables.section('#include "doomdef.h"', "actionpointer_t actionpointers[]") + actions
+                  + tables.section("const char *const STATE_LIST[]", "const char *const HUDITEMS_LIST[]")
+                  + array(tables, "struct int_const_s const INT_CONST[]")
+                  + array(info, "char sprnames[NUMSPRITES + 1][5]") + array(info, "char spr2names[NUMPLAYERSPRITES][5]")
+                  + array(sounds, "sfxinfo_t S_sfx[NUMSFX]")
+                  + re.sub(r"(MT_\w+,\s*)([^}]+)\}", r"\1(precipeffect_t)(\2)}",
+                           array(game, "precipprops_t precipprops[MAXPRECIP]"))
+                  + array(game, "static gametype_t defaultgametypes[]")
+                  + array(game, "gametype_t *gametypes[MAXGAMETYPES+1]")
+                  + array(game, "tolinfo_t TYPEOFLEVEL[NUMTOLNAMES]"),
+        # Give fr10000 and later placeholders room for their terminator. The production
+        # seven-byte rows overlap that byte with the following name during initialization.
+        "SOUNDS": sounds.section("char freeslotnames[", "void S_RemoveSoundFx").replace(
+            "][7];", "][8];").replace("return 0;", "return sfx_None;"),
+        "CONSTANTS": lua.section("#define INT_CONST_SLOTS", "static inline int lib_getenum"),
+        "ENUM": lua.function("lib_getenum"),
+        "BASELINE": (templates.parent / "fixtures/lua-enum-baseline.c").read_text(encoding="utf-8"),
+    }
+    render(templates / "lua_enums.cpp.in", parts, output / "lua_enums.cpp")
+
+
 def generate_lua_constants(engine, templates, output):
     tables = Source(engine / "src/deh_tables.c")
     lua = Source(engine / "src/deh_lua.c")
@@ -993,6 +1027,7 @@ def generate(engine, output):
         "DEBUGGER": director.function("K_DrawDirectorDebugger"),
     }, output / "director_debugger.cpp")
     generate_lua_constants(engine, templates, output)
+    generate_lua_enums(engine, templates, output)
     generate_mobj_fields(engine, templates, output)
     generate_lua_key_cache(engine, templates, output)
     generate_lua_userdata(engine, templates, output)

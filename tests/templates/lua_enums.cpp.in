@@ -1,0 +1,299 @@
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <string>
+#include <vector>
+
+@@TABLES@@
+#include "fastcmp.h"
+#include "lua_libs.h"
+
+playersprite_t free_spr2 = SPR2_FIRSTFREESLOT;
+static const char *superactions[1];
+static int superstack;
+static bool overridden;
+
+void I_Error(const char *, ...) { std::abort(); }
+static void operator++(sfxenum_t &i, int) { i = static_cast<sfxenum_t>(i + 1); }
+@@SOUNDS@@
+
+struct lua_State
+{
+	const char *word;
+	bool mathlib;
+	std::string trace;
+	bool found = false;
+};
+
+int lua_type(lua_State *L, int i)
+{
+	if (i == 2)
+		return L->word ? LUA_TSTRING : LUA_TNUMBER;
+	return L->found ? LUA_TFUNCTION : LUA_TNIL;
+}
+int lua_toboolean(lua_State *L, int) { return L->mathlib; }
+const char *lua_tolstring(lua_State *L, int, size_t *) { return L->word; }
+void lua_pushinteger(lua_State *L, lua_Integer n) { L->trace += "int " + std::to_string(n); }
+int luaL_error(lua_State *L, const char *fmt, ...)
+{
+	va_list ap;
+	va_start(ap, fmt);
+	char message[512];
+	std::vsnprintf(message, sizeof message, fmt, ap);
+	va_end(ap);
+	L->trace += message;
+	return 0; // The real luaL_error never returns.
+}
+int LUA_PushGlobals(lua_State *L, const char *word)
+{
+	L->trace += std::string("global ") + word;
+	return fastcmp(word, "leveltime");
+}
+static int lib_dummysuper(lua_State *) { return -1; }
+void lua_pushcclosure(lua_State *L, lua_CFunction fn, int)
+{
+	L->trace += fn == lib_dummysuper ? "dummy" : "wrong closure";
+}
+void lua_getfield(lua_State *L, int i, const char *key)
+{
+	L->trace += std::to_string(i) + "/" + key;
+	L->found = overridden && fastcmp(key, "A_EXPLODE");
+}
+void lua_settop(lua_State *L, int i) { L->trace += "pop " + std::to_string(i); }
+void LUA_PushUserdata(lua_State *L, void *ptr, const char *type)
+{
+	L->trace += type + std::to_string(reinterpret_cast<uintptr_t>(ptr));
+}
+#undef Z_StrDup
+#undef Z_Free
+#define Z_StrDup(s) strdup(s)
+#define Z_Free(p) free(p)
+static void Upper(char *p) { for (; *p; ++p) *p = toupper((unsigned char)*p); }
+#define strupr Upper
+
+// Upstream scans nine pointers beyond the actual HUD table on misses.
+// Give both implementations readable stand-ins for those unrelated bytes.
+static_assert(sizeof(KARTHUD_LIST) / sizeof(*KARTHUD_LIST) == khud_trickcool + 1);
+static const char *hudFixture[NUMKARTHUD];
+#define KARTHUD_LIST hudFixture
+
+@@CONSTANTS@@
+#include "deh_enum.inc"
+@@ENUM@@
+@@BASELINE@@
+
+#undef KARTHUD_LIST
+static unsigned comparisons;
+
+static bool Same(const char *word, bool mathlib)
+{
+	lua_State actual{word, mathlib, {}}, expected = actual;
+	int before = FrozenEnum(&expected);
+	int after = lib_getenum(&actual);
+	return before == after && actual.trace == expected.trace;
+}
+
+static void Check(bool ok, const char *word)
+{
+	if (!ok)
+	{
+		std::fprintf(stderr, "CHECK FAILED: %s\n", word ? word : "<nonstring>");
+		std::exit(1);
+	}
+}
+
+static void Compare(std::string word)
+{
+	// Frozen SPR2 reads byte three even for a shorter suffix.
+	word.append(4, '\0');
+	for (bool mathlib : {false, true})
+	{
+		Check(Same(word.c_str(), mathlib), word.c_str());
+		++comparisons;
+	}
+}
+
+static void Exercise(const std::string &prefix, const char *name)
+{
+	const std::string word = prefix + name;
+	Compare(word);
+	Compare(word + "!");
+	Compare(word + '\0' + "hidden");
+	std::string changed = name;
+	for (char &c : changed)
+		c = isupper((unsigned char)c) ? tolower((unsigned char)c) : toupper((unsigned char)c);
+	Compare(prefix + changed);
+}
+
+static void List(const char *prefix, const char *const *list)
+{
+	for (; *list; ++list)
+		Exercise(prefix, *list);
+}
+
+// A missing chain must change the observed result, even for action
+// userdata and values that would otherwise fall through to globals.
+static void DropBucket(enum_index_t &index, const char *key, const char *word, bool mathlib = false)
+{
+	UINT16 &head = index.heads[EnumBucket(&index, key)];
+	UINT16 saved = head;
+	head = 0;
+	Check(!Same(word, mathlib), word);
+	head = saved;
+}
+
+int main()
+{
+	if (!constant_index_ready) IndexConstants();
+	for (int i = 0; i < NUMKARTHUD; ++i)
+		hudFixture[i] = i <= khud_trickcool ? KARTHUD_LIST[i] : "TAIL";
+	Check(Same(nullptr, false) && Same(nullptr, true), "nonstring");
+	List("MF_", MOBJFLAG_LIST);
+	List("MF2_", MOBJFLAG2_LIST);
+	List("MFE_", MOBJEFLAG_LIST);
+	List("PF_", PLAYERFLAG_LIST);
+	List("PF2_", PLAYERFLAG2_LIST);
+	List("GTR_", GAMETYPERULE_LIST);
+	List("ML_", ML_LIST);
+	List("MSF_", MSF_LIST);
+	List("SSF_", SSF_LIST);
+	List("SD_", SD_LIST);
+	List("TO_", TO_LIST);
+	for (auto name : MAPTHINGFLAG_LIST)
+		if (name) Exercise("MTF_", name);
+	for (auto name : STATE_LIST) Exercise("S_", name + 2);
+	for (auto name : MOBJTYPE_LIST) Exercise("MT_", name + 3);
+	for (auto name : COLOR_ENUMS) Exercise("SKINCOLOR_", name);
+	for (auto name : KARTHUD_LIST)
+	{
+		Exercise("khud_", name);
+		Exercise("KHUD_", name);
+	}
+	for (auto &entry : INT_CONST)
+		if (entry.n) Exercise("", entry.n);
+	for (auto gt : gametypes)
+		if (gt) Exercise("", gt->constant);
+	for (auto &tol : TYPEOFLEVEL)
+		if (tol.name) Exercise("TOL_", tol.name);
+	for (auto &weather : precipprops)
+		if (weather.name) Exercise("PRECIP_", weather.name);
+	for (int i = 0; i < SPR_FIRSTFREESLOT; ++i) Exercise("SPR_", sprnames[i]);
+	for (int i = 0; i < (int)free_spr2; ++i)
+	{
+		Exercise("SPR2_", spr2names[i]);
+		Compare("SPR2_" + std::string(spr2names[i], 3));
+	}
+	for (auto &sfx : S_sfx)
+		if (sfx.name)
+			for (auto prefix : {"sfx_", "SFX_", "DS"}) Exercise(prefix, sfx.name);
+	for (auto &action : actionpointers)
+		if (action.name)
+		{
+			Exercise("", action.name);
+			Compare("A_" + std::string(action.name + 2));
+			superactions[0] = action.name;
+			superstack = 1;
+			Compare("super");
+		}
+	superactions[0] = "A_missing";
+	Compare("super");
+	superstack = 0;
+	Compare("super");
+	Compare("A_explode");
+	overridden = true;
+	Compare("A_explode");
+	overridden = false;
+	for (int i = 1; i <= 255; ++i) Compare(std::string(1, (char)i));
+	for (auto word : {"", "leveltime", "not_a_global", "S_FIRSTFREESLOT", "MT_FIRSTFREESLOT", "SPR_FIRSTFREESLOT",
+		"ML_EFFECT1", "ML_EFFECT2", "ML_EFFECT3", "ML_EFFECT4", "ML_EFFECT5", "ML_EFFECT6", "MSF_FLIPSPECIAL_BOTH",
+		"khud_tail", "KHUD_TAIL", "A_", "super!", "SPR_", "SPR2_", "S_TEST", "MT_TEST", "SKINCOLOR_TEST",
+		"PRECIP_TEST", "GT_TEST", "TOL_TEST", "sfx_test", "SPR_TEST", "SPR2_ABC"})
+		Compare(word);
+
+	char test[] = "TEST", shadow[] = "NULL", white[] = "WHITE", first[] = "FIRSTFREESLOT";
+	FREE_STATES[0] = FREE_MOBJS[0] = FREE_SKINCOLORS[0] = test;
+	FREE_STATES[1] = FREE_MOBJS[1] = shadow;
+	FREE_SKINCOLORS[1] = white;
+	FREE_STATES[2] = FREE_MOBJS[2] = first;
+	FREE_STATES[3] = FREE_MOBJS[3] = FREE_SKINCOLORS[2] = test;
+	for (auto word : {"S_TEST", "MT_TEST", "SKINCOLOR_TEST", "S_NULL", "MT_NULL", "SKINCOLOR_WHITE",
+		"S_FIRSTFREESLOT", "MT_FIRSTFREESLOT"})
+		Compare(word);
+	DropBucket(freeStates, "NULL", "S_NULL");
+	DropBucket(freeColors, "WHITE", "SKINCOLOR_WHITE");
+	DropBucket(actionNames, "A_EXPLODE", "A_explode");
+	DropBucket(mobjFlags, "SOLID", "MF_SOLID");
+	// A broken duplicate winner would return slot three before slot zero.
+	UINT16 saved = freeStates.next[3];
+	freeStates.next[3] = 0;
+	Check(!Same("S_TEST", false), "duplicate precedence");
+	freeStates.next[3] = saved;
+	initfreeslots();
+	Compare("S_NULL");
+	Compare("MT_NULL");
+	Compare("SKINCOLOR_WHITE");
+	for (auto &slot : FREE_STATES) slot = test;
+	FREE_STATES[NUMSTATEFREESLOTS - 1] = shadow;
+	Compare("S_NULL");
+	Compare("S_TEST");
+	initfreeslots();
+	Compare("S_TEST");
+
+	gametype_t custom{};
+	custom.constant = "GT_TEST";
+	gametypes[GT_FIRSTFREESLOT] = &custom;
+	for (auto &tol : TYPEOFLEVEL)
+		if (!tol.name) { tol = {"TEST", 42}; break; }
+	precipprops[PRECIP_FIRSTFREESLOT].name = test;
+	Compare("GT_TEST");
+	Compare("TOL_TEST");
+	Compare("PRECIP_TEST");
+	precipprops[PRECIP_FIRSTFREESLOT].name = nullptr;
+	LUA_ResetPrecipNames();
+	Compare("PRECIP_TEST");
+
+	std::strcpy(sprnames[SPR_FIRSTFREESLOT], test);
+	LUA_ResetSpriteNames();
+	Compare("SPR_TEST!");
+	sprnames[SPR_FIRSTFREESLOT][4] = 1;
+	std::strcpy(sprnames[SPR_FIRSTFREESLOT + 1], test);
+	LUA_ResetSpriteNames();
+	Compare("SPR_TEST");
+	std::strcpy(spr2names[free_spr2], "ABC_");
+	free_spr2 = (playersprite_t)(free_spr2 + 1);
+	for (auto word : {"SPR2_ABC", "SPR2_ABC_", "SPR2_ABC_!", "SPR2_ABCD", "SPR2_ABC!"}) Compare(word);
+	std::strcpy(spr2names[free_spr2], "AB");
+	free_spr2 = (playersprite_t)(free_spr2 + 1);
+	for (auto word : {"SPR2_AB", "SPR2_AB_", "SPR2_ABC", "SPR2_A"}) Compare(word);
+
+	S_InitRuntimeSounds();
+	Compare("sfx_fre001");
+	Compare("sfx_fr10000");
+	Compare("sfx_fr10001");
+	Compare("SFX_FR1000");
+	S_AddSoundFx("TeSt", false, 0, false);
+	for (auto word : {"sfx_fre001", "sfx_TeSt", "sfx_test", "SFX_TEST", "DStEst"}) Compare(word);
+	DropBucket(soundNames, "TeSt", "DStEst", true);
+	auto skin = S_AddSoundFx("first", false, 0, true);
+	Compare("sfx_first");
+	S_sfx[skin].priority = 0;
+	Check(S_AddSoundFx("second", false, 0, true) == skin, "sound reuse");
+	Compare("sfx_second");
+	Compare("sfx_first");
+
+	std::mt19937 rng(1234);
+	const char *prefixes[] = {"", "S_", "MT_", "MF_", "MF2_", "MFE_", "MTF_", "ML_", "MSF_", "SSF_", "SD_",
+		"TO_", "PF_", "PF2_", "GT_", "GTR_", "TOL_", "SPR_", "SPR2_", "sfx_", "SFX_", "DS", "khud_", "KHUD_",
+		"SKINCOLOR_", "PRECIP_", "A_", "super"};
+	for (int n = 0; n < 12000; ++n)
+	{
+		std::string word = prefixes[rng() % std::size(prefixes)];
+		word.resize(rng() % (word.size() + 1));
+		for (int i = rng() % 48; i; --i)
+			word += (char)(rng() % 128);
+		Compare(word);
+	}
+	std::printf("%u enum comparisons and six negative controls passed\n", comparisons);
+}
