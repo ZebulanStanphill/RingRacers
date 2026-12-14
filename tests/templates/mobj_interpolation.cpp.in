@@ -1,0 +1,126 @@
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <vector>
+#include "doomdef.h"
+#include "doomstat.h"
+#include "r_defs.h"
+#include "p_mobj.h"
+#include "d_player.h"
+#include "r_fps.h"
+#include "m_prefetch.h"
+
+void P_MobjThinker(mobj_t *) {}
+@@PRODUCTION@@
+void FrozenReset(mobj_t *);
+@@BASELINE@@
+@@CONTROL@@
+
+static void Check(bool ok, const char *what)
+{
+	if (!ok)
+	{
+		std::fprintf(stderr, "CHECK FAILED: %s\n", what);
+		std::exit(1);
+	}
+}
+
+// Replay on the same addresses. Pointers, padding, shared players,
+// duplicate entries, and all untouched fields must compare bytewise.
+static mobj_t objects[41], saved[41], expected[41];
+static player_t racers[3], savedRacers[3], expectedRacers[3];
+static unsigned ticks, unchanged;
+
+static bool Same(void (*update)())
+{
+	std::memcpy(saved, objects, sizeof objects);
+	std::memcpy(savedRacers, racers, sizeof racers);
+	FrozenUpdate();
+	std::memcpy(expected, objects, sizeof objects);
+	std::memcpy(expectedRacers, racers, sizeof racers);
+	std::memcpy(objects, saved, sizeof objects);
+	std::memcpy(racers, savedRacers, sizeof racers);
+	update();
+	return !std::memcmp(expected, objects, sizeof objects)
+		&& !std::memcmp(expectedRacers, racers, sizeof racers);
+}
+
+static void Tick()
+{
+	for (auto m : interpolated_mobjs)
+		if (!P_MobjWasRemoved(m) && R_InterpolationUnchanged(m)) ++unchanged;
+	Check(Same(R_UpdateMobjInterpolators), "history differs");
+	++ticks;
+}
+
+int main()
+{
+	R_InitMobjInterpolators();
+	Tick();
+	auto &m = objects[0];
+	m.thinker.function.acp1 = (actionf_p1)P_MobjThinker;
+	m.x = 123;
+	R_AddMobjInterpolator(&m);
+	Check(!Same(BrokenUpdate), "negative control missed first reset");
+	Tick();
+	Tick();
+	Check(R_InterpolationUnchanged(&m), "stationary skip");
+	m.x = -1;
+	Tick();
+	Check(!Same(BrokenUpdate), "negative control missed second sample");
+	Tick();
+	Tick();
+
+	// Each destination and source differs alone, then converges.
+#define PERTURB(field) do { m.field ^= 1; Tick(); Tick(); Tick(); } while (0)
+	PERTURB(x); PERTURB(y); PERTURB(z); PERTURB(angle); PERTURB(pitch); PERTURB(roll); PERTURB(scale);
+	PERTURB(old_x); PERTURB(old_y); PERTURB(old_z); PERTURB(old_angle); PERTURB(old_pitch);
+	PERTURB(old_roll); PERTURB(old_scale); PERTURB(old_x2); PERTURB(old_y2); PERTURB(old_z2);
+	PERTURB(old_angle2); PERTURB(old_pitch2); PERTURB(old_roll2); PERTURB(old_scale2);
+	PERTURB(spritexscale); PERTURB(spriteyscale); PERTURB(spritexoffset); PERTURB(spriteyoffset);
+	PERTURB(old_spritexscale); PERTURB(old_spriteyscale); PERTURB(old_spritexoffset); PERTURB(old_spriteyoffset);
+#undef PERTURB
+	m.resetinterp = true;
+	Tick();
+	m.player = &racers[0];
+	racers[0].drawangle = 17;
+	Check(!Same(BrokenUpdate), "negative control missed player history");
+	Tick();
+	Tick();
+
+	std::mt19937 rng(7215);
+	for (size_t i = 1; i < std::size(objects); ++i)
+	{
+		auto &o = objects[i];
+		o.thinker.function.acp1 = (actionf_p1)P_MobjThinker;
+		o.x = rng();
+		o.y = rng();
+		o.z = rng();
+		if (i % 5 == 0) o.player = &racers[i % 3];
+		R_AddMobjInterpolator(&o);
+		Tick();
+	}
+	interpolated_mobjs.push_back(nullptr);
+	interpolated_mobjs.push_back(&m);
+	for (int n = 0; n < 10000; ++n)
+	{
+		for (auto &o : objects)
+		{
+			switch (rng() % 12)
+			{
+			case 0: o.x = rng(); o.y = rng(); o.z = rng(); break;
+			case 1: o.angle = rng(); o.pitch = rng(); o.roll = rng(); break;
+			case 2: o.spritexoffset = rng(); o.spriteyscale = rng(); break;
+			case 3: o.scale = rng(); o.old_scale2 = rng(); break;
+			case 4: o.resetinterp = true; break;
+			case 5: o.thinker.function.acp1 = nullptr; break;
+			case 6: o.thinker.function.acp1 = (actionf_p1)P_MobjThinker; break;
+			}
+		}
+		racers[0].drawangle = rng();
+		Tick();
+	}
+	Check(unchanged > 1000, "insufficient stationary coverage");
+	std::printf("%u tics, %u unchanged entries, and three negative checks passed\n", ticks, unchanged);
+}

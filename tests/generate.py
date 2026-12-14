@@ -183,6 +183,20 @@ def generate_lua_constants(engine, templates, output):
                output / f"lua_constants_{name}.cpp")
 
 
+def generate_mobj_interpolation(engine, templates, output):
+    fps = Source(engine / "src/r_fps.cpp")
+    production = fps.section("static std::vector<mobj_t*> interpolated_mobjs;", "//\n// P_ResetPrecipitationMobjInterpolationState")
+    check = " && !R_InterpolationUnchanged(mobj)"
+    if production.count(check) != 1:
+        raise ValueError("Missing interpolation skip")
+    render(templates / "mobj_interpolation.cpp.in", {
+        "PRODUCTION": production,
+        "BASELINE": (templates.parent / "fixtures/mobj-interpolation-baseline.cpp").read_text(encoding="utf-8"),
+        "CONTROL": fps.function("R_UpdateMobjInterpolators").replace("R_UpdateMobjInterpolators", "BrokenUpdate").replace(
+            check, " && mobj->x != mobj->old_x"),
+    }, output / "mobj_interpolation.cpp")
+
+
 def generate_mobj_fields(engine, templates, output):
     mobj = Source(engine / "src/lua_mobjlib.c")
     for name, default, top in [("mobj_get", r"NULL", 2), ("mobj_set", r"mobj_opt\s*\[\s*0\s*\]", 3)]:
@@ -1028,6 +1042,7 @@ def generate(engine, output):
     }, output / "director_debugger.cpp")
     generate_lua_constants(engine, templates, output)
     generate_lua_enums(engine, templates, output)
+    generate_mobj_interpolation(engine, templates, output)
     generate_mobj_fields(engine, templates, output)
     generate_lua_key_cache(engine, templates, output)
     generate_lua_userdata(engine, templates, output)

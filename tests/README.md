@@ -1006,6 +1006,14 @@ Use the CTest filter under Running to select the cases below by name.
   others interpolating, and the sky view. The pre-fix implementation fails the
   undrawn-tics case. The clock, BSP lookup, and freelook setup are stubs; this is
   render-only state, and the Xbox title screen after EXIT GAME is untested.
+- **Object interpolation history.** `mobj_interpolation` runs the production
+  update and the frozen loop and reset from `f94c66a19` on the same addresses.
+  It compares every byte of each object and player after every tic, including
+  new objects, resets, stops, removals, repeated entries, and shared players.
+  Each source and destination changes alone before 10,000 randomized tics.
+  A control that tests only horizontal position must miss a reset, a second
+  history sample, and a player's draw angle.
+
 - **Interpolated subsector of a still object:** `interp_static` compiles the production `R_InterpolateMobjState` and
   `R_InterpolatePrecipMobjState` next to frozen copies of upstream's (`fixtures/interp-mobj-baseline.cpp`), which look
   the drawn point up in the BSP on every frame that is not `FRACUNIT`. Its stand-in BSP gives every distinct point a
