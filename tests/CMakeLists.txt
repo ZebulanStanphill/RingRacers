@@ -24,7 +24,8 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     fixtures/mapped-patch-baseline.c fixtures/thing-check-order-baseline.inc fixtures/thing-walk-baseline.c fixtures/node-walk-baseline.inc fixtures/sight-lines-baseline.c fixtures/sight-nodewalk-baseline.c fixtures/waypoint-best-baseline.inc fixtures/fixed-hypot-baseline.c fixtures/angle-fixed-baseline.c fixtures/fixed-angle-baseline.c fixtures/line-opening-baseline.c fixtures/thing-dist-baseline.c fixtures/scroll-baseline.c fixtures/texture-anim-baseline.c
     "${RR_SOURCE_DIR}/src/d_netfil.c"
     "${RR_SOURCE_DIR}/src/filesrch.c"
-    "${RR_SOURCE_DIR}/src/deh_lua.c"
+    "${RR_SOURCE_DIR}/src/deh_lua.c" fixtures/lua-enum-baseline.c
+    "${RR_SOURCE_DIR}/src/info.c" "${RR_SOURCE_DIR}/src/sounds.c"
     "${RR_SOURCE_DIR}/src/blua/lapi.c"
     "${RR_SOURCE_DIR}/src/blua/lauxlib.c" fixtures/lua-checkudata-baseline.c
     "${RR_SOURCE_DIR}/src/blua/lgc.c"
@@ -258,6 +259,8 @@ foreach(control ${interp_static_controls})
     set_tests_properties(${control_name}_control PROPERTIES PASS_REGULAR_EXPRESSION "CHECK FAILED:")
 endforeach()
 regression(pathfind pathfind)
+regression(lua_enums lua_enums)
+target_compile_options(lua_enums PRIVATE -Wno-c++11-narrowing)
 regression(lua_constants lua_constants)
 # The engine initializes lua_Integer from unsigned values in C, where list narrowing is valid.
 target_compile_options(lua_constants PRIVATE -Wno-c++11-narrowing)

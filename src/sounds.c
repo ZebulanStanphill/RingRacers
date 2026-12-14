@@ -20,6 +20,7 @@
 #include "z_zone.h"
 #include "w_wad.h"
 #include "lua_script.h"
+#include "deh_enum.h" // [ZE]: Invalidate the Lua index on name changes.
 
 //
 // Information about all the sfx
@@ -1585,6 +1586,8 @@ void S_InitRuntimeSounds (void)
 	INT32 value;
 	char soundname[10];
 
+	LUA_ResetSoundNames(); // [ZE]: Rebuild lazily after initializing placeholder names.
+
 	for (i = sfx_freeslot0; i <= sfx_lastskinsoundslot; i++)
 	{
 		value = (i+1) - sfx_freeslot0;
@@ -1638,6 +1641,7 @@ sfxenum_t S_AddSoundFx(const char *name, boolean singular, INT32 flags, boolean 
 	if (i < NUMSFX)
 	{
 		strncpy(freeslotnames[i-sfx_freeslot0], name, 6);
+		LUA_ResetSoundNames(); // [ZE]: This also covers reused skin sound slots.
 		S_sfx[i].singularity = singular;
 		S_sfx[i].priority = 60;
 		S_sfx[i].pitch = flags;
