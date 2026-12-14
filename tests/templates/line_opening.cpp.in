@@ -50,6 +50,7 @@ static void Check(bool ok, const char *what)
 static std::vector<long long> logEntries;
 static std::vector<long long> closestArgs;
 static unsigned closestCalls;
+static size_t callsBeforePoint;
 static bool playerPasses; // K_TripwirePass's answer, set by the scene
 
 static void LogSector(int kind, const sector_t *sector, fixed_t x, fixed_t y, const line_t *line, fixed_t radius, bool lowest, fixed_t result)
@@ -68,6 +69,7 @@ static void LogSector(int kind, const sector_t *sector, fixed_t x, fixed_t y, co
 // point from (g_tm.x, g_tm.y), so a height read at the wrong point shows. Plain divisions by constants cannot overflow.
 void P_ClosestPointOnLine(fixed_t x, fixed_t y, const line_t *line, vertex_t *result)
 {
+	callsBeforePoint = logEntries.size();
 	++closestCalls;
 	closestArgs.push_back(x);
 	closestArgs.push_back(y);
@@ -435,6 +437,10 @@ static bool CompareScene(const Variant &v, Scene &sc, UINT8 fofType)
 	bool ok = SameOpening(expected.open, got.open) && expected.log == got.log && expected.radius == got.radius;
 	// The point goes to the stand-in with the same arguments, at most once.
 	ok = ok && got.calls <= 1 && got.calls <= expected.calls && (got.calls == 0 || got.closest == expected.closest);
+	// For a wrapped INT32_MIN delta, preserving the call count alone
+	// would allow a fault to move past a height query or another effect.
+	if (got.calls && HasInt32MinDelta(sc.line))
+		ok = ok && callsBeforePoint == 0;
 	const int need = Expected(sc);
 	ok = ok && (need < 0 || (int)got.calls == need);
 	// Upstream found the point for every two-sided line.
@@ -533,6 +539,21 @@ static void RunScenes(const Variant &v)
 		}
 	}
 
+	// Both axes wrap. Include reversed endpoints, a sloped line that
+	// would also need the point later, and the one-sided early return.
+	for (int mask = 0; mask < 8 && !Done(); ++mask)
+	{
+		MakeScene(sc, Knobs{100, 0, 100, 0, 0, 0, false});
+		sc.v1.x = (mask & 1) ? INT32_MAX : -1;
+		sc.v2.x = (mask & 1) ? -1 : INT32_MAX;
+		sc.v1.y = (mask & 2) ? 0 : INT32_MIN;
+		sc.v2.y = (mask & 2) ? INT32_MIN : 0;
+		sc.line.dx = sc.line.dy = INT32_MIN;
+		if (mask & 4)
+			sc.line.sidenum[1] = 0xffff;
+		CompareScene(v, sc, 0);
+	}
+
 	// Slopes that only some edges have, and FOFs with slopes on one side only: the sector and FOF edges one at a time.
 	for (int n = 0; n < 60000 && !Done(); ++n)
 	{
@@ -569,7 +590,7 @@ int main()
 	Check(coverage[Covered_Flat] > 5000 && coverage[Covered_FlatFof] > 5000, "flat lines are covered, with and without FOFs");
 	Check(coverage[Covered_FofRead] > 1000 && coverage[Covered_FofUnread] > 1000, "sloped FOFs are covered, read and not");
 	Check(coverage[Covered_Poly] > 10000 && coverage[Covered_OneSided] > 5000 && coverage[Covered_NoMobj] > 100, "polyobject and one-sided lines are covered");
-	Check(coverage[Covered_Int32Min] >= 16, "INT32_MIN vertex-delta lines are covered");
+	Check(coverage[Covered_Int32Min] >= 20, "INT32_MIN vertex-delta lines are covered");
 
 	// Negative controls: each wrong version must differ from the frozen copy in some scene.
 	for (size_t m = 1; m < sizeof variants / sizeof variants[0]; ++m)

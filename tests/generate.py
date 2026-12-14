@@ -832,6 +832,11 @@ def generate_line_opening(engine, templates, output):
             "\t\tP_LineOpeningCross(linedef, &cross, &has_cross);\n"
             "\t}\n",
             "\tP_LineOpeningCross(linedef, &cross, &has_cross);\n"),
+        # Keep the call count and arguments, but put a height query before the fault.
+        "LATE_INT32_MIN_POINT": (
+            "\t\tP_LineOpeningCross(linedef, &cross, &has_cross);\n\t}\n\n\t// Treat polyobjects",
+            "\t\tif (!mobj || linedef->polyobj || !linedef->frontsector->c_slope)\n"
+            "\t\t\tP_LineOpeningCross(linedef, &cross, &has_cross);\n\t}\n\n\t// Treat polyobjects"),
         "NO_INT32_MIN_X_GUARD": (
             "(UINT32)linedef->v1->x - (UINT32)linedef->v2->x == 0x80000000u",
             "0"),
