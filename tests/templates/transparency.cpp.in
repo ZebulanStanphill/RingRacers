@@ -206,6 +206,12 @@ static void sprite(float depth, UINT32 frame = FF_TRANS50, float lateral = 0) {
     spr.gz = -2; spr.gzt = 2;
     gl_vsprorder[i] = &spr; colors.push_back({1,0,0});
 }
+static void linkdraw(int child, int parent, int offset) {
+    mobjs[child].flags2 |= MF2_LINKDRAW;
+    mobjs[child].tracer = testSprites[parent].mobj;
+    testSprites[child].tracertz = testSprites[parent].tz;
+    testSprites[child].dispoffset = offset;
+}
 static void wall(float depth, int id = 1, float lateral = 0, float height = 0) {
     FOutVector v[4] = {{depth,height-4,lateral-4,0,0},{depth,height-4,lateral+4,0,0},
                       {depth,height+4,lateral+4,0,0},{depth,height+4,lateral-4,0,0}};
@@ -273,6 +279,66 @@ static void Run(bool d3d12) {
     reset(); sprite(32,0); mobjs[0].flags2=MF2_LINKDRAW; mobjs[0].tracer=&mobjs[1];
     assert(HWR_SpriteNeedsSorting(&testSprites[0]));
     wall(64); finish(); order({-1,0}); ++cases;
+    // A dropped paper item and its opaque backdrop must both enter the
+    // sorted pass, even with no surfaces. The shadow still draws once.
+    for (int enabled : {0,1}) {
+        reset(); cv_glmodels.value=enabled; cv_shadow.value=1;
+        sprite(32,FF_PAPERSPRITE); sprite(32,0); linkdraw(1,0,-1);
+        mobjs[0].shadowscale=FRACUNIT;
+        std::swap(gl_vsprorder[0],gl_vsprorder[1]); // underlay first in the shadow pass
+        HWR_DrawSprites();
+        assert(draws.empty() && shadowDraws==1 && HWR_TransparentSpriteCount()==2);
+        HWR_CreateDrawNodes(); order({1,0});
+        assert(shadowDraws==1 && modelsDrawn==2*enabled); ++cases;
+    }
+    for (int depth : {32,96}) {
+        reset(); sprite(depth,FF_PAPERSPRITE); sprite(depth,0); linkdraw(1,0,-1);
+        wall(64); finish();
+        if (depth==32) order({-1,1,0});
+        else order({1,0,-1});
+        ++cases;
+    }
+    // A nonnegative offset relative to the parent leaves it in the first pass.
+    for (int offset : {0,1}) {
+        reset(); sprite(32,0); sprite(32,0); linkdraw(1,0,offset);
+        wall(64); finish(); order({0,-1,1});
+        assert(!HWR_SpriteNeedsSorting(&testSprites[0]) && HWR_TransparentSpriteCount()==1); ++cases;
+    }
+    // Only the wide backdrop overlaps the wall's edge. Its own footprint
+    // would put it before the wall and separate it from the narrow item.
+    for (UINT32 flags : {UINT32(0),UINT32(RF_TRANS40)}) {
+        reset(); sprite(96,FF_PAPERSPRITE); sprite(96,0); linkdraw(1,0,-1);
+        mobjs[0].renderflags=flags;
+        testSprites[1].z1=-16; testSprites[1].z2=16;
+        wall(64,1,8); finish(); order({-1,1,0});
+        assert(hwr_transobjects[0].depth==hwr_transobjects[1].depth); ++cases;
+    }
+    // Conversely, a nearer attachment must not slip ahead of the wall
+    // and cover its parent when the parent is behind it.
+    reset(); sprite(96,FF_PAPERSPRITE); sprite(32,0); linkdraw(1,0,-1);
+    wall(64); finish(); order({1,0,-1}); ++cases;
+    // The underlay follows an on-top parent past ordinary sprites and faces.
+    reset(); sprite(96,0); sprite(96,0); linkdraw(1,0,-1);
+    mobjs[0].renderflags=RF_ALWAYSONTOP; sprite(32); wall(64);
+    finish(); order({-1,2,1,0}); ++cases;
+    // An explicitly on-top attachment keeps its own priority.
+    reset(); sprite(96); sprite(96,0); linkdraw(1,0,1);
+    mobjs[1].renderflags=RF_ALWAYSONTOP; wall(64); finish(); order({0,-1,1}); ++cases;
+    // Resolve a chain collected child first. The offsets are relative to
+    // each other, even when all are positive.
+    reset(); sprite(96,0); sprite(96,0); sprite(32,0);
+    linkdraw(0,1,1); linkdraw(1,2,2); testSprites[2].dispoffset=3;
+    wall(64); finish(); order({-1,0,1,2}); ++cases;
+    // A cycle must terminate, and the two pieces still share one slot.
+    reset(); sprite(96,0); sprite(32,0); linkdraw(0,1,-1); linkdraw(1,0,0);
+    wall(64); finish(); order({-1,0,1}); ++cases;
+    // A bounding box cannot stand in for the parent. Defer both actual
+    // projections, then reuse their storage in a view without the underlay.
+    reset(); sprite(96,0); sprite(32,0); sprite(32,0); sprite(96,0);
+    testSprites[0].bbox=true; testSprites[0].mobj=testSprites[2].mobj=&mobjs[1];
+    linkdraw(3,1,-1); finish(); order({0,3,1,2}); ++cases;
+    draws.clear(); gl_visspritecount=3;
+    finish(); order({0,1,2}); assert(HWR_TransparentSpriteCount()==0); ++cases;
     // Deterministic equal-depth priority and parent-anchored linkdraw ordering.
     reset(); sprite(64); sprite(64); sprite(64); sprite(64);
     testSprites[1].dispoffset=-1; testSprites[3].dispoffset=1;

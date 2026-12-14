@@ -6431,6 +6431,48 @@ static void HWR_BeginSpriteDraw(void);
 static void HWR_EndSpriteDraw(void);
 static void HWR_DrawVisSprite(gl_vissprite_t *spr);
 
+// [ZE]: An opaque sprite normally draws before the sorted pass. If a linked
+// piece belongs behind it, sort both together so the piece cannot cover it.
+static void HWR_PrepareLinkdraw(void)
+{
+	UINT32 i, j;
+	for (i = 0; i < gl_visspritecount; ++i)
+	{
+		gl_vissprite_t *spr = HWR_GetVisSprite(i);
+		spr->hasunderlay = false;
+		spr->sortparent = NULL;
+	}
+	for (i = 0; i < gl_visspritecount; ++i)
+	{
+		gl_vissprite_t *spr = HWR_GetVisSprite(i);
+		gl_vissprite_t *parent = NULL;
+		if (spr->bbox || spr->precip || !spr->mobj || !(spr->mobj->flags2 & MF2_LINKDRAW) || !spr->mobj->tracer)
+			continue;
+
+		// As in the old depth lookup, use the first visible projection.
+		// Defer every matching projection that has an underlay.
+		for (j = 0; j < gl_visspritecount; ++j)
+		{
+			gl_vissprite_t *candidate = HWR_GetVisSprite(j);
+			if (candidate->bbox || candidate->precip || candidate->mobj != spr->mobj->tracer)
+				continue;
+			if (!parent)
+				parent = candidate;
+			if (spr->dispoffset < candidate->dispoffset)
+				candidate->hasunderlay = true;
+		}
+		if (parent)
+		{
+			// Keep nested attachments together without closing a tracer cycle.
+			gl_vissprite_t *root = parent;
+			while (root->sortparent)
+				root = root->sortparent;
+			if (root != spr)
+				spr->sortparent = parent;
+		}
+	}
+}
+
 static boolean HWR_SpriteNeedsSorting(const gl_vissprite_t *spr)
 {
 	UINT32 flags, frame;
@@ -6443,6 +6485,7 @@ static boolean HWR_SpriteNeedsSorting(const gl_vissprite_t *spr)
 	return (flags & (RF_TRANSMASK|RF_BLENDMASK|RF_ALWAYSONTOP))
 		|| (frame & (FF_TRANSMASK|FF_BLENDMASK))
 		|| ((spr->mobj->flags2 & MF2_LINKDRAW) && spr->mobj->tracer)
+		|| spr->hasunderlay // [ZE]: Draw the parent after its underlay.
 		|| cv_debugrender_spriteclip.value;
 }
 
@@ -6599,24 +6642,8 @@ static float HWR_TransparencySpriteDepth(gl_vissprite_t *spr, const hwr_transbou
 	float x = bounds->center[0], y = bounds->center[1], z = bounds->center[2];
 	if (!spr->precip && (spr->mobj->flags2 & MF2_LINKDRAW) && spr->mobj->tracer)
 	{
-		UINT32 i;
-		// Use the visible parent's actual billboard, including pitch/interpolation,
-		// so attached pieces keep its depth priority instead of their own origin's.
-		for (i = 0; i < gl_visspritecount; ++i)
-		{
-			gl_vissprite_t *parent = HWR_GetVisSprite(i);
-			if (!parent->precip && !parent->bbox && parent->mobj == spr->mobj->tracer)
-			{
-				FOutVector v[4] = {{0}};
-				HWR_SpriteVertices(parent, v);
-				x = (v[0].x+v[1].x+v[2].x+v[3].x)*0.25f;
-				y = (v[0].y+v[1].y+v[2].y+v[3].y)*0.25f;
-				z = (v[0].z+v[1].z+v[2].z+v[3].z)*0.25f;
-				transform(&x, &y, &z);
-				return z;
-			}
-		}
-		// An off-screen parent has no projected footprint in this view.
+		// [ZE]: The caller already projected the visible parent for the
+		// surface tests. Only an unresolved link needs the tracer depth.
 		return spr->tracertz*gl_viewludsin
 			- (FIXED_TO_FLOAT(spr->mobj->tracer->z)-gl_viewz)*gl_viewludcos;
 	}
@@ -6650,17 +6677,26 @@ static size_t HWR_InsertTransparentSprites(size_t faces, size_t sprites)
 	for (i = 0; i < gl_visspritecount; ++i)
 	{
 		gl_vissprite_t *spr = HWR_GetVisSprite((UINT32)i);
+		gl_vissprite_t *anchor = spr; // [ZE]: Sort by the visible parent's geometry.
 		hwr_transbounds_t projected;
 		FOutVector v[4] = {{0}};
 		boolean onTop;
 		if (!HWR_SpriteNeedsSorting(spr))
 			continue;
-		HWR_SpriteVertices(spr, v);
+		// [ZE]: Use one footprint for the whole linkdraw chain. A wide
+		// backdrop can overlap a wall that misses its narrow paper sprite.
+		onTop = !spr->precip && ((spr->mobj->renderflags & RF_ALWAYSONTOP) || cv_debugrender_spriteclip.value);
+		while (anchor->sortparent)
+		{
+			anchor = anchor->sortparent;
+			onTop = onTop || (anchor->mobj->renderflags & RF_ALWAYSONTOP);
+		}
+		HWR_SpriteVertices(anchor, v);
 		HWR_TransparencyBoundsInit(&projected);
 		for (j = 0; j < 4; ++j)
 			HWR_TransparencyBoundsVertex(&projected, &v[j]);
 		HWR_TransparencyBoundsFinish(&projected);
-		onTop = !spr->precip && ((spr->mobj->renderflags & RF_ALWAYSONTOP) || cv_debugrender_spriteclip.value);
+		// [ZE]: The on-top slot now also follows a visible parent.
 		objects[count].slot = faces + (onTop ? 1 : 0);
 		if (!onTop)
 			for (j = 0; j < faces; ++j)
@@ -6669,7 +6705,7 @@ static size_t HWR_InsertTransparentSprites(size_t faces, size_t sprites)
 					objects[count].slot = j;
 					break;
 				}
-		objects[count].depth = HWR_TransparencySpriteDepth(spr, &projected);
+		objects[count].depth = HWR_TransparencySpriteDepth(anchor, &projected); // [ZE]: Same anchor as the slot.
 		if (!isfinite(objects[count].depth)) objects[count].depth = 0;
 		objects[count].dispoffset = spr->dispoffset;
 		objects[count].sequence = i;
@@ -6990,6 +7026,7 @@ static void HWR_DrawSprites(void)
 {
 	UINT32 i;
 	boolean skipshadow = false;
+	HWR_PrepareLinkdraw(); // [ZE]: Resolve this view before either pass selects sprites.
 	HWR_BeginSpriteDraw();
 	HWR_PrefetchVisSpriteAt(0); // [ZE]
 	HWR_PrefetchVisSpriteAt(1); // [ZE]

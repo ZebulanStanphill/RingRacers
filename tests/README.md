@@ -1065,12 +1065,16 @@ Use the CTest filter under Running to select the cases below by name.
   compilation.
 - **Transparency ordering:** extract the production node builder, object pass,
   model/sprite dispatcher, linkdraw gating, shared sprite geometry, view transform,
-  and slope helpers. Each UWP/desktop executable checks 224 scenes and cases,
+  and slope helpers. Each driver checks 239 scenes and cases,
   including 128 seeded scenes with an independent depth-order and pixel-composite
   oracle. Cover front/behind objects, mixed alpha flags, model load fallback and
   player skins, empty/objects-only/faces-only frames, opaque objects, always-on-top,
   linkdraw display offsets (including a yawed view where a corner and the center of the
-  parent give different depths), actual precipitation-sized storage with the
+  parent give different depths), and opaque items with linked backdrops. Check
+  that a backdrop draws before its item on either side of a transparent wall,
+  even when only the backdrop overlaps the wall. Cover overlays, shadows, nested
+  and cyclic links, duplicate projections, and reused sprite storage across views.
+  Other cases use actual precipitation-sized storage with the
   precipitation both behind and in front of a wall, disjoint bounds,
   slanted walls, sloped floors, moved polyobject planes, near-plane crossings,
   pitched billboards, viewpoints translated along each axis (the wall and sprite
