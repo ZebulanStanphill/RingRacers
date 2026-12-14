@@ -26,7 +26,8 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     "${RR_SOURCE_DIR}/src/filesrch.c"
     "${RR_SOURCE_DIR}/src/w_wad.cpp"
     "${RR_SOURCE_DIR}/src/z_zone.cpp"
-    "${RR_SOURCE_DIR}/src/deh_lua.c"
+    "${RR_SOURCE_DIR}/src/deh_lua.c" fixtures/lua-enum-baseline.c
+    "${RR_SOURCE_DIR}/src/info.c" "${RR_SOURCE_DIR}/src/sounds.c"
     "${RR_SOURCE_DIR}/src/blua/lapi.c"
     "${RR_SOURCE_DIR}/src/blua/lauxlib.c" fixtures/lua-checkudata-baseline.c
     "${RR_SOURCE_DIR}/src/blua/lgc.c"
@@ -271,6 +272,8 @@ foreach(control ${interp_static_controls})
     set_tests_properties(${control_name}_control PROPERTIES PASS_REGULAR_EXPRESSION "CHECK FAILED:")
 endforeach()
 regression(pathfind pathfind)
+regression(lua_enums lua_enums)
+target_compile_options(lua_enums PRIVATE -Wno-c++11-narrowing)
 regression(lua_constants lua_constants)
 # The engine initializes lua_Integer from unsigned values in C, where list narrowing is valid.
 target_compile_options(lua_constants PRIVATE -Wno-c++11-narrowing)

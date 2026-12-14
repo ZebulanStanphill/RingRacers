@@ -144,6 +144,16 @@ Use the CTest filter under Running to select the cases below by name.
   split screen, invalid startup settings and screen indices, and the disabled
   debugger.
 
+- **Lua enum names.** `lua_enums` compares `lib_getenum` with the frozen
+  function from `f94c66a19`. It checks both lookup modes, each built-in
+  name, aliases, truncation, case changes, random strings, and fresh,
+  duplicate, hidden, and reused slots. Lua stand-ins record integers,
+  registry accesses, action addresses, errors, and global reads. A padded
+  HUD fixture lets both versions finish a miss under ASan. The engine has
+  21 names but compares up to 30 pointers. Short player sprite inputs also
+  have readable padding for the original fourth-byte test. Five controls
+  remove a hash chain and one makes a later duplicate win.
+
 - **Lua integer constants.** `lua_constants` compares the production index and
   terminal enum lookup with the earlier linear scan, using every entry in the
   engine's constant table. It checks case-sensitive keys, embedded NUL bytes,

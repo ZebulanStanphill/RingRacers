@@ -1921,6 +1921,7 @@ static int lib_setPrecipProps(lua_State *L)
 	// clear the precipprops to start with, in case of missing table elements
 	// make sure we do not clear the name
 	memset(props + sizeof(props->name), 0, sizeof(precipprops_t) - sizeof(props->name));
+	LUA_ResetPrecipNames(); // [ZE]: Upstream advances in structs here and can clear a later name.
 
 	lua_pushnil(L);
 	while (lua_next(L, 1)) {

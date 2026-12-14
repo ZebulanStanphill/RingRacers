@@ -18,6 +18,7 @@
 #include "d_think.h" // actionf_t
 #include "info.h" // Mobj, state, sprite, etc constants
 #include "lua_script.h"
+#include "deh_enum.h" // [ZE]: Clear the append-only name indexes with their lists.
 
 #ifdef __cplusplus
 extern "C" {
@@ -30,7 +31,9 @@ extern char *FREE_MOBJS[NUMMOBJFREESLOTS];
 extern char *FREE_SKINCOLORS[NUMCOLORFREESLOTS];
 extern UINT8 used_spr[(NUMSPRITEFREESLOTS / 8) + 1]; // Bitwise flag for sprite freeslot in use! I would use ceil() here if I could, but it only saves 1 byte of memory anyway.
 
+// [ZE]: A reset can reuse slot numbers with different names.
 #define initfreeslots() {\
+	LUA_ResetFreeEnumNames();\
 	memset(FREE_STATES,0,sizeof(char *) * NUMSTATEFREESLOTS);\
 	memset(FREE_MOBJS,0,sizeof(char *) * NUMMOBJFREESLOTS);\
 	memset(FREE_SKINCOLORS,0,sizeof(char *) * NUMCOLORFREESLOTS);\

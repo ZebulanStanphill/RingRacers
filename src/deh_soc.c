@@ -280,6 +280,7 @@ void readfreeslots(MYFILE *f)
 			}
 			else if (fastcmp(type, "SPR"))
 			{
+				LUA_ResetSpriteNames(); // [ZE]: The search itself can hide a duplicate, even when full.
 				for (i = SPR_FIRSTFREESLOT; i <= SPR_LASTFREESLOT; i++)
 				{
 					if (used_spr[(i-SPR_FIRSTFREESLOT)/8] & (1<<(i%8)))

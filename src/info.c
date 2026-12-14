@@ -23,6 +23,7 @@
 #include "d_player.h"
 #include "v_video.h" // V_*MAP constants
 #include "lzf.h"
+#include "deh_enum.h" // [ZE]: Invalidate the Lua index on name changes.
 
 // Hey, moron! If you change this table, don't forget about the sprite enum in info.h and the sprite lights in hw_light.c!
 // EXCEPT HW_LIGHT.C DOESN'T EXIST ANYMORE LOVE CONTINUOUSLY FALLING ON MY ASS THROUGHOUT THIS CODEBASE - Tyron 2022-05-12
@@ -23241,6 +23242,7 @@ void P_PatchInfoTables(void)
 		tempname[4] = '\0';
 	}
 	sprnames[i][0] = '\0'; // i == NUMSPRITES
+	LUA_ResetSpriteNames(); // [ZE]: Placeholder names are visible to scripts.
 	memset(&states[S_FIRSTFREESLOT], 0, sizeof (state_t) * NUMSTATEFREESLOTS);
 	memset(&mobjinfo[MT_FIRSTFREESLOT], 0, sizeof (mobjinfo_t) * NUMMOBJFREESLOTS);
 	memset(&skincolors[SKINCOLOR_FIRSTFREESLOT], 0, sizeof (skincolor_t) * NUMCOLORFREESLOTS);
@@ -23307,6 +23309,7 @@ void P_ResetData(INT32 flags)
 #else
 	if (flags & 1)
 	{
+		LUA_ResetSpriteNames(); // [ZE]: The restored names can differ.
 		if (sprnamesbackupsize > 0)
 			lzf_decompress(sprnamesbackup, sprnamesbackupsize, sprnames, sizeof(sprnames));
 		else
