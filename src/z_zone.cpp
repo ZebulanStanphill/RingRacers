@@ -372,7 +372,10 @@ void Z_FreeTags(INT32 lowtag, INT32 hightag)
 	memblock_t *block, *next;
 	TracyCZone(__zone, true);
 
+// [ZE]: Keep the extra full heap walk for diagnostic builds.
+#if defined(PARANOIA) || defined(ZDEBUG)
 	Z_CheckHeap(420);
+#endif
 
 	// First, release all pools, since they can make allocations in zones.
 	if (PU_LEVEL >= lowtag && PU_LEVEL <= hightag)

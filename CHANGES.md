@@ -221,6 +221,8 @@ VibeRant aims to match Software. The following differences are intentional and c
 
 ## Performance
 
+- **Freeing groups of allocations** *(untested on Xbox)*. Release builds skip a redundant walk through every memory block when freeing a range of tags, such as when leaving a level. Diagnostic builds retain the check, and the `memfree` console command can still run it.
+
 ### Rendering
 
 - **Plane vertex arithmetic** *(works on Xbox)*. On every platform, the hardware renderer chooses how to draw a floor or ceiling once per polygon. It multiplies by an exact reciprocal for power-of-two texture sizes and keeps division for other sizes. On Xbox One X, sampled time in `HWR_RenderPlane` fell from 21.77 to 19.73 seconds with models on and from 21.57 to 18.99 seconds with models off (Build #339 compared with #337).

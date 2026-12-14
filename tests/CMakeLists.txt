@@ -25,6 +25,7 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     "${RR_SOURCE_DIR}/src/d_netfil.c"
     "${RR_SOURCE_DIR}/src/filesrch.c"
     "${RR_SOURCE_DIR}/src/w_wad.cpp"
+    "${RR_SOURCE_DIR}/src/z_zone.cpp"
     "${RR_SOURCE_DIR}/src/deh_lua.c"
     "${RR_SOURCE_DIR}/src/blua/lapi.c"
     "${RR_SOURCE_DIR}/src/blua/lauxlib.c" fixtures/lua-checkudata-baseline.c
@@ -152,6 +153,10 @@ target_sources(md5_stream PRIVATE md5-stream.c)
 configure_file(md5-cache.cpp generated/md5-cache.cpp COPYONLY)
 regression(md5_cache md5-cache STDC_HEADERS)
 target_sources(md5_cache PRIVATE "${RR_SOURCE_DIR}/src/md5.c")
+
+regression(zone_tags zone-tags)
+regression(zone_tags_paranoia zone-tags TEST_PARANOIA)
+regression(zone_tags_zdebug zone-tags TEST_ZDEBUG)
 
 regression(archive_load archive-load STDC_HEADERS HAVE_ZLIB)
 regression(archive_load_uwp archive-load STDC_HEADERS HAVE_ZLIB _UWP)

@@ -1,0 +1,114 @@
+#include <cassert>
+#include <cstddef>
+#include <cstring>
+#include <vector>
+#include "doomdef.h"
+#include "z_zone.h"
+
+// The suite enables asserts, which makes doomdef.h enable both macros.
+// Select the production guards independently without disabling assertions.
+#undef PARANOIA
+#undef ZDEBUG
+#ifdef TEST_PARANOIA
+#define PARANOIA
+#endif
+#ifdef TEST_ZDEBUG
+#define ZDEBUG
+#endif
+
+#define TracyCZone(...)
+#define TracyCZoneEnd(...)
+#define TracyCFree(...)
+#define TracyCAlloc(...)
+#define LUA_InvalidateUserdata(p) ((void)0)
+#define sizeu1(n) "size"
+void CONS_Debug(UINT32, const char *, ...) {}
+void I_Error(const char *message, ...) { throw message; }
+static struct Pool
+{
+	unsigned releases = 0;
+	void release() { ++releases; }
+} g_level_large_pool, g_level_med_pool, g_level_small_pool, g_level_tiny_pool;
+
+@@BLOCKS@@
+@@ALLOCATOR@@
+@@CHECK@@
+
+static unsigned automatic;
+static void countedCheck(INT32 id)
+{
+	assert(id == 420);
+	++automatic;
+	Z_CheckHeap(id);
+}
+#define Z_CheckHeap countedCheck
+@@FREE@@
+#undef Z_CheckHeap
+@@ITERATE@@
+
+static std::vector<int> visited;
+static boolean selectEven(void *ptr)
+{
+	const int value = *static_cast<int *>(ptr);
+	visited.push_back(value);
+	return value % 2 == 0;
+}
+
+int main()
+{
+	head.next = head.prev = &head;
+	const int tags[] = {PU_STATIC, PU_SOUND, PU_MUSIC, PU_LEVEL, PU_LEVSPEC,
+		PU_CACHE_UNLOCKED, PU_SOUND, PU_LEVEL, PU_LEVSPEC, PU_CACHE_UNLOCKED};
+	void *owners[10] = {};
+	for (int i = 0; i < 10; ++i)
+	{
+		auto *value = static_cast<int *>(Z_Malloc(sizeof(int), tags[i], &owners[i]));
+		*value = i;
+		assert(owners[i] == value);
+	}
+	auto check = [&](unsigned survivors)
+	{
+		for (int i = 0; i < 10; ++i)
+		{
+			assert(bool(owners[i]) == bool(survivors & (1u << i)));
+			if (owners[i])
+				assert(*static_cast<int *>(owners[i]) == i);
+		}
+		Z_CheckHeap(-1);
+	};
+	check(0x3ff);
+	Z_FreeTags(PU_MUSIC, PU_SOUND);
+	check(0x3ff);
+	Z_IterateTags(PU_SOUND, PU_LEVSPEC, selectEven);
+	assert((visited == std::vector<int>{8, 7, 6, 4, 3, 2, 1}));
+	check(0x2ab);
+	Z_FreeTags(PU_SOUND, PU_LEVEL);
+	check(0x221);
+	assert(g_level_large_pool.releases == 1 && g_level_med_pool.releases == 1);
+	assert(g_level_small_pool.releases == 1 && g_level_tiny_pool.releases == 1);
+	Z_FreeTags(PU_CACHE_UNLOCKED, PU_CACHE_UNLOCKED);
+	check(1);
+
+	// An invalid user pointer must be caught by an explicit check in
+	// every build. Restore it before freeing the remaining block.
+	void *original = owners[0];
+	owners[0] = nullptr;
+	try
+	{
+		Z_CheckHeap(-1);
+		assert(false);
+	}
+	catch (const char *message)
+	{
+		assert(strstr(message, "proper user"));
+	}
+	owners[0] = original;
+	Z_FreeTags(PU_STATIC, PU_STATIC);
+	check(0);
+	assert(head.next == &head && head.prev == &head);
+#if defined(TEST_PARANOIA) || defined(TEST_ZDEBUG)
+	assert(automatic == 4);
+#else
+	assert(automatic == 0);
+#endif
+}

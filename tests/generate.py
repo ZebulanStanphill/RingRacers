@@ -951,6 +951,14 @@ def generate_blended_texture(engine, templates, output):
 def generate(engine, output):
     output.mkdir(parents=True, exist_ok=True)
     templates = Path(__file__).parent / "templates"
+    zone = Source(engine / "src/z_zone.cpp")
+    render(templates / "zone-tags.cpp.in", {
+        "BLOCKS": zone.section("#define ZONEID ", "static constexpr size_t kLevelLargePoolBlockSize"),
+        "ALLOCATOR": "\n".join(zone.function(name) for name in ("Z_Free2", "xm", "Z_Malloc2")),
+        "CHECK": zone.function("Z_CheckHeap"),
+        "FREE": zone.function("Z_FreeTags"),
+        "ITERATE": zone.function("Z_IterateTags"),
+    }, output / "zone-tags.cpp")
     wad = Source(engine / "src/w_wad.cpp")
     render(templates / "archive-load.cpp.in", {
         "TYPES": wad.section("typedef struct\n{\n\tconst char *name;\n\tsize_t len;", "// Must be a power"),

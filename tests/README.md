@@ -75,6 +75,15 @@ For one group, use a filter such as `ctest --test-dir build/regression -R '^onli
 
 ## Coverage
 
+Use the CTest filter under Running to select the cases below by name.
+
+- **Zone tag ranges.** `zone_tags`, `zone_tags_paranoia`, and
+  `zone_tags_zdebug` use the engine's allocation, iteration, freeing, and
+  heap checks. They count automatic checks, exercise inclusive and reversed
+  ranges, and verify that owners clear only for freed blocks. The tests
+  count calls to stub level pools, validate the heap after each operation,
+  and break an owner pointer to prove explicit checks detect it.
+
 - **Archive loading.** `archive_load` runs the production loader through
   file registration, with game-data, console, and zone hooks, and compares
   names, hashes, offsets, sizes, compression, importance, and alerts with
@@ -91,8 +100,6 @@ For one group, use a filter such as `ctest --test-dir build/regression -R '^onli
   Holding metadata fixed while corrupting signatures and offsets tests
   the remaining warm checks. The UWP variant stubs the background queue
   and header cache, and checks main-file deferral and CRC retention.
-
-Use the CTest filter under Running to select the cases below by name.
 
 - **Server add-on verification.** `netfil_index` compares the indexed search
   with frozen `findfile` and `filesearch` on three roots. It checks order,
