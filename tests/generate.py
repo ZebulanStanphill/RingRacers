@@ -959,6 +959,8 @@ def generate(engine, output):
         "INIT": wad.section("UINT16 W_InitFile(const char *filename", "\n\t//\n\t// set up caching"),
         "SHUTDOWN": wad.function("W_Shutdown"),
         "SHADER": wad.function("W_InitShaderLookup"),
+        "MULTIPLE": wad.function("W_InitMultipleFiles"),
+        "READ": wad.section("static void W_SeekLumpData(", "size_t W_ReadLumpHeader(lumpnum_t"),
     }, output / "archive-load.cpp")
     walk = Source(engine / "src/filesrch.c").section("static const char *filesearch_exclude", "char exttable")
     render(templates / "filesearch.c.in", {"WALK": walk}, output / "filesearch.c")

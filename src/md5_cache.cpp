@@ -33,12 +33,13 @@ namespace fs = std::filesystem;
 
 constexpr size_t MaxEntries = 8192;
 constexpr size_t MaxPath = 4096;
-constexpr uint32_t Version = 1;
+constexpr uint32_t Version = 2;
 
 struct Entry
 {
 	Metadata info;
 	Digest digest;
+	uint32_t flags = 0;
 };
 
 struct Cache
@@ -144,7 +145,7 @@ void Load()
 		return;
 	std::ifstream file(cache.path, std::ios::binary | std::ios::ate);
 	const auto length = file.tellg();
-	if (length < 16 || length > static_cast<std::streamoff>(16 + MaxEntries * (MaxPath + 40)))
+	if (length < 16 || length > static_cast<std::streamoff>(16 + MaxEntries * (MaxPath + 44)))
 		return;
 	Bytes bytes(static_cast<size_t>(length) - 4);
 	uint32_t checksum;
@@ -169,7 +170,8 @@ void Load()
 		pos += size;
 		Entry entry;
 		if (!Take(bytes, pos, entry.info.size) || !Take(bytes, pos, entry.info.modified)
-			|| !Take(bytes, pos, entry.info.nanos) || !Take(bytes, pos, entry.digest))
+			|| !Take(bytes, pos, entry.info.nanos) || !Take(bytes, pos, entry.flags)
+			|| !Take(bytes, pos, entry.digest))
 			return;
 		parsed.Store(key, entry);
 	}
@@ -178,6 +180,41 @@ void Load()
 		cache.entries.swap(parsed.entries);
 		cache.order.swap(parsed.order);
 	}
+}
+
+// Called under cacheMutex. A layout lookup can precede the first hash.
+Entry *Find(const std::string &key, const Metadata &info)
+{
+	if (!cache.loaded)
+	{
+		if (cache.path.empty())
+			cache.path = DefaultPath();
+		Load();
+	}
+	auto it = cache.entries.find(key);
+	return it != cache.entries.end() && it->second.info == info ? &it->second : nullptr;
+}
+
+bool VerifiedLayout(const char *filename, bool mark)
+{
+	auto path = addon_file::Path(filename);
+	Metadata info;
+	if (!addon_file::Query(path, info))
+		return false;
+	auto key = Key(path);
+	if (key.empty() || key.size() > MaxPath)
+		return false;
+
+	std::lock_guard<std::mutex> lock(cacheMutex);
+	Entry *entry = Find(key, info);
+	if (!entry)
+		return false;
+	if (mark && !(entry->flags & MD5_CACHE_FLAG_VERIFIED_PK3))
+	{
+		entry->flags |= MD5_CACHE_FLAG_VERIFIED_PK3;
+		cache.dirty = true;
+	}
+	return (entry->flags & MD5_CACHE_FLAG_VERIFIED_PK3) != 0;
 }
 
 int Hash(const char *filename, void *out)
@@ -192,6 +229,16 @@ int Hash(const char *filename, void *out)
 	std::memcpy(out, digest.data(), digest.size());
 	return MD5_FILE_OK;
 }
+}
+
+int M_IsPK3LayoutVerified(const char *filename)
+{
+	return VerifiedLayout(filename, false);
+}
+
+void M_MarkPK3LayoutVerified(const char *filename)
+{
+	VerifiedLayout(filename, true);
 }
 
 void M_SetMD5CachePath(const char *path)
@@ -220,16 +267,9 @@ int M_GetFileMD5(const char *filename, void *out)
 	uint64_t generation = 0;
 	{
 		std::lock_guard<std::mutex> lock(cacheMutex);
-		if (!cache.loaded)
+		if (const Entry *entry = Find(key, before))
 		{
-			if (cache.path.empty())
-				cache.path = DefaultPath();
-			Load();
-		}
-		auto it = cache.entries.find(key);
-		if (it != cache.entries.end() && it->second.info == before)
-		{
-			std::memcpy(out, it->second.digest.data(), MD5_LEN);
+			std::memcpy(out, entry->digest.data(), MD5_LEN);
 			return MD5_FILE_OK;
 		}
 		generation = cache.generation;
@@ -270,6 +310,7 @@ void M_FlushMD5Cache(void)
 		Append(bytes, entry.info.size);
 		Append(bytes, entry.info.modified);
 		Append(bytes, entry.info.nanos);
+		Append(bytes, entry.flags);
 		Append(bytes, entry.digest);
 	}
 	Append(bytes, Checksum(bytes));

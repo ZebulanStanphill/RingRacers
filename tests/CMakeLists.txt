@@ -154,8 +154,11 @@ regression(md5_cache md5-cache STDC_HEADERS)
 target_sources(md5_cache PRIVATE "${RR_SOURCE_DIR}/src/md5.c")
 
 regression(archive_load archive-load STDC_HEADERS HAVE_ZLIB)
-target_sources(archive_load PRIVATE "${RR_SOURCE_DIR}/src/md5.c" "${RR_SOURCE_DIR}/src/md5_cache.cpp")
-target_include_directories(archive_load PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+regression(archive_load_uwp archive-load STDC_HEADERS HAVE_ZLIB _UWP)
+foreach(target archive_load archive_load_uwp)
+    target_sources(${target} PRIVATE "${RR_SOURCE_DIR}/src/md5.c" "${RR_SOURCE_DIR}/src/md5_cache.cpp")
+    target_include_directories(${target} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+endforeach()
 
 configure_file(filesearch.cpp generated/filesearch.cpp COPYONLY)
 regression(filesearch filesearch)

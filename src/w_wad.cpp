@@ -82,6 +82,9 @@
 #include "i_system.h"
 #include "md5.h"
 #include "md5_cache.h" // [ZE]: Shared file digests.
+#ifndef NOMD5
+#include "addon_file.hpp" // [ZE]: Detect metadata changes during layout verification.
+#endif
 #include "lua_script.h"
 #include "g_game.h" // G_SetGameModified
 #include "d_main.h"
@@ -716,6 +719,7 @@ struct archive_directory // [ZE]: Own both zone blocks until Finish succeeds.
 	char *names = nullptr;
 	UINT16 count = 0;
 	bool compressed = false;
+	bool cachedLayout = false; // [ZE]: Only verified add-ons can skip the layout scan.
 	size_t namebytes = 0;
 	std::vector<const char *> unsupported;
 	const char *error = nullptr;
@@ -898,11 +902,8 @@ static void ResGetLumpsWad(FILE *handle, archive_directory &dir, const char *fil
 		else
 			lump_p->compression = CM_NOCOMPRESSION;
 
-		// [ZE]: The short name was copied during verification.
-// [UWP]: A lump in a WAD has no zip local header to find.
-#ifdef _UWP
-		lump_p->uwplocalheader = false;
-#endif
+		// [ZE]: A WAD position always points directly at the lump data.
+		lump_p->lazy_local_header = false;
 
 		if (WADNAMECHECK(lump_p->name)) // [ZE]: Use the retained entry.
 		{
@@ -1141,9 +1142,12 @@ static int ResGetLumpsZip(FILE *handle, archive_directory &dir, lumpchecklist_t 
 		lump_p->position = LONG(zentry->offset); // NOT ACCURATE YET: we still need to read the local entry to find our true position
 		lump_p->disksize = LONG(zentry->compsize);
 		lump_p->size = LONG(zentry->size);
-// [UWP]: Marks whether the lump's data start is found later from its local header, and keeps its CRC for the background check.
+		// [ZE]: Verified add-ons resolve offsets on first use.
+		lump_p->lazy_local_header = dir.cachedLayout;
 #ifdef _UWP
-		lump_p->uwplocalheader = w_uwptrustlayout;
+		// [UWP]: Main files still rely on the background check and retain CRCs.
+		if (w_uwptrustlayout)
+			lump_p->lazy_local_header = true;
 		lump_p->uwpcrc32 = LONG(zentry->CRC32);
 #endif
 
@@ -1203,7 +1207,15 @@ static int ResGetLumpsZip(FILE *handle, archive_directory &dir, lumpchecklist_t 
 	{
 		// [ZE]: Keep the original load error separate from hole failures.
 		lumpinfo_t *lump_p = dir.lumps + i;
-		zlentry_t zlentry;
+		if (dir.cachedLayout)
+		{
+			// [ZE]: Check the fixed header fits without overflowing position.
+			if (lump_p->position > static_cast<unsigned long>(file_size)
+				|| sizeof(zlentry_t) > static_cast<unsigned long>(file_size) - lump_p->position)
+				return dir.Fail("Local headers for lump %s are corrupt\n", lump_p->fullname);
+			continue;
+		}
+		zlentry_t zlentry; // [ZE]: Cold loads retain the full layout check.
 		if (fseek(handle, lump_p->position, SEEK_SET) != 0 || fread(&zlentry, 1, sizeof zlentry, handle) < sizeof zlentry)
 			return dir.Fail("Local headers for lump %s are corrupt\n", lump_p->fullname);
 
@@ -1212,6 +1224,9 @@ static int ResGetLumpsZip(FILE *handle, archive_directory &dir, lumpchecklist_t 
 		data_size += sizeof zlentry + SHORT(zlentry.namelen) + SHORT(zlentry.xtralen) + LONG(zlentry.compsize);
 	}
 
+	// [ZE]: Only the full scan has a byte count to compare.
+	if (dir.cachedLayout)
+		return verified;
 	// [ZE]: The standalone shader directory has never required a hole check.
 	if (checklist && data_size < file_size)
 	{
@@ -1375,6 +1390,15 @@ UINT16 W_InitFile(const char *filename, boolean mainfile, boolean startup, const
 	// [ZE]: Early returns discard the uncommitted directory and its name arena.
 	archive_directory directory;
 	type = ResourceFileDetect(filename);
+#ifndef NOMD5
+	// [ZE]: Keep main files and the standalone shader lookup on their existing paths.
+	// A new digest must never inherit a scan of an earlier revision of the file.
+	const bool addonPK3 = !mainfile && type == RET_PK3;
+	directory.cachedLayout = addonPK3 && M_IsPK3LayoutVerified(filename);
+	addon_file::Metadata before;
+	const bool checkingLayout = addonPK3 && !directory.cachedLayout
+		&& addon_file::Query(addon_file::Path(filename), before);
+#endif
 	important = W_ReadDirectory(filename, handle, startup, type, directory);
 // [UWP]: Ends the layout trust set above.
 #ifdef _UWP
@@ -1407,6 +1431,12 @@ UINT16 W_InitFile(const char *filename, boolean mainfile, boolean startup, const
 	else if (!uwptrusted)
 #endif
 	W_MakeFileMD5(filename, md5sum);
+
+	// [ZE]: Only a successful cold scan of the file we hashed can set the flag.
+	addon_file::Metadata after;
+	if (checkingLayout && !directory.error && addon_file::Query(addon_file::Path(filename), after)
+		&& before == after)
+		M_MarkPK3LayoutVerified(filename);
 
 	if (md5expected)
 	{
@@ -1659,6 +1689,10 @@ INT32 W_InitMultipleFiles(const initmultiplefilesentry_t *entries, INT32 count, 
 			CONS_Printf(M_GetText("Errors occurred while loading %s; not added.\n"), entry->filename);
 		overallrc &= (rc != INT16_MAX) ? 1 : 0;
 	}
+
+	// [ZE]: Save startup add-on scans together, outside the per-file loop.
+	if (addons)
+		M_FlushMD5Cache();
 
 	if (!numwadfiles)
 		I_Error("W_InitMultipleFiles: no files found");
@@ -2417,13 +2451,17 @@ void zerr(int ret)
 }
 #endif
 
-#ifdef _UWP
-// [UWP]: Finds where a lump's data starts from its zip entry's local header, which ResGetLumpsZip doesn't read for main
-// files the background asset check verifies, then seeks offset bytes into the data. Reading past the header instead of
-// seeking keeps the start of the data in the file's buffer, so this costs little more than reading the data.
-static void W_UWPSeekLumpData(UINT16 wad, lumpinfo_t *l, size_t offset)
+// [ZE]: Read a deferred header exactly once. For an offset of zero, reading
+// past its name and extras keeps the data in the stream buffer on slow drives.
+static void W_SeekLumpData(UINT16 wad, lumpinfo_t *l, size_t offset)
 {
 	FILE *handle = wadfiles[wad]->handle;
+	if (!l->lazy_local_header)
+	{
+		fseek(handle, (long)(l->position + offset), SEEK_SET);
+		return;
+	}
+
 	zlentry_t zlentry;
 	char skipped[256];
 	size_t toskip;
@@ -2436,7 +2474,7 @@ static void W_UWPSeekLumpData(UINT16 wad, lumpinfo_t *l, size_t offset)
 	}
 
 	l->position += sizeof zlentry + SHORT(zlentry.namelen) + SHORT(zlentry.xtralen);
-	l->uwplocalheader = false;
+	l->lazy_local_header = false;
 
 	if (offset)
 	{
@@ -2453,7 +2491,6 @@ static void W_UWPSeekLumpData(UINT16 wad, lumpinfo_t *l, size_t offset)
 		toskip -= n;
 	}
 }
-#endif
 
 /** Reads bytes from the head of a lump.
   * Note: If the lump is compressed, the whole thing has to be read anyway.
@@ -2508,13 +2545,8 @@ size_t W_ReadLumpHeaderPwad(UINT16 wad, UINT16 lump, void *dest, size_t size, si
 	// We setup the desired file handle to read the lump data.
 	l = wadfiles[wad]->lumpinfo + lump;
 	handle = wadfiles[wad]->handle;
-// [UWP]: Seeks to the start of the lump's data, which is found from its local header, when the directory didn't read it.
-#ifdef _UWP
-	if (l->uwplocalheader)
-		W_UWPSeekLumpData(wad, l, offset);
-	else
-#endif
-	fseek(handle, (long)(l->position + offset), SEEK_SET);
+	// [ZE]: Every file-backed lump read resolves its local header here.
+	W_SeekLumpData(wad, l, offset);
 
 	// But let's not copy it yet. We support different compression formats on lumps, so we need to take that into account.
 	switch(wadfiles[wad]->lumpinfo[lump].compression)

@@ -195,6 +195,8 @@ VibeRant aims to match Software. The following differences are intentional and c
 
 ## Files and startup
 
+- **Reopening PK3 add-ons** *(untested on Xbox)*. After the game checks a PK3’s layout, it can read each local header on first use during later loads. The game still reads the central directory every time. Like checksum reuse, this assumes changes to a file also change its size or modification time. The first launch rebuilds older checksum caches.
+
 - **Loading WAD and PK3 files** *(untested on Xbox)*. The game reads each directory once when adding a file and keeps all its lump names in one allocation. This saves a second trip through the archive and leaves fewer memory blocks to visit during races.
 
 - **Windows save paths**. On Windows desktop, the save and backup code now uses the same code page as the game's normal file operations. A non-ASCII path that also happened to be valid UTF-8 could point to the wrong folder, making saves appear missing or preventing a config rename. Xbox paths are unchanged.

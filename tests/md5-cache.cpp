@@ -72,6 +72,26 @@ int main()
 	M_FlushMD5Cache();
 	assert(!fs::exists("cache")); // A hit alone does not dirty the cache.
 
+	// A checksum-valid v1 entry has no flags. Reject it and rebuild in v2.
+	Bytes legacy = saved;
+	legacy.resize(legacy.size() - sizeof(uint32_t));
+	const uint32_t oldVersion = 1;
+	std::memcpy(legacy.data() + 4, &oldVersion, sizeof oldVersion);
+	const auto flags = legacy.end() - MD5_LEN - sizeof(uint32_t);
+	legacy.erase(flags, flags + sizeof(uint32_t));
+	Append(legacy, Checksum(legacy));
+	std::ofstream("cache", std::ios::binary).write(reinterpret_cast<char *>(legacy.data()), legacy.size());
+	M_SetMD5CachePath("cache");
+	assert(!M_IsPK3LayoutVerified("addon") && matches("addon", "five", 1));
+	M_FlushMD5Cache();
+	assert(readCache() == saved);
+	M_MarkPK3LayoutVerified("addon");
+	assert(cache.dirty && M_IsPK3LayoutVerified("./addon"));
+	M_FlushMD5Cache();
+	M_SetMD5CachePath("cache");
+	assert(M_IsPK3LayoutVerified("addon") && matches("addon", "five", 0));
+	assert(!cache.dirty && !M_IsPK3LayoutVerified("absent"));
+
 	// Corrupt magic, version, count, and length with a valid checksum,
 	// then corrupt a digest and truncate the data without updating it.
 	for (int i : {0, 4, 8, 12, -1, -2})

@@ -84,6 +84,13 @@ For one group, use a filter such as `ctest --test-dir build/regression -R '^onli
   and mismatched digests. Cases include blacklisted folders, WADNAME,
   ZWAD, unsupported compression, corrupt entries, holes, and oversized
   contents. Altered offsets and hashes must fail the comparison.
+  Both `archive_load` and `archive_load_uwp` reload a persisted layout
+  flag, require zero warm local-header seeks, and read each stored lump
+  twice. They check the exact first and subsequent data offsets, including
+  local extras, and require a new scan after size or timestamp changes.
+  Holding metadata fixed while corrupting signatures and offsets tests
+  the remaining warm checks. The UWP variant stubs the background queue
+  and header cache, and checks main-file deferral and CRC retention.
 
 Use the CTest filter under Running to select the cases below by name.
 
@@ -109,7 +116,7 @@ Use the CTest filter under Running to select the cases below by name.
   routine on hits, misses, size-only and time-only changes, interrupted
   reads, and a change during hashing. It reloads an isolated cache, checks
   oldest-entry eviction, tests failed writes, and rejects malformed headers,
-  corrupt digests, and truncation. Controls plant a stale digest and forge
+  corrupt digests, a checksum-valid version 1 file, and truncation. Controls plant a stale digest and forge
   matching size metadata to show the comparison catches both.
 
 - **MD5 stream reads.** `md5_stream` compares the digest, stream position,

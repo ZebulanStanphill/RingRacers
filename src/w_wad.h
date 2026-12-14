@@ -75,8 +75,8 @@ struct lumpinfo_t
 	char *fullname;         //                   e.g. "Folder/Subfolder/LongEntryName.extension"
 	size_t size;            // real (uncompressed) size
 	compmethod compression; // lump compression method
+	boolean lazy_local_header; // [ZE]: position still points at the ZIP local header until first read.
 #ifdef _UWP
-	boolean uwplocalheader; // [UWP]: position is still that of the zip entry's local header; data position is resolved on first use
 	UINT32 uwpcrc32; // [UWP]: the zip entry's CRC32; set for PK3 lumps only (map preview cache key)
 #endif
 };

@@ -726,6 +726,7 @@ boolean CL_LoadServerFiles(void)
 				fileneeded[i].status, s);
 		}
 	}
+	M_FlushMD5Cache(); // [ZE]: Persist newly verified PK3 layout flags after loading server add-ons.
 	return true;
 }
 
