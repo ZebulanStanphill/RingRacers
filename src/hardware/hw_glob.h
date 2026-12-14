@@ -98,6 +98,9 @@ typedef struct gl_vissprite_s
 	//Hurdler: 25/04/2000: now support colormap in hardware mode
 	UINT8 *colormap;
 	INT32 dispoffset; // copy of info->dispoffset, affects ordering but not drawing
+	// [ZE]: Rebuilt for this view before either sprite pass.
+	boolean hasunderlay;
+	struct gl_vissprite_s *sortparent;
 
 // [ZE]: Carry rolled sprite geometry so the shader can rotate the original texture.
 #ifdef HAVE_VIBERANT
