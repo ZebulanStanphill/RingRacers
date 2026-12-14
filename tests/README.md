@@ -312,10 +312,13 @@ Use the CTest filter under Running to select the cases below by name.
   once when a sector edge slopes, the midtexture is solid, or a vertex delta wraps to `INT32_MIN` (preserving upstream's `FixedHypot` fault point) and never for a one-sided line, a non-`INT32_MIN` polyobject line, a line with no
   object, or a flat line with flat FOFs. About 560,000 scenes: none different, with the scenes counted by kind (flat, flat
   with FOFs, sector slopes, midtexture, both, FOF slopes read and not read, polyobject, one-sided, no object, and `INT32_MIN` delta) checked to
-  be large enough. Eighteen generated negative controls (each of the four sector and FOF slope readers and the
+  be large enough. Eight extra scenes wrap both axes, reverse the endpoints, and cover the one-sided
+  return. For a two-sided line with either delta at `INT32_MIN`, the closest-point stand-in must run before any
+  other logged call. Nineteen generated negative controls (each of the four sector and FOF slope readers and the
   midtexture not finding the point, each of the four flat heights read from the wrong field, a point found for a flat
   ceiling or a flat FOF top, the point not remembered, the point found at swapped coordinates, the point found for every
-  two-sided line as upstream did, each half of the `INT32_MIN` vertex-delta guard dropped, and the back sector's ceiling or floor read from the front) must each be caught.
+  two-sided line as upstream did, a delayed call on a sloped line, either half of the `INT32_MIN` vertex-delta guard
+  dropped, and the back sector's ceiling or floor read from the front) must each be caught.
 - **Draw distance bounds:** `thing_dist_bounds` compiles the production `R_ThingWithinDist` (extracted from
   `r_things.cpp`) next to a frozen copy of upstream's, which computes the distance with `R_PointToDist` first
   (`fixtures/thing-dist-baseline.c`). `R_PointToDist` and `R_PointToDist2` are the real ones from `r_main.cpp`, and
