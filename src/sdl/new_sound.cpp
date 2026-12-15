@@ -19,6 +19,10 @@
 #include <SDL.h>
 #include <tracy/tracy/Tracy.hpp>
 
+#ifdef _UWP
+// [UWP]: Apply the GameMedia sound level to the music branch.
+#include "../audio/background_music_fade.hpp"
+#endif
 #include "../audio/chunk_load.hpp"
 #include "../audio/gain.hpp"
 #include "../audio/mixer.hpp"
@@ -209,6 +213,38 @@ static SDL_AudioDeviceID g_input_device_id;
 #ifdef _UWP
 namespace
 {
+
+// [UWP]: Only the main thread logs changes. The audio thread follows the monitor independently.
+using srb2::audio::BackgroundMusicFade;
+using srb2::audio::BackgroundMusicLevel;
+shared_ptr<BackgroundMusicFade> background_music_fade;
+int g_last_logged_bgm_level = UWP_BGM_FULL;
+
+BackgroundMusicLevel to_bgm_level(int level)
+{
+	switch (level)
+	{
+	case UWP_BGM_MUTED:
+		return BackgroundMusicLevel::kMuted;
+	case UWP_BGM_LOW:
+		return BackgroundMusicLevel::kLow;
+	default:
+		return BackgroundMusicLevel::kFull;
+	}
+}
+
+const char* bgm_level_name(int level)
+{
+	switch (level)
+	{
+	case UWP_BGM_MUTED:
+		return "Muted";
+	case UWP_BGM_LOW:
+		return "Low";
+	default:
+		return "Full";
+	}
+}
 
 // [UWP]: The raw bytes of every lump of sounds.pk3, read once at startup. sounds.pk3 stays on the USB drive (the
 // internal storage is small and shared), where a first play of a sound in a race would stall on a read of ~18 MB/s.
@@ -409,6 +445,11 @@ void audio_callback(void* userdata, Uint8* buffer, int len)
 		if (!master_gain)
 			return;
 
+#ifdef _UWP
+		// [UWP]: Follow changes even while the main thread is busy loading.
+		if (background_music_fade)
+			background_music_fade->set_level(to_bgm_level(I_UWPGetBackgroundMusicLevel()));
+#endif
 		master_gain->generate(tcb::span {float_buffer, float_len});
 
 		for (size_t i = 0; i < float_len; i++)
@@ -454,6 +495,18 @@ void initialize_sound()
 		return;
 	}
 
+#ifdef _UWP
+	// [UWP]: Subscribe before playback starts, outside the SDL audio lock.
+	int initial_level;
+	const int result = I_UWPStartBackgroundMusicMonitor(&initial_level);
+	if (result == 0)
+		I_OutputMsg("UWP: background music monitor: monitoring GameMedia (initial sound level: %s)\n",
+			bgm_level_name(initial_level));
+	else
+		I_OutputMsg("UWP: background music monitor: unavailable (0x%08X); game music will stay at full volume\n",
+			static_cast<unsigned>(result));
+#endif
+
 	SDL_PauseAudioDevice(g_device_id, SDL_FALSE);
 
 	{
@@ -476,7 +529,16 @@ void initialize_sound()
 		gain_music_channel->bind(mixer_music);
 		gain_voice_channel->bind(mixer_voice);
 		master->add_source(gain_sound_effects);
+#ifdef _UWP
+		// [UWP]: Start at the reported level so music already muted at launch never plays aloud.
+		background_music_fade = make_shared<BackgroundMusicFade>();
+		background_music_fade->bind(gain_music_channel);
+		background_music_fade->reset_level(to_bgm_level(initial_level));
+		g_last_logged_bgm_level = initial_level;
+		master->add_source(background_music_fade);
+#else
 		master->add_source(gain_music_channel);
+#endif // [UWP]: Voice and sound effects bypass the music fade.
 		master->add_source(gain_voice_channel);
 		mixer_music->add_source(gain_music_player);
 		sound_effect_channels.clear();
@@ -519,6 +581,13 @@ void I_ShutdownSound(void)
 		g_input_device_id = 0;
 	}
 
+#ifdef _UWP
+	// [UWP]: The audio callback has stopped, so it can no longer read the monitor or the filter.
+	I_UWPStopBackgroundMusicMonitor();
+	background_music_fade = nullptr;
+	g_last_logged_bgm_level = UWP_BGM_FULL;
+#endif
+
 	master_gain = nullptr;
 	master = nullptr;
 	mixer_sound_effects = nullptr;
@@ -540,6 +609,17 @@ void I_ShutdownSound(void)
 
 void I_UpdateSound(void)
 {
+#ifdef _UWP
+	// [UWP]: Keep logging off the audio and WinRT callback threads.
+	const int level = I_UWPGetBackgroundMusicLevel();
+	if (level != g_last_logged_bgm_level)
+	{
+		I_OutputMsg("UWP: background music monitor: sound level changed from %s to %s\n",
+			bgm_level_name(g_last_logged_bgm_level), bgm_level_name(level));
+		g_last_logged_bgm_level = level;
+	}
+#endif
+
 	// The SDL audio lock is re-entrant, so it is safe to lock twice
 	// for the "fade to stop music" callback later.
 	SdlAudioLockHandle _;

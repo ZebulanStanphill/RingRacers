@@ -147,6 +147,14 @@ function(regression name source)
         ENVIRONMENT "UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1")
 endfunction()
 
+configure_file(background_music_fade.cpp generated/background_music_fade.cpp COPYONLY)
+regression(background_music_fade background_music_fade)
+target_sources(background_music_fade PRIVATE
+    "${RR_SOURCE_DIR}/src/audio/background_music_fade.cpp"
+    "${RR_SOURCE_DIR}/src/audio/filter.cpp"
+    "${RR_SOURCE_DIR}/src/audio/gain.cpp"
+    "${RR_SOURCE_DIR}/src/audio/mixer.cpp")
+
 # Compile the production MD5 implementation as C, including its private block routine.
 configure_file(md5-stream.cpp generated/md5-stream.cpp COPYONLY)
 regression(md5_stream md5-stream STDC_HEADERS)

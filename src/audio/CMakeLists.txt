@@ -31,3 +31,8 @@ target_sources(SRB2SDL2 PRIVATE
 	xmp.cpp
 	xmp.hpp
 )
+
+# [UWP]: Fade only the music channel when another app plays music.
+if(SRB2_CONFIG_UWP)
+	target_sources(SRB2SDL2 PRIVATE background_music_fade.cpp background_music_fade.hpp)
+endif()

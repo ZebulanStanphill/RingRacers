@@ -18,6 +18,10 @@
 #include "doomdef.h"
 #include "sounds.h"
 #include "command.h"
+#ifdef _UWP
+// [UWP]: Share the GameMedia sound levels and monitor API with the launcher.
+#include "uwp_background_music.h"
+#endif
 
 #ifdef __cplusplus
 extern "C" {

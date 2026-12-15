@@ -77,6 +77,14 @@ For one group, use a filter such as `ctest --test-dir build/regression -R '^onli
 
 Use the CTest filter under Running to select the cases below by name.
 
+- **Background music.** `background_music_fade` checks stereo passthrough,
+  a silent start, the exact fade lengths at 44.1 kHz, quarter volume, changes
+  of direction, zero rates and durations, and unknown levels. An abrupt mute
+  must fail the per-sample smoothness check. The production mixer keeps sound
+  effects at full volume and advances the music source while muted. Changing
+  the music volume still scales the result independently. Xbox testing must
+  cover GameMedia notifications, startup with music playing, and shutdown.
+
 - **Zone tag ranges.** `zone_tags`, `zone_tags_paranoia`, and
   `zone_tags_zdebug` use the engine's allocation, iteration, freeing, and
   heap checks. They count automatic checks, exercise inclusive and reversed
