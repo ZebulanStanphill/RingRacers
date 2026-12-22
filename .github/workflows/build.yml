@@ -5,6 +5,7 @@ on:
 permissions:
   actions: read
   contents: read
+# Restore the same payload after the headless test package.
 jobs:
   package:
     runs-on: windows-2022
