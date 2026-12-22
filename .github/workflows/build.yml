@@ -1,7 +1,7 @@
-name: Audio Probe
+name: Game Audio Test
 on:
   push:
-    branches: [xbox-audio-probe-player]
+    branches: [xbox-game-audio-test]
 permissions:
   contents: read
 jobs:
@@ -20,19 +20,19 @@ jobs:
           Copy-Item *.png package
           (Get-Content AppxManifest.xml -Raw).Replace('1.0.0.0', "1.0.0.$env:GITHUB_RUN_NUMBER") | Set-Content package/AppxManifest.xml
           $env:LIB = "$env:VCToolsInstallDir\lib\x64\store;$env:LIB"
-          cl.exe /nologo /std:c++17 /utf-8 /EHsc /bigobj /O2 /MD /DWINAPI_FAMILY=WINAPI_FAMILY_APP /DUNICODE /D_UNICODE main.cpp /Fe:package/AudioProbe.exe /link /appcontainer /subsystem:windows windowsapp.lib
+          cl.exe /nologo /std:c++20 /utf-8 /EHsc /bigobj /O2 /MD /DWINAPI_FAMILY=WINAPI_FAMILY_APP /DUNICODE /D_UNICODE main.cpp xaudio_probe.cpp /Fe:package/GameAudioTest.exe /link /appcontainer /subsystem:windows windowsapp.lib xaudio2.lib
           if ($LASTEXITCODE) {exit $LASTEXITCODE}
-          $imports = dumpbin /dependents package/AudioProbe.exe
+          $imports = dumpbin /dependents package/GameAudioTest.exe
           $imports
           if (!($imports -match "VCRUNTIME140_APP.dll")) {throw "Missing UWP runtime"}
           python loop.py package/loop.wav
           if ($LASTEXITCODE) {exit $LASTEXITCODE}
-          makeappx pack /d package /p AudioProbe.msix
+          makeappx pack /d package /p GameAudioTest.msix
           if ($LASTEXITCODE) {exit $LASTEXITCODE}
           $cert = New-SelfSignedCertificate -Type Custom -Subject "CN=ZebulanStanphill" -KeyUsage DigitalSignature -CertStoreLocation "Cert:\CurrentUser\My" -TextExtension @("2.5.29.37={text}1.3.6.1.5.5.7.3.3", "2.5.29.19={text}")
-          signtool sign /fd SHA256 /sha1 $cert.Thumbprint AudioProbe.msix
+          signtool sign /fd SHA256 /sha1 $cert.Thumbprint GameAudioTest.msix
           if ($LASTEXITCODE) {exit $LASTEXITCODE}
       - uses: actions/upload-artifact@v7
         with:
-          name: audio-probe
-          path: audio-probe/AudioProbe.msix
+          name: game-audio-test
+          path: audio-probe/GameAudioTest.msix

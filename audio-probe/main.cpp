@@ -14,6 +14,10 @@
 #include <winrt/Windows.UI.h>
 #include <winrt/Windows.UI.Core.h>
 #include <winrt/Windows.Media.MediaProperties.h>
+#include <winrt/Windows.Media.Audio.h>
+#include <winrt/Windows.System.h>
+#include <cmath>
+#include "uwp_xaudio_probe.h"
 #include <chrono>
 #include <cstdio>
 #include <mutex>
@@ -25,7 +29,18 @@ using namespace Windows::UI::Xaml::Controls;
 using namespace Windows::Media::Playback;
 using namespace std::chrono_literals;
 
+using namespace Windows::Media::Audio;
+using namespace Windows::Media::Render;
 namespace {
+void chime(void*, unsigned char* data, int bytes) {
+    static unsigned n = 0;
+    float* f = reinterpret_cast<float*>(data);
+    for (int i=0; i<bytes/8; ++i, ++n) {
+        double t = (n % 88200) / 44100.;
+        double a = std::sin(3.14159265 * 4 * t);
+        f[i*2] = f[i*2+1] = t < .5 && n < 529200 ? float(.055 * a*a*std::sin(6.2831853 * (t < .25 ? 880 : 1320) * t)) : 0;
+    }
+}
 std::mutex guard;
 std::wstring path;
 
@@ -55,6 +70,55 @@ struct App : ApplicationT<App> {
     DispatcherTimer timer{nullptr};
     TextBlock line{nullptr};
 
+    AudioGraph graph{nullptr};
+    AudioDeviceOutputNode output{nullptr};
+    AudioFileInputNode input{nullptr};
+    AudioStateMonitor monitor{nullptr};
+    std::string mode;
+    int ticks = 0;
+    bool xa = false;
+
+    fire_and_forget begin() {
+        auto lifetime = get_strong();
+        try {
+            bool music = mode.ends_with("music");
+            auto category = music ? AudioRenderCategory::GameMedia : AudioRenderCategory::GameEffects;
+            Windows::Foundation::Uri uri(L"ms-appx:///loop.wav");
+            record("begin " + mode);
+            if (mode == "silent") return;
+            if (mode.starts_with("graph")) {
+                auto file = co_await Windows::Storage::StorageFile::GetFileFromApplicationUriAsync(uri);
+                auto result = co_await AudioGraph::CreateAsync(AudioGraphSettings(category));
+                record("graph " + std::to_string((int)result.Status()));
+                graph = result.Graph();
+                if (!graph) return;
+                auto sink = co_await graph.CreateDeviceOutputNodeAsync();
+                record("output " + std::to_string((int)sink.Status()));
+                output = sink.DeviceOutputNode();
+                if (!output) return;
+                auto src = co_await graph.CreateFileInputNodeAsync(file);
+                record("input " + std::to_string((int)src.Status()));
+                input = src.FileInputNode();
+                if (!input) return;
+                input.AddOutgoingConnection(output);
+                graph.Start();
+            } else if (mode.starts_with("player")) {
+                player = MediaPlayer();
+                if (!mode.starts_with("player-auto")) player.CommandManager().IsEnabled(false);
+                player.AudioCategory(music ? MediaPlayerAudioCategory::GameMedia : MediaPlayerAudioCategory::GameEffects);
+                player.MediaFailed([](auto&&, MediaPlayerFailedEventArgs const& e){ record("failed " + to_string(e.ErrorMessage())); });
+                player.Source(Windows::Media::Core::MediaSource::CreateFromUri(uri));
+                player.Play();
+            } else if (mode.starts_with("xa")) {
+                auto hr = I_XAOpen(chime, music, false);
+                record("XAudio2 open " + std::to_string(hr));
+                xa = hr >= 0;
+            }
+            record("started");
+        } catch (hresult_error const& e) {
+            record("error " + std::to_string(e.code().value) + " " + to_string(e.message()));
+        }
+    }
     App() {
         record("App constructed");
         EnteredBackground([](auto&&, auto&&){ record("background"); });
@@ -65,7 +129,7 @@ struct App : ApplicationT<App> {
 
     void OnLaunched(Windows::ApplicationModel::Activation::LaunchActivatedEventArgs const&) {
         auto window = Window::Current();
-        if (player) { window.Activate(); return; }
+        if (timer) { window.Activate(); return; }
         path = Windows::Storage::ApplicationData::Current().LocalFolder().Path().c_str();
         path += L"\\probe.log";
         record("launch");
@@ -81,49 +145,48 @@ struct App : ApplicationT<App> {
             panel.Children().Append(t);
             return t;
         };
-        label(L"Audio Probe", 42);
-        line = label(L"Opening track…", 30);
-        label(L"Open Ring Racers while the music plays.", 22);
-        label(L"Use the Xbox Guide to pause or resume the loop.", 22);
+        mode = "silent";
+        auto file = std::wstring(Windows::Storage::ApplicationData::Current().LocalFolder().Path()) + L"\\mode.txt";
+        FILE* stream = nullptr;
+        if (!_wfopen_s(&stream, file.c_str(), L"rb") && stream) {
+            char buf[64]{};
+            if (fgets(buf, sizeof(buf), stream)) mode = std::string(buf).substr(0, strcspn(buf, "\r\n"));
+            fclose(stream);
+        }
+        record("mode " + mode + " budget " + std::to_string(Windows::System::MemoryManager::AppMemoryUsageLimit()));
+        label(L"Game Audio Test", 42);
+        label(to_hstring(mode).c_str(), 28);
+        line = label(L"Listening for background music", 24);
+        label(L"Five seconds of silence before the test starts", 20);
         Grid screen;
-        screen.Background(Media::SolidColorBrush(Windows::UI::Color{255,16,42,56}));
+        screen.Background(Media::SolidColorBrush(Windows::UI::Color{255,44,25,65}));
         screen.Children().Append(panel);
         window.Content(screen);
         window.Activate();
         try {
-            player = MediaPlayer();
-            player.AudioCategory(Windows::Media::Playback::MediaPlayerAudioCategory::Media);
-            player.IsLoopingEnabled(true);
-            player.MediaFailed([this,dispatcher = line.Dispatcher()](auto&&, MediaPlayerFailedEventArgs const& e) {
-                auto msg = L"Playback failed  " + std::wstring(e.ErrorMessage());
-                record(to_string(hstring(msg)));
-                dispatcher.RunAsync(Windows::UI::Core::CoreDispatcherPriority::Normal,
-                    [this,msg]{ line.Text(msg); timer.Stop(); });
-            });
-            player.PlaybackSession().PlaybackStateChanged([](auto const& session, auto&&) {
-                record("state " + status(session));
-            });
-            timer = DispatcherTimer();
-            timer.Interval(1s);
-            timer.Tick([this](auto&&, auto&&) {
-                auto s = status(player.PlaybackSession());
-                record("tick " + s);
-                line.Text(to_hstring(s));
-            });
-            timer.Start();
-            auto source = Windows::Media::Core::MediaSource::CreateFromUri(Windows::Foundation::Uri(L"ms-appx:///loop.wav"));
-            MediaPlaybackItem item(source);
-            auto props = item.GetDisplayProperties();
-            props.Type(Windows::Media::MediaPlaybackType::Music);
-            props.MusicProperties().Title(L"Audio Probe");
-            item.ApplyDisplayProperties(props);
-            player.Source(item);
-            player.Play();
-        } catch (hresult_error const& e) {
-            if (timer) timer.Stop();
-            record("error " + std::to_string(e.code().value) + " " + to_string(e.message()));
-            line.Text(e.message());
-        }
+            monitor = AudioStateMonitor::CreateForRenderMonitoringWithCategory(AudioRenderCategory::GameMedia);
+        } catch (...) { record("monitor unavailable"); }
+        timer = DispatcherTimer();
+        timer.Interval(1s);
+        timer.Tick([this](auto&&, auto&&) {
+            ++ticks;
+            if (ticks == 5) begin();
+            std::string s = std::to_string(ticks) + " s";
+            if (monitor) s += "  level " + std::to_string((int)monitor.SoundLevel());
+            if (player) s += "  " + status(player.PlaybackSession());
+            if (input) s += "  position " + std::to_string(input.Position().count()/10000);
+            if (xa) s += "  frames " + std::to_string(I_XAPlayed()) + " error " + std::to_string(I_XAError());
+            record(s);
+            line.Text(to_hstring(s));
+            if (ticks >= 20) {
+                if (xa) I_XAClose();
+                if (graph) graph.Stop();
+                if (player) player.Pause();
+                timer.Stop();
+                record("done");
+            }
+        });
+        timer.Start();
     }
 };
 }

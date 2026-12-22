@@ -377,3 +377,4 @@ VibeRant aims to match Software. The following differences are intentional and c
 - **App-incompatible crash handlers.** DbgHelp minidumps, cpptrace, and `exchndl` are disabled for UWP; [Diagnostics](#diagnostics) describes their replacement.
 
 - **Audio Probe diagnostic branch only**. A separate Xbox app plays an original music loop and logs playback position and lifecycle changes.
+- **Game Audio Test branch only**. Compare foreground audio APIs in a separate UWP app with a silent control.

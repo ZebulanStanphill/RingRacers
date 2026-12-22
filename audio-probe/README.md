@@ -1,5 +1,3 @@
-# Audio Probe
+# Game Audio Test
 
-A separate UWP test app for Xbox Dev Mode. This diagnostic branch builds only the player in the Build workflow. Keep it separate from the engine.
-
-Install as an App with the x64 Microsoft.VCLibs.140.00 dependency. Start the player, check that its 32-second loop advances, and launch Ring Racers as a Game. Use the Guide to pause and resume the track. Read LocalState/probe.log via Device Portal. Each line starts with Unix milliseconds. Check the playback position across transitions, accounting for looping. A gap in timer events alone cannot establish that playback stopped. Quit the player after testing to stop the log.
+Standalone Xbox foreground control with no extra capabilities. Install separately from Audio Probe. Set LocalState/mode.txt to silent, graph-effects, graph-music, player-effects, player-music, player-auto-music, xa-music, or xa-effects. Start Audio Probe, launch this app, then compare both LocalState/probe.log files using Unix milliseconds. Each fresh launch waits five seconds before opening audio and stops measuring at 20 seconds. The player modes disable command management except for player-auto-music. The level is the WinRT SoundLevel value. Positions are milliseconds. XAudio2 reports consumed stereo frames.
