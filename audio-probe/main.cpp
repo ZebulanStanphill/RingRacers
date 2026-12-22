@@ -56,6 +56,7 @@ struct App : ApplicationT<App> {
     TextBlock line{nullptr};
 
     App() {
+        record("App constructed");
         EnteredBackground([](auto&&, auto&&){ record("background"); });
         LeavingBackground([](auto&&, auto&&){ record("foreground"); });
         Suspending([](auto&&, auto&&){ record("suspending"); });
@@ -128,7 +129,22 @@ struct App : ApplicationT<App> {
 }
 
 int __stdcall wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
-    init_apartment(apartment_type::single_threaded);
-    Application::Start([](auto&&){ make<App>(); });
+    init_apartment(apartment_type::multi_threaded);
+    path = Windows::Storage::ApplicationData::Current().LocalFolder().Path().c_str();
+    path += L"\\probe.log";
+    record("main");
+    try {
+        Application::Start([](auto&&){
+            record("start");
+            try {
+                static auto app = make<App>();
+            } catch (hresult_error const& e) {
+                record("construct error " + std::to_string(e.code().value) + " " + to_string(e.message()));
+                throw;
+            }
+        });
+    } catch (hresult_error const& e) {
+        record("startup error " + std::to_string(e.code().value) + " " + to_string(e.message()));
+    }
     return 0;
 }
