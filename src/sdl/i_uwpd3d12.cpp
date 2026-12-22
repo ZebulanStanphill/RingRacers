@@ -10,6 +10,11 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <string>
+#include "../uwp_xaudio_probe.h"
+#include "../uwp_background_music.h"
+#include "../i_uwpdata.h"
 
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
@@ -98,6 +103,55 @@ bool HasD3D12Hardware()
 }
 
 } // namespace
+// Exercise the output paths even when App mode prevents graphics startup.
+// Silence is what the mixer emits during the staged pre-mixer checks.
+static void ProbeSilentMix(void*, unsigned char* data, int bytes)
+{
+	std::memset(data, 0, bytes);
+}
+
+static void ProbeBeforeWarning()
+{
+	const char* local = I_UWPLocalFolder();
+	if (!local || !*local)
+		return;
+	const auto path = std::string(local) + PATHSEP + "ze-audio-probe.txt";
+	auto* file = std::fopen(path.c_str(), "rb");
+	if (!file)
+		return;
+	const int mode = std::fgetc(file);
+	std::fclose(file);
+	if (std::remove(path.c_str()) != 0 || (mode != 'M' && mode != 'S'))
+		return;
+	const bool split = mode == 'S';
+	int level = 0;
+	const int monitor = I_UWPStartBackgroundMusicMonitor(&level);
+	I_OutputMsg("UWP audio test: no graphics, monitor 0x%08X level %d mode %c\n", (unsigned)monitor, level, mode);
+	auto wait = [] {
+		for (int i = 0; i < 60; ++i)
+		{
+			SDL_PumpEvents();
+			SDL_Delay(100);
+		}
+	};
+	wait();
+	int hr = I_XAOpen(ProbeSilentMix, true, split);
+	I_OutputMsg("UWP: XAudio2 GameMedia open 0x%08X\n", (unsigned)hr);
+	wait();
+	if (split && hr >= 0)
+	{
+		I_OutputMsg("UWP: XAudio2 music before effects %llu\n", I_XAPlayed(true));
+		hr = I_XAOpen(ProbeSilentMix, false, false);
+		I_OutputMsg("UWP: XAudio2 GameEffects open 0x%08X\n", (unsigned)hr);
+		wait();
+	}
+	I_OutputMsg("UWP: XAudio2 samples played: %llu, music %llu, level %d, errors 0x%08X 0x%08X\n",
+		I_XAPlayed(), I_XAPlayed(true), I_UWPGetBackgroundMusicLevel(),
+		(unsigned)I_XAError(), (unsigned)I_XAError(true));
+	I_XAClose();
+	I_UWPStopBackgroundMusicMonitor();
+}
+
 
 void I_UWPRequireGameMode(void)
 {
@@ -111,6 +165,7 @@ void I_UWPRequireGameMode(void)
 	if (HasD3D12Hardware())
 		return;
 
+	ProbeBeforeWarning();
 	SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,
 		"Dr. Robotnik's Ring Racers " VERSIONSTRING,
 		"The game is running as an app, which gets fewer CPU cores and less of the GPU.\n"

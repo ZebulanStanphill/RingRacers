@@ -46,7 +46,6 @@
   <Capabilities>
     <rescap:Capability Name="runFullTrust"/>
     <rescap:Capability Name="broadFileSystemAccess" />
-    <rescap:Capability Name="expandedResources" />
     <Capability Name="internetClient" />
     <uap:Capability Name="removableStorage"/>
     <Capability Name="codeGeneration"/>
