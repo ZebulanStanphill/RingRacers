@@ -85,21 +85,21 @@ struct App : ApplicationT<App> {
             auto category = music ? AudioRenderCategory::GameMedia : AudioRenderCategory::GameEffects;
             Windows::Foundation::Uri uri(L"ms-appx:///loop.wav");
             record("begin " + mode);
-            if (mode == "silent") return;
+            if (mode == "silent") co_return;
             if (mode.starts_with("graph")) {
                 auto file = co_await Windows::Storage::StorageFile::GetFileFromApplicationUriAsync(uri);
                 auto result = co_await AudioGraph::CreateAsync(AudioGraphSettings(category));
                 record("graph " + std::to_string((int)result.Status()));
                 graph = result.Graph();
-                if (!graph) return;
+                if (!graph) co_return;
                 auto sink = co_await graph.CreateDeviceOutputNodeAsync();
                 record("output " + std::to_string((int)sink.Status()));
                 output = sink.DeviceOutputNode();
-                if (!output) return;
+                if (!output) co_return;
                 auto src = co_await graph.CreateFileInputNodeAsync(file);
                 record("input " + std::to_string((int)src.Status()));
                 input = src.FileInputNode();
-                if (!input) return;
+                if (!input) co_return;
                 input.AddOutgoingConnection(output);
                 graph.Start();
             } else if (mode.starts_with("player")) {
@@ -164,7 +164,7 @@ struct App : ApplicationT<App> {
         window.Content(screen);
         window.Activate();
         try {
-            monitor = AudioStateMonitor::CreateForRenderMonitoringWithCategory(AudioRenderCategory::GameMedia);
+            monitor = AudioStateMonitor::CreateForRenderMonitoring(AudioRenderCategory::GameMedia);
         } catch (...) { record("monitor unavailable"); }
         timer = DispatcherTimer();
         timer.Interval(1s);
