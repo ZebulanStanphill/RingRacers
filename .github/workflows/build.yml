@@ -1,152 +1,43 @@
 name: Build
-
 on:
   push:
-  pull_request:
-  workflow_dispatch:
-    inputs:
-      pgo_generate:
-        description: Build an instrumented package to collect PGO training data
-        type: boolean
-        default: false
-
+    branches: [xbox-audio-no-expanded]
+permissions:
+  actions: read
+  contents: read
 jobs:
-  build:
+  package:
     runs-on: windows-2022
-    timeout-minutes: 180
-
-    env:
-      VCPKG_ROOT: ${{ github.workspace }}\vcpkg
-      VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}\vcpkg-cache
-
     steps:
-      # The engine's tests run in tests.yml
-      - uses: actions/checkout@v7
-
-      # A build is a release of the fork only if a tag named after its version (2.4_z1) points at this commit; the
-      # checkout above doesn't fetch tags, and without one the title screen says -dev. An annotated tag's commit is on
-      # its peeled line (^{}).
-      - name: Fetch this commit's tags
-        shell: pwsh
-        run: |
-          $sha = git rev-parse HEAD
-          $remote = git ls-remote --tags origin
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          foreach ($line in $remote) {
-            if ($line -match "^$sha\s+refs/tags/(.+?)(\^\{\})?$") {
-              git tag -f $Matches[1] $sha
-              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-              Write-Host "This commit is tagged $($Matches[1])"
-            }
-          }
-
-      # Full clone: Ring Racers' vcpkg.json pins a builtin-baseline commit
-      - name: Set up vcpkg
-        shell: pwsh
-        run: |
-          git clone https://github.com/microsoft/vcpkg.git $env:VCPKG_ROOT
-          & "$env:VCPKG_ROOT\bootstrap-vcpkg.bat" -disableMetrics
-          New-Item -ItemType Directory -Force $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
-
-      - name: Cache vcpkg binaries
-        uses: actions/cache@v6
+      - uses: actions/download-artifact@v6
         with:
-          path: vcpkg-cache
-          key: vcpkg-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'uwp/build.ps1') }}
-          restore-keys: vcpkg-
-
-      - name: Set up x64 MSVC environment
-        shell: pwsh
+          github-token: ${{ github.token }}
+          run-id: 50966202579
+          name: ring-racers-ze-uwp
+          path: original
+      - shell: pwsh
         run: |
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-          if ($LASTEXITCODE -ne 0 -or !$vs) { throw "Visual Studio C++ tools were not found" }
-          $before = [Environment]::GetEnvironmentVariables('Process')
-          & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
-          Get-Command cl.exe, fxc.exe, msbuild.exe -ErrorAction Stop | Select-Object Name, Source
-          # Each step starts a new shell; preserve the developer environment.
-          foreach ($entry in [Environment]::GetEnvironmentVariables('Process').GetEnumerator()) {
-            if ($before[$entry.Key] -cne $entry.Value) {
-              "$($entry.Key)=$($entry.Value)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-            }
-          }
-
-      - name: Build
-        shell: pwsh
-        env:
-          RR_PGO: ${{ inputs.pgo_generate && 'generate' || 'auto' }}
-        run: ./uwp/build.ps1
-
-      # CHANGES.md, "Overflowing math matches the PC game": every file of the game compiles with -fwrapv, which
-      # clang-cl takes as /clang:-fwrapv. This reads what CMake configured, since a harness that compiles with the flag
-      # itself can't notice it disappear from the game's build; tests.yml runs the same script's self-test.
-      - name: Check that the game is compiled with -fwrapv
-        shell: pwsh
-        run: |
-          python tests/check-wrapv.py compile-commands build/ninja-x64_windows_uwp_vcpkg-release/compile_commands.json
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      # Sign with a throwaway certificate matching the manifest's Publisher. An Xbox in Developer Mode installs the
-      # package without it; a Windows PC needs the .cer from the artifact trusted first.
-      - name: Package
-        shell: pwsh
-        run: |
-          $cert = New-SelfSignedCertificate -Type Custom -Subject "CN=ZebulanStanphill" `
-            -KeyUsage DigitalSignature -FriendlyName "Ring Racers ZE CI" `
-            -CertStoreLocation "Cert:\CurrentUser\My" `
-            -TextExtension @("2.5.29.37={text}1.3.6.1.5.5.7.3.3", "2.5.29.19={text}")
-          $password = ConvertTo-SecureString -String "ci" -Force -AsPlainText
-          Export-PfxCertificate -Cert $cert -FilePath uwp\build\ci.pfx -Password $password | Out-Null
-          New-Item -ItemType Directory -Force out | Out-Null
-          Export-Certificate -Cert $cert -FilePath out\ring-racers-ze.cer | Out-Null
-
-          msbuild uwp\build\ring-racers-ze.vcxproj /p:Configuration=Release /p:Platform=x64 `
-            /p:GenerateAppxPackageOnBuild=true /p:UapAppxPackageBuildMode=SideloadOnly /p:AppxBundle=Never `
-            /p:AppxPackageSigningEnabled=true /p:PackageCertificateKeyFile="$PWD\uwp\build\ci.pfx" /p:PackageCertificatePassword=ci `
-            /p:AppxPackageDir="$PWD\uwp\build\AppPackages\"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-          Get-ChildItem uwp\build\AppPackages -Recurse -Include *.msix, *.appx | Copy-Item -Destination out
-
-          $package = @(Get-ChildItem out -Filter 'ring-racers-ze*.msix')
-          if ($package.Count -ne 1) { throw "Expected one Ring Racers MSIX" }
-          $archive = [System.IO.Compression.ZipFile]::OpenRead($package[0].FullName)
-          try {
-            foreach ($notice in @('Licenses/glslang.txt', 'Licenses/SPIRV-Cross.txt')) {
-              $entry = $archive.GetEntry($notice)
-              if ($null -eq $entry -or $entry.Length -lt 1000) { throw "Package is missing $notice" }
-            }
-            if ($null -eq $archive.GetEntry('AppxSignature.p7x')) { throw "Package is unsigned" }
-
-            # The package's version is Ring Racers' version padded to three parts, then this run's number
-            $first = Get-Content src\version.h -TotalCount 1
-            if ($first -notmatch '^#define SRB2VERSION "(\d+(?:\.\d+){0,2})"') { throw "Cannot read SRB2VERSION from src\version.h" }
-            $parts = @($Matches[1] -split '\.')
-            while ($parts.Count -lt 3) { $parts += '0' }
-            $expected = ($parts + $env:GITHUB_RUN_NUMBER) -join '.'
-            $entry = $archive.GetEntry('AppxManifest.xml')
-            if ($null -eq $entry) { throw "Package has no AppxManifest.xml" }
-            $reader = New-Object System.IO.StreamReader($entry.Open())
-            try { $manifest = [xml]$reader.ReadToEnd() } finally { $reader.Dispose() }
-            $version = $manifest.Package.Identity.Version
-            if ($version -ne $expected) { throw "Package version is $version, expected $expected" }
-          } finally { $archive.Dispose() }
-
-
+          $sdk = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\10.*\x64\makeappx.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          $env:PATH = "$($sdk.DirectoryName);$env:PATH"
+          makeappx unpack /p original/ring-racers-ze_2.4.0.460_x64.msix /d package
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $version = "2.4.0.$env:GITHUB_RUN_NUMBER"
+          $text = Get-Content package/AppxManifest.xml -Raw
+          $text = $text.Replace('Version="2.4.0.460"', "Version=""$version""")
+          $text = $text.Replace('<rescap:Capability Name="expandedResources" />', '')
+          if ($text.Contains('expandedResources') -or !$text.Contains($version)) { throw "Unexpected manifest" }
+          Set-Content package/AppxManifest.xml $text -Encoding utf8
+          Remove-Item package/AppxSignature.p7x,package/AppxBlockMap.xml,package/AppxMetadata/CodeIntegrity.cat -ErrorAction SilentlyContinue
+          Remove-Item -LiteralPath 'package/[Content_Types].xml' -ErrorAction SilentlyContinue
+          mkdir out
+          Copy-Item original/Microsoft.VCLibs.x64.14.00.appx out
+          $file = "out/ring-racers-ze_${version}_x64.msix"
+          makeappx pack /d package /p $file
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $cert = New-SelfSignedCertificate -Type Custom -Subject "CN=ZebulanStanphill" -KeyUsage DigitalSignature -CertStoreLocation "Cert:\CurrentUser\My" -TextExtension @("2.5.29.37={text}1.3.6.1.5.5.7.3.3", "2.5.29.19={text}")
+          signtool sign /fd SHA256 /sha1 $cert.Thumbprint $file
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v7
         with:
-          name: ${{ inputs.pgo_generate && 'ring-racers-ze-uwp-pgo-instrumented' || 'ring-racers-ze-uwp' }}
+          name: ring-racers-ze-uwp
           path: out/
-
-      # The linker map of this build, which maps the addresses in the game's profile (uwp-profile.txt) to functions
-      - name: Collect symbols
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force symbols | Out-Null
-          Get-ChildItem uwp\build -Recurse -Filter ring-racers-ze.map | Select-Object -First 1 | Copy-Item -Destination symbols
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: ${{ inputs.pgo_generate && 'ring-racers-ze-uwp-pgo-instrumented-symbols' || 'ring-racers-ze-uwp-symbols' }}
-          path: symbols/
-          if-no-files-found: error
