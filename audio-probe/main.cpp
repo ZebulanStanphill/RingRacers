@@ -2,6 +2,7 @@
 #include <winrt/Windows.ApplicationModel.h>
 #include <winrt/Windows.ApplicationModel.Activation.h>
 #include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Media.h>
 #include <winrt/Windows.Media.Core.h>
 #include <winrt/Windows.Media.Playback.h>
@@ -40,7 +41,7 @@ void record(std::string const& event) {
 std::string status(MediaPlaybackSession const& session) {
     const char* state = "unknown";
     switch (session.PlaybackState()) {
-        case MediaPlaybackState::Closed: state = "closed"; break;
+        case MediaPlaybackState::None: state = "idle"; break;
         case MediaPlaybackState::Opening: state = "opening"; break;
         case MediaPlaybackState::Buffering: state = "buffering"; break;
         case MediaPlaybackState::Playing: state = "playing"; break;
@@ -92,10 +93,10 @@ struct App : ApplicationT<App> {
             player = MediaPlayer();
             player.AudioCategory(Windows::Media::Playback::MediaPlayerAudioCategory::Media);
             player.IsLoopingEnabled(true);
-            player.MediaFailed([this](auto&&, MediaPlayerFailedEventArgs const& e) {
+            player.MediaFailed([this,dispatcher = line.Dispatcher()](auto&&, MediaPlayerFailedEventArgs const& e) {
                 auto msg = L"Playback failed  " + std::wstring(e.ErrorMessage());
                 record(to_string(hstring(msg)));
-                line.Dispatcher().RunAsync(Windows::UI::Core::CoreDispatcherPriority::Normal,
+                dispatcher.RunAsync(Windows::UI::Core::CoreDispatcherPriority::Normal,
                     [this,msg]{ line.Text(msg); timer.Stop(); });
             });
             player.PlaybackSession().PlaybackStateChanged([](auto const& session, auto&&) {
