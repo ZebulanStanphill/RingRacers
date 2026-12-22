@@ -1,7 +1,7 @@
 name: Build
 on:
   push:
-    branches: [xbox-audio-no-expanded]
+    branches: [xbox-audio-restore-expanded]
 permissions:
   actions: read
   contents: read
@@ -24,8 +24,7 @@ jobs:
           $version = "2.4.0.$env:GITHUB_RUN_NUMBER"
           $text = Get-Content package/AppxManifest.xml -Raw
           $text = $text.Replace('Version="2.4.0.460"', "Version=""$version""")
-          $text = $text.Replace('<rescap:Capability Name="expandedResources" />', '')
-          if ($text.Contains('expandedResources') -or !$text.Contains($version)) { throw "Unexpected manifest" }
+          if (!$text.Contains('expandedResources') -or !$text.Contains($version)) { throw "Unexpected manifest" }
           Set-Content package/AppxManifest.xml $text -Encoding utf8
           Remove-Item package/AppxSignature.p7x,package/AppxBlockMap.xml,package/AppxMetadata/CodeIntegrity.cat -ErrorAction SilentlyContinue
           Remove-Item -LiteralPath 'package/[Content_Types].xml' -ErrorAction SilentlyContinue
