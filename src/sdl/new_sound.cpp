@@ -223,7 +223,7 @@ static std::recursive_mutex output_mutex;
 static bool reported_output;
 #else
 static SDL_AudioDeviceID g_device_id;
-#endif
+#endif // [UWP]: SDL output ID only exists on desktop.
 static SDL_AudioDeviceID g_input_device_id;
 
 #ifdef _UWP
@@ -572,7 +572,7 @@ void initialize_sound()
 		CONS_Alert(CONS_ERROR, "Failed to open SDL Audio device: %s\n", SDL_GetError());
 		SDL_QuitSubSystem(SDL_INIT_AUDIO);
 		return;
-	}
+	} // [UWP]: Desktop output failure path.
 	SDL_PauseAudioDevice(g_device_id, SDL_FALSE);
 #endif // [UWP]: Keep desktop playback on SDL.
 
