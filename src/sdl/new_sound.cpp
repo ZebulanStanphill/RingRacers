@@ -221,6 +221,9 @@ static void (*music_fade_callback)();
 #ifdef _UWP
 static std::recursive_mutex output_mutex;
 static bool reported_output;
+// [UWP]: Only the split test renders music on a second output.
+static unique_ptr<Gain<2>> music_master;
+static bool split_output, media_output;
 #else
 static SDL_AudioDeviceID g_device_id;
 #endif // [UWP]: SDL output ID only exists on desktop.
@@ -304,7 +307,17 @@ void I_UWPPreloadSounds(void)
 	// [UWP]: A missing trigger leaves startup unchanged.
 	const char* local = I_UWPLocalFolder();
 	if (local && *local)
-		audio_probe = std::remove((std::string(local) + PATHSEP + "ze-audio-probe.txt").c_str()) == 0;
+	{
+		const auto path = std::string(local) + PATHSEP + "ze-audio-probe.txt";
+		if (auto* file = std::fopen(path.c_str(), "rb"))
+		{
+			const int mode = std::fgetc(file);
+			std::fclose(file);
+			audio_probe = std::remove(path.c_str()) == 0;
+			split_output = audio_probe && mode == 'S';
+			media_output = audio_probe && mode == 'M';
+		}
+	}
 	audio_stage("A - Before sound preload");
 	const auto start = std::chrono::steady_clock::now();
 	constexpr size_t kMaxBytes = 512u * 1024 * 1024;
@@ -494,7 +507,13 @@ void audio_callback(void* userdata, Uint8* buffer, int len)
 		if (background_music_fade)
 			background_music_fade->set_level(to_bgm_level(I_UWPGetBackgroundMusicLevel()));
 #endif
-		master_gain->generate(tcb::span {float_buffer, float_len});
+#ifdef _UWP
+		// [UWP]: Only the music producer receives a non-null context.
+		if (userdata)
+			music_master->generate(tcb::span {float_buffer, float_len});
+		else
+#endif
+			master_gain->generate(tcb::span {float_buffer, float_len});
 
 		for (size_t i = 0; i < float_len; i++)
 		{
@@ -504,7 +523,7 @@ void audio_callback(void* userdata, Uint8* buffer, int len)
 			};
 		}
 #ifdef SRB2_CONFIG_ENABLE_WEBM_MOVIES
-		if (av_recorder)
+		if (!userdata && av_recorder) // [UWP]: Avoid duplicate recorder frames during the split test.
 			av_recorder->push_audio_samples(tcb::span {float_buffer, float_len});
 #endif
 	}
@@ -553,18 +572,27 @@ void initialize_sound()
 	// [UWP]: Display the completed step before the next audio operation.
 	audio_stage("D - Monitor ready");
 	// [UWP]: No SDL output fallback in the comparison.
-	const int hr = I_XAOpen(audio_callback);
+	int hr = I_XAOpen(audio_callback, media_output || split_output, split_output);
+	I_OutputMsg("UWP: XAudio2 %s %s open 0x%08X, GameMedia %s\n",
+		media_output || split_output ? "GameMedia" : "GameEffects", split_output ? "music" : "combined",
+		static_cast<unsigned>(hr), bgm_level_name(I_UWPGetBackgroundMusicLevel()));
+	if (split_output && hr >= 0)
+	{
+		audio_stage("E1 - Music output open");
+		I_OutputMsg("UWP: XAudio2 music samples before effects: %llu\n", I_XAPlayed(true));
+		hr = I_XAOpen(audio_callback, false, false);
+		I_OutputMsg("UWP: XAudio2 GameEffects open 0x%08X\n", static_cast<unsigned>(hr));
+	}
 	initial_level = I_UWPGetBackgroundMusicLevel();
-	I_OutputMsg("UWP: XAudio2 GameEffects open 0x%08X, GameMedia %s\n",
-		static_cast<unsigned>(hr), bgm_level_name(initial_level));
 	if (hr < 0)
 	{
+		I_XAClose();
 		I_UWPStopBackgroundMusicMonitor();
 		SDL_QuitSubSystem(SDL_INIT_AUDIO);
 		return;
 	}
 	reported_output = false;
-	audio_stage("E - XAudio2 open");
+	audio_stage(split_output ? "E2 - Both outputs open" : "E - XAudio2 open");
 	I_OutputMsg("UWP: XAudio2 samples played at E: %llu\n", I_XAPlayed());
 #else
 	if ((g_device_id = SDL_OpenAudioDevice(NULL, SDL_FALSE, &desired, NULL, 0)) == 0)
@@ -602,7 +630,13 @@ void initialize_sound()
 		background_music_fade->bind(gain_music_channel);
 		background_music_fade->reset_level(to_bgm_level(initial_level));
 		g_last_logged_bgm_level = initial_level;
-		master->add_source(background_music_fade);
+		if (split_output)
+		{
+			music_master = make_unique<Gain<2>>();
+			music_master->bind(background_music_fade);
+		}
+		else
+			master->add_source(background_music_fade);
 #else
 		master->add_source(gain_music_channel);
 #endif // [UWP]: Voice and sound effects bypass the music fade.
@@ -645,6 +679,7 @@ void I_ShutdownSound(void)
 #ifdef _UWP
 	// [UWP]: Join the producer before releasing the mix.
 	I_XAClose();
+	music_master.reset();
 #else
 	if (g_device_id)
 	{
@@ -692,6 +727,9 @@ void I_UpdateSound(void)
 	{
 		I_OutputMsg("UWP: XAudio2 samples played: %llu, error 0x%08X\n",
 			I_XAPlayed(), static_cast<unsigned>(I_XAError()));
+		if (split_output)
+			I_OutputMsg("UWP: XAudio2 music samples played: %llu, error 0x%08X\n",
+				I_XAPlayed(true), static_cast<unsigned>(I_XAError(true)));
 		reported_output = true;
 	}
 	// [UWP]: Keep logging off the audio and WinRT callback threads.
@@ -858,6 +896,11 @@ void I_SetMasterVolume(int volume)
 	if (master_gain)
 	{
 		master_gain->gain(std::clamp(vol * vol * vol, 0.f, 1.f));
+#ifdef _UWP
+		// [UWP]: Apply the same master volume to both outputs.
+		if (music_master)
+			music_master->gain(std::clamp(vol * vol * vol, 0.f, 1.f));
+#endif
 	}
 }
 
