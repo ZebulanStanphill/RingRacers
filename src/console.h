@@ -70,6 +70,8 @@ extern con_loadprogress_t con_startup_loadprogress;
 // [UWP]: Redraws the loading screen during long startup steps on Xbox.
 #ifdef _UWP
 void CON_UWPLoadingKeepAlive(void);
+// [UWP]: Temporary audio startup diagnostic.
+void CON_UWPAudioStage(const char *label);
 #endif
 
 // top clip value for view render: do not draw part of view hidden by console

@@ -22,6 +22,9 @@
 #ifdef _UWP
 // [UWP]: Apply the GameMedia sound level to the music branch.
 #include "../audio/background_music_fade.hpp"
+// [UWP]: Only run labeled pauses when requested for this launch.
+#include <cstdio>
+#include <string>
 #endif
 #include "../audio/chunk_load.hpp"
 #include "../audio/gain.hpp"
@@ -41,6 +44,11 @@
 #include "../i_sound.h"
 // [UWP]: For I_OutputMsg in the sound preload.
 #include "../i_system.h"
+#ifdef _UWP
+// [UWP]: One-shot audio timing diagnostic.
+#include "../i_uwpdata.h"
+#include "../console.h"
+#endif
 #include "../m_misc.h"
 #include "../s_sound.h"
 #include "../sounds.h"
@@ -272,8 +280,24 @@ tcb::span<std::byte> held_sound(lumpnum_t lumpnum)
 
 } // namespace
 
+// [UWP]: Consume the trigger before delaying so normal launches stay fast.
+static bool audio_probe;
+static void audio_stage(const char* label)
+{
+	if (audio_probe)
+	{
+		CON_UWPAudioStage(label);
+		I_OutputMsg("UWP audio test: end %s, GameMedia %s\n", label, bgm_level_name(I_UWPGetBackgroundMusicLevel()));
+	}
+}
+
 void I_UWPPreloadSounds(void)
 {
+	// [UWP]: A missing trigger leaves startup unchanged.
+	const char* local = I_UWPLocalFolder();
+	if (local && *local)
+		audio_probe = std::remove((std::string(local) + PATHSEP + "ze-audio-probe.txt").c_str()) == 0;
+	audio_stage("A - Before sound preload");
 	const auto start = std::chrono::steady_clock::now();
 	constexpr size_t kMaxBytes = 512u * 1024 * 1024;
 
@@ -475,6 +499,10 @@ void audio_callback(void* userdata, Uint8* buffer, int len)
 
 void initialize_sound()
 {
+#ifdef _UWP
+	// [UWP]: Display the completed step before the next audio operation.
+	audio_stage("B - Sounds loaded");
+#endif
 	if (SDL_InitSubSystem(SDL_INIT_AUDIO) < 0)
 	{
 		CONS_Alert(CONS_ERROR, "Error initializing SDL Audio: %s\n", SDL_GetError());
@@ -490,6 +518,7 @@ void initialize_sound()
 
 #ifdef _UWP
 	// [UWP]: Measure GameMedia before opening WASAPI in case the stream changes audio priority.
+	audio_stage("C - SDL ready");
 	int initial_level;
 	const int result = I_UWPStartBackgroundMusicMonitor(&initial_level);
 	if (result == 0)
@@ -498,8 +527,9 @@ void initialize_sound()
 	else
 		I_OutputMsg("UWP: background music monitor: unavailable (0x%08X); game music will stay at full volume\n",
 			static_cast<unsigned>(result));
+	// [UWP]: Display the completed step before the next audio operation.
+	audio_stage("D - Monitor ready");
 #endif
-
 	if ((g_device_id = SDL_OpenAudioDevice(NULL, SDL_FALSE, &desired, NULL, 0)) == 0)
 	{
 		CONS_Alert(CONS_ERROR, "Failed to open SDL Audio device: %s\n", SDL_GetError());
@@ -519,6 +549,10 @@ void initialize_sound()
 		category_result ? category_result : "unknown", bgm_level_name(initial_level));
 #endif
 
+#ifdef _UWP
+	// [UWP]: Display the completed step before the next audio operation.
+	audio_stage("E - Output open");
+#endif
 	SDL_PauseAudioDevice(g_device_id, SDL_FALSE);
 
 	{
@@ -570,6 +604,11 @@ void initialize_sound()
 	}
 
 	sound_started = true;
+#ifdef _UWP
+	// [UWP]: The callback is running, before the first song.
+	audio_stage("F - Mixer running");
+	audio_probe = false;
+#endif
 }
 
 } // namespace

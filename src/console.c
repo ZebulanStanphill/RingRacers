@@ -2039,6 +2039,23 @@ void CON_UWPLoadingKeepAlive(void)
 	I_UpdateNoBlit();
 	I_FinishUpdate();
 }
+// [UWP]: Diagnostic branch only. Keep the window responsive during each pause.
+void CON_UWPAudioStage(const char *label)
+{
+	if (con_startup_loadprogress != LOADED_RINIT)
+		return;
+	const char *saved = CON_LoadingStrings[LOADED_RINIT];
+	CON_LoadingStrings[LOADED_RINIT] = label;
+	I_OutputMsg("UWP audio test: %s\n", label);
+	precise_t start = I_GetPreciseTime();
+	while (I_GetPreciseTime() - start < 6 * I_GetPrecisePrecision())
+	{
+		CON_UWPLoadingKeepAlive();
+		I_Sleep(20);
+	}
+	CON_LoadingStrings[LOADED_RINIT] = saved;
+}
+
 #endif
 
 //
