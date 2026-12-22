@@ -71,6 +71,7 @@ configure_file(Package.appxmanifest.in "${CMAKE_CURRENT_BINARY_DIR}/Package.appx
 add_executable(${PROJECT_NAME} WIN32
 	main.cpp
 	background_music.cpp
+	xaudio_probe.cpp
 	"${CMAKE_CURRENT_BINARY_DIR}/Package.appxmanifest"
 )
 
@@ -163,6 +164,7 @@ set(BinLibs
 	WS2_32.lib
 	OneCore.lib
 	WindowsApp.lib
+	xaudio2.lib
 )
 
 # Optional ThinLTO link using lld-link through a wrapper that strips MSBuild's MSVC-only /WINMD flags.

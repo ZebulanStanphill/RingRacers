@@ -47,6 +47,8 @@
 #ifdef _UWP
 // [UWP]: One-shot audio timing diagnostic.
 #include "../i_uwpdata.h"
+#include "../uwp_xaudio_probe.h"
+#include <mutex>
 #include "../console.h"
 #endif
 #include "../m_misc.h"
@@ -215,7 +217,13 @@ static shared_ptr<srb2::media::AVRecorder> av_recorder;
 
 static void (*music_fade_callback)();
 
+// [UWP]: Keep the mixer lock recursive for nested song callbacks.
+#ifdef _UWP
+static std::recursive_mutex output_mutex;
+static bool reported_output;
+#else
 static SDL_AudioDeviceID g_device_id;
+#endif
 static SDL_AudioDeviceID g_input_device_id;
 
 #ifdef _UWP
@@ -435,8 +443,14 @@ namespace
 class SdlAudioLockHandle
 {
 public:
+#ifdef _UWP
+	// [UWP]: Serialize the XAudio2 producer with engine-side updates.
+	SdlAudioLockHandle() { output_mutex.lock(); }
+	~SdlAudioLockHandle() { output_mutex.unlock(); }
+#else
 	SdlAudioLockHandle() { SDL_LockAudioDevice(g_device_id); }
 	~SdlAudioLockHandle() { SDL_UnlockAudioDevice(g_device_id); }
+#endif // [UWP]: SDL only owns desktop output.
 };
 
 #ifdef TRACY_ENABLE
@@ -445,7 +459,13 @@ static const char* kAudio = "Audio";
 
 void audio_callback(void* userdata, Uint8* buffer, int len)
 {
+#ifdef _UWP
+	// [UWP]: XAudio2 calls this from a dedicated buffer producer.
+	SdlAudioLockHandle lock;
+	tracy::SetThreadName("XAudio2 mixer");
+#else
 	tracy::SetThreadName("SDL Audio Thread");
+#endif
 #ifdef _UWP
 	I_UWPNoteThreadProcessor(UWPTHREAD_AUDIO); // [UWP]: Count where the audio thread ran, once per callback
 #endif
@@ -509,6 +529,8 @@ void initialize_sound()
 		return;
 	}
 
+#ifndef _UWP
+	// [UWP]: SDL output is disabled in this audio experiment.
 	SDL_AudioSpec desired {};
 	desired.format = AUDIO_F32SYS;
 	desired.channels = 2;
@@ -516,8 +538,9 @@ void initialize_sound()
 	desired.freq = 44100;
 	desired.callback = audio_callback;
 
+#endif
 #ifdef _UWP
-	// [UWP]: Measure GameMedia before opening WASAPI in case the stream changes audio priority.
+	// [UWP]: Measure GameMedia before opening XAudio2 in case the stream changes audio priority.
 	audio_stage("C - SDL ready");
 	int initial_level;
 	const int result = I_UWPStartBackgroundMusicMonitor(&initial_level);
@@ -529,31 +552,29 @@ void initialize_sound()
 			static_cast<unsigned>(result));
 	// [UWP]: Display the completed step before the next audio operation.
 	audio_stage("D - Monitor ready");
-#endif
-	if ((g_device_id = SDL_OpenAudioDevice(NULL, SDL_FALSE, &desired, NULL, 0)) == 0)
+	// [UWP]: No SDL output fallback in the comparison.
+	const int hr = I_XAOpen(audio_callback);
+	initial_level = I_UWPGetBackgroundMusicLevel();
+	I_OutputMsg("UWP: XAudio2 GameEffects open 0x%08X, GameMedia %s\n",
+		static_cast<unsigned>(hr), bgm_level_name(initial_level));
+	if (hr < 0)
 	{
-		CONS_Alert(CONS_ERROR, "Failed to open SDL Audio device: %s\n", SDL_GetError());
-#ifdef _UWP
-		// [UWP]: Opening failed after subscribing.
 		I_UWPStopBackgroundMusicMonitor();
-#endif
 		SDL_QuitSubSystem(SDL_INIT_AUDIO);
 		return;
 	}
-
-#ifdef _UWP
-	// [UWP]: Use the current level if opening output changed audio priority.
-	const char* category_result = SDL_GetHint("ZE_WASAPI_GAME_EFFECTS_RESULT");
-	initial_level = I_UWPGetBackgroundMusicLevel();
-	I_OutputMsg("UWP: WASAPI GameEffects result %s, GameMedia after opening output: %s\n",
-		category_result ? category_result : "unknown", bgm_level_name(initial_level));
-#endif
-
-#ifdef _UWP
-	// [UWP]: Display the completed step before the next audio operation.
-	audio_stage("E - Output open");
-#endif
+	reported_output = false;
+	audio_stage("E - XAudio2 open");
+	I_OutputMsg("UWP: XAudio2 samples played at E: %llu\n", I_XAPlayed());
+#else
+	if ((g_device_id = SDL_OpenAudioDevice(NULL, SDL_FALSE, &desired, NULL, 0)) == 0)
+	{
+		CONS_Alert(CONS_ERROR, "Failed to open SDL Audio device: %s\n", SDL_GetError());
+		SDL_QuitSubSystem(SDL_INIT_AUDIO);
+		return;
+	}
 	SDL_PauseAudioDevice(g_device_id, SDL_FALSE);
+#endif // [UWP]: Keep desktop playback on SDL.
 
 	{
 		SdlAudioLockHandle _;
@@ -621,11 +642,16 @@ void I_StartupSound(void)
 
 void I_ShutdownSound(void)
 {
+#ifdef _UWP
+	// [UWP]: Join the producer before releasing the mix.
+	I_XAClose();
+#else
 	if (g_device_id)
 	{
 		SDL_CloseAudioDevice(g_device_id);
 		g_device_id = 0;
 	}
+#endif // [UWP]: Capture remains on SDL.
 	if (g_input_device_id)
 	{
 		SDL_CloseAudioDevice(g_input_device_id);
@@ -661,6 +687,13 @@ void I_ShutdownSound(void)
 void I_UpdateSound(void)
 {
 #ifdef _UWP
+	// [UWP]: Confirm that the output voice really consumed samples.
+	if (!reported_output && (I_XAPlayed() || I_XAError()))
+	{
+		I_OutputMsg("UWP: XAudio2 samples played: %llu, error 0x%08X\n",
+			I_XAPlayed(), static_cast<unsigned>(I_XAError()));
+		reported_output = true;
+	}
 	// [UWP]: Keep logging off the audio and WinRT callback threads.
 	const int level = I_UWPGetBackgroundMusicLevel();
 	if (level != g_last_logged_bgm_level)
