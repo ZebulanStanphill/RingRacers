@@ -488,23 +488,35 @@ void initialize_sound()
 	desired.freq = 44100;
 	desired.callback = audio_callback;
 
+#ifdef _UWP
+	// [UWP]: Measure GameMedia before opening WASAPI in case the stream changes audio priority.
+	int initial_level;
+	const int result = I_UWPStartBackgroundMusicMonitor(&initial_level);
+	if (result == 0)
+		I_OutputMsg("UWP: background music monitor: monitoring GameMedia (before opening output: %s)\n",
+			bgm_level_name(initial_level));
+	else
+		I_OutputMsg("UWP: background music monitor: unavailable (0x%08X); game music will stay at full volume\n",
+			static_cast<unsigned>(result));
+#endif
+
 	if ((g_device_id = SDL_OpenAudioDevice(NULL, SDL_FALSE, &desired, NULL, 0)) == 0)
 	{
 		CONS_Alert(CONS_ERROR, "Failed to open SDL Audio device: %s\n", SDL_GetError());
+#ifdef _UWP
+		// [UWP]: Opening failed after subscribing.
+		I_UWPStopBackgroundMusicMonitor();
+#endif
 		SDL_QuitSubSystem(SDL_INIT_AUDIO);
 		return;
 	}
 
 #ifdef _UWP
-	// [UWP]: Subscribe before playback starts, outside the SDL audio lock.
-	int initial_level;
-	const int result = I_UWPStartBackgroundMusicMonitor(&initial_level);
-	if (result == 0)
-		I_OutputMsg("UWP: background music monitor: monitoring GameMedia (initial sound level: %s)\n",
-			bgm_level_name(initial_level));
-	else
-		I_OutputMsg("UWP: background music monitor: unavailable (0x%08X); game music will stay at full volume\n",
-			static_cast<unsigned>(result));
+	// [UWP]: Use the current level if opening output changed audio priority.
+	const char* category_result = SDL_GetHint("ZE_WASAPI_GAME_EFFECTS_RESULT");
+	initial_level = I_UWPGetBackgroundMusicLevel();
+	I_OutputMsg("UWP: WASAPI GameEffects result %s, GameMedia after opening output: %s\n",
+		category_result ? category_result : "unknown", bgm_level_name(initial_level));
 #endif
 
 	SDL_PauseAudioDevice(g_device_id, SDL_FALSE);

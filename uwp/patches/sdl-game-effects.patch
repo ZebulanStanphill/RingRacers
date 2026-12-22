@@ -1,0 +1,30 @@
+diff --git a/src/audio/wasapi/SDL_wasapi_winrt.cpp b/src/audio/wasapi/SDL_wasapi_winrt.cpp
+index 93ed3b8..ce0a19b 100644
+--- a/src/audio/wasapi/SDL_wasapi_winrt.cpp
++++ b/src/audio/wasapi/SDL_wasapi_winrt.cpp
+@@ -39,2 +39,3 @@ extern "C" {
+ #include "SDL_audio.h"
++#include "SDL_hints.h"
+ #include "SDL_timer.h"
+@@ -323,2 +324,20 @@ int WASAPI_ActivateDevice(_THIS, const SDL_bool isrecovery)
+-
++
++    // [UWP]: The mixer includes effects and voice. Only its music branch
++    // follows GameMedia, so keep the output audible alongside a music app.
++    if (!_this->iscapture) {
++        ComPtr<IAudioClient2> client2;
++        HRESULT result = _this->hidden->client->QueryInterface(IID_PPV_ARGS(client2.GetAddressOf()));
++        if (SUCCEEDED(result)) {
++            AudioClientProperties properties = {};
++            properties.cbSize = sizeof(properties);
++            properties.eCategory = AudioCategory_GameEffects;
++            result = client2->SetClientProperties(&properties);
++        }
++        if (!isrecovery) {
++            char status[32];
++            SDL_snprintf(status, sizeof(status), "0x%08X", (unsigned int)result);
++            SDL_SetHint("ZE_WASAPI_GAME_EFFECTS_RESULT", status);
++        }
++    }
++
+     if (WASAPI_PrepDevice(_this, isrecovery) == -1) {
