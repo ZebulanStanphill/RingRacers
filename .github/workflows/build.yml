@@ -1,7 +1,7 @@
 name: Audio Probe
 on:
   push:
-    branches: [xbox-audio-probe-player]
+    branches: [xbox-audio-pause-test]
 permissions:
   contents: read
 jobs:

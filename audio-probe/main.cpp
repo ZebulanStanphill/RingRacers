@@ -55,9 +55,12 @@ struct App : ApplicationT<App> {
     DispatcherTimer timer{nullptr};
     TextBlock line{nullptr};
 
+    int ticks = 0;
+    bool testing = false;
+
     App() {
         record("App constructed");
-        EnteredBackground([](auto&&, auto&&){ record("background"); });
+        EnteredBackground([this](auto&&, auto&&){ record("background"); ticks = 0; });
         LeavingBackground([](auto&&, auto&&){ record("foreground"); });
         Suspending([](auto&&, auto&&){ record("suspending"); });
         Resuming([](auto&&, auto&&){ record("resuming"); });
@@ -84,7 +87,9 @@ struct App : ApplicationT<App> {
         label(L"Audio Probe", 42);
         line = label(L"Opening track…", 30);
         label(L"Open Ring Racers while the music plays.", 22);
-        label(L"Use the Xbox Guide to pause or resume the loop.", 22);
+        auto flag = std::wstring(Windows::Storage::ApplicationData::Current().LocalFolder().Path()) + L"\\pause.txt";
+        testing = _wremove(flag.c_str()) == 0;
+        label(testing ? L"Automatic playback test" : L"Use the Xbox Guide to pause or resume the loop.", 22);
         Grid screen;
         screen.Background(Media::SolidColorBrush(Windows::UI::Color{255,16,42,56}));
         screen.Children().Append(panel);
@@ -106,6 +111,16 @@ struct App : ApplicationT<App> {
             timer = DispatcherTimer();
             timer.Interval(1s);
             timer.Tick([this](auto&&, auto&&) {
+                if (testing) {
+                    ++ticks;
+                    if (ticks == 9 || ticks == 30 || ticks == 60) {
+                        record("test pause");
+                        player.Pause();
+                    } else if (ticks == 11 || ticks == 32 || ticks == 63) {
+                        record("test resume");
+                        player.Play();
+                    }
+                }
                 auto s = status(player.PlaybackSession());
                 record("tick " + s);
                 line.Text(to_hstring(s));
