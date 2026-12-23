@@ -10,3 +10,7 @@ target SDK version. Both packages keep the test identity.
 
 The crossover uses the #467 executable. Version 1.0.2 tests target
 19041 alone. Version 1.0.3 tests the capabilities with target 26100.
+
+GameAudioCaps 1.0.4 removes only the microphone capability from
+1.0.3.468. Compare xa-music and xa-late-gpu-sdl-music in Game mode
+against the original runs with Audio Probe #457 in the background.

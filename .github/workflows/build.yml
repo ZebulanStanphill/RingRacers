@@ -57,10 +57,12 @@ jobs:
           signtool sign /fd SHA256 /sha1 $cert.Thumbprint GameAudioTest.msix
           if ($LASTEXITCODE) {exit $LASTEXITCODE}
           $manifest = $base
-          $manifest = $manifest.Replace('1.0.2.', '1.0.3.')
+          $manifest = $manifest.Replace('1.0.2.', '1.0.4.')
           $manifest = $manifest.Replace('xmlns:uap3=', 'xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities" xmlns:uap3=')
           $caps = [regex]::Match($game,'(?s)<Capabilities>.*?</Capabilities>').Value.Replace('<rescap:Capability Name="expandedResources" />','')
           if (!$caps.Contains('microphone') -or $caps.Contains('expandedResources')) {throw "Bad capabilities"}
+          $caps = $caps.Replace('<DeviceCapability Name="microphone" />', '')
+          if ($caps.Contains('microphone')) {throw "Microphone capability still present"}
           $manifest.Replace('</Package>', "$caps</Package>") | Set-Content package/AppxManifest.xml
           makeappx pack /d package /p GameAudioCaps.msix
           if ($LASTEXITCODE) {exit $LASTEXITCODE}
