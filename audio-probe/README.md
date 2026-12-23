@@ -7,3 +7,6 @@ Insert gpu, sdl, or gpu-sdl before music to create a D3D12 device,
 initialize the game's SDL audio subsystem, or do both at tick two.
 GameAudioCaps uses the same binary with build 461's capabilities and
 target SDK version. Both packages keep the test identity.
+
+The crossover uses the #467 executable. Version 1.0.2 tests target
+19041 alone. Version 1.0.3 tests the capabilities with target 26100.
