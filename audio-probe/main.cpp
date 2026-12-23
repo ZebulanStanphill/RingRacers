@@ -1,4 +1,5 @@
 #include <windows.h>
+#include <d3d12.h>
 #include <winrt/Windows.ApplicationModel.h>
 #include <winrt/Windows.ApplicationModel.Activation.h>
 #include <winrt/Windows.Foundation.h>
@@ -77,6 +78,28 @@ struct App : ApplicationT<App> {
     std::string mode;
     int ticks = 0;
     bool xa = false;
+    int delay = 5;
+    com_ptr<ID3D12Device> device;
+
+    void prepare() {
+        if (mode.find("gpu") != std::string::npos) {
+            auto hr = D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(device.put()));
+            record("device " + std::to_string(hr));
+        }
+        if (mode.find("sdl") != std::string::npos) {
+            HMODULE lib = LoadPackagedLibrary(L"SDL2.dll", 0);
+            if (!lib) { record("SDL load failed " + std::to_string(GetLastError())); return; }
+            auto ready = reinterpret_cast<void(*)()>(GetProcAddress(lib, "SDL_SetMainReady"));
+            auto init = reinterpret_cast<int(*)(unsigned)>(GetProcAddress(lib, "SDL_Init"));
+            auto sub = reinterpret_cast<int(*)(unsigned)>(GetProcAddress(lib, "SDL_InitSubSystem"));
+            auto driver = reinterpret_cast<const char*(*)()>(GetProcAddress(lib, "SDL_GetCurrentAudioDriver"));
+            if (!ready || !init || !sub || !driver) { record("SDL exports missing"); return; }
+            ready();
+            record("SDL init " + std::to_string(init(0)));
+            record("SDL audio " + std::to_string(sub(0x10)));
+            if (auto name = driver()) record(std::string("driver ") + name);
+        }
+    }
 
     fire_and_forget begin() {
         auto lifetime = get_strong();
@@ -157,7 +180,8 @@ struct App : ApplicationT<App> {
         label(L"Game Audio Test", 42);
         label(to_hstring(mode).c_str(), 28);
         line = label(L"Listening for background music", 24);
-        label(L"Five seconds of silence before the test starts", 20);
+        if (mode.find("late") != std::string::npos) delay = 30;
+        label(delay == 30 ? L"30 seconds before output" : L"5 seconds before output", 20);
         Grid screen;
         screen.Background(Media::SolidColorBrush(Windows::UI::Color{255,44,25,65}));
         screen.Children().Append(panel);
@@ -170,7 +194,8 @@ struct App : ApplicationT<App> {
         timer.Interval(1s);
         timer.Tick([this](auto&&, auto&&) {
             ++ticks;
-            if (ticks == 5) begin();
+            if (ticks == 2) prepare();
+            if (ticks == delay) begin();
             std::string s = std::to_string(ticks) + " s";
             if (monitor) s += "  level " + std::to_string((int)monitor.SoundLevel());
             if (player) s += "  " + status(player.PlaybackSession());
@@ -178,7 +203,7 @@ struct App : ApplicationT<App> {
             if (xa) s += "  frames " + std::to_string(I_XAPlayed()) + " error " + std::to_string(I_XAError());
             record(s);
             line.Text(to_hstring(s));
-            if (ticks >= 20) {
+            if (ticks >= delay + 15) {
                 if (xa) I_XAClose();
                 if (graph) graph.Stop();
                 if (player) player.Pause();

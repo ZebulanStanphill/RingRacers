@@ -1,3 +1,9 @@
 # Game Audio Test
 
 Standalone Xbox foreground control with no extra capabilities. Install separately from Audio Probe. Set LocalState/mode.txt to silent, graph-effects, graph-music, player-effects, player-music, player-auto-music, xa-music, or xa-effects. Start Audio Probe, launch this app, then compare both LocalState/probe.log files using Unix milliseconds. Each fresh launch waits five seconds before opening audio and stops measuring at 20 seconds. The player modes disable command management except for player-auto-music. The level is the WinRT SoundLevel value. Positions are milliseconds. XAudio2 reports consumed stereo frames.
+
+The startup comparison uses xa-music and xa-late-music (30 seconds).
+Insert gpu, sdl, or gpu-sdl before music to create a D3D12 device,
+initialize the game's SDL audio subsystem, or do both at tick two.
+GameAudioCaps uses the same binary with build 461's capabilities and
+target SDK version. Both packages keep the test identity.

@@ -4,6 +4,7 @@ on:
     branches: [xbox-game-audio-test]
 permissions:
   contents: read
+  actions: read
 jobs:
   probe:
     runs-on: windows-2022
@@ -11,6 +12,12 @@ jobs:
       - uses: actions/checkout@v7
         with:
           sparse-checkout: audio-probe
+      - uses: actions/download-artifact@v6
+        with:
+          github-token: ${{ github.token }}
+          run-id: 50966202579
+          name: ring-racers-ze-uwp
+          path: original
       - shell: pwsh
         run: |
           $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
@@ -18,9 +25,14 @@ jobs:
           cd audio-probe
           mkdir package
           Copy-Item *.png package
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [IO.Compression.ZipFile]::OpenRead((Resolve-Path ../original/*.msix).Path)
+          [IO.Compression.ZipFileExtensions]::ExtractToFile($zip.GetEntry('SDL2.dll'), "$pwd/package/SDL2.dll")
+          $game = [IO.StreamReader]::new($zip.GetEntry('AppxManifest.xml').Open()).ReadToEnd()
+          $zip.Dispose()
           (Get-Content AppxManifest.xml -Raw).Replace('1.0.0.0', "1.0.0.$env:GITHUB_RUN_NUMBER") | Set-Content package/AppxManifest.xml
           $env:LIB = "$env:VCToolsInstallDir\lib\x64\store;$env:LIB"
-          cl.exe /nologo /std:c++20 /utf-8 /EHsc /bigobj /O2 /MD /DWINAPI_FAMILY=WINAPI_FAMILY_APP /DUNICODE /D_UNICODE main.cpp xaudio_probe.cpp /Fe:package/GameAudioTest.exe /link /appcontainer /subsystem:windows windowsapp.lib xaudio2.lib
+          cl.exe /nologo /std:c++20 /utf-8 /EHsc /bigobj /O2 /MD /DWINAPI_FAMILY=WINAPI_FAMILY_APP /DUNICODE /D_UNICODE main.cpp xaudio_probe.cpp /Fe:package/GameAudioTest.exe /link /appcontainer /subsystem:windows windowsapp.lib xaudio2.lib d3d12.lib
           if ($LASTEXITCODE) {exit $LASTEXITCODE}
           $imports = dumpbin /dependents package/GameAudioTest.exe
           $imports
@@ -32,7 +44,17 @@ jobs:
           $cert = New-SelfSignedCertificate -Type Custom -Subject "CN=ZebulanStanphill" -KeyUsage DigitalSignature -CertStoreLocation "Cert:\CurrentUser\My" -TextExtension @("2.5.29.37={text}1.3.6.1.5.5.7.3.3", "2.5.29.19={text}")
           signtool sign /fd SHA256 /sha1 $cert.Thumbprint GameAudioTest.msix
           if ($LASTEXITCODE) {exit $LASTEXITCODE}
+          $manifest = Get-Content package/AppxManifest.xml -Raw
+          $manifest = $manifest.Replace('1.0.0.', '1.0.1.').Replace('10.0.26100.0','10.0.19041.0')
+          $manifest = $manifest.Replace('xmlns:uap3=', 'xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities" xmlns:uap3=')
+          $caps = [regex]::Match($game,'(?s)<Capabilities>.*?</Capabilities>').Value.Replace('<rescap:Capability Name="expandedResources" />','')
+          if (!$caps.Contains('microphone') -or $caps.Contains('expandedResources')) {throw "Bad capabilities"}
+          $manifest.Replace('</Package>', "$caps</Package>") | Set-Content package/AppxManifest.xml
+          makeappx pack /d package /p GameAudioCaps.msix
+          if ($LASTEXITCODE) {exit $LASTEXITCODE}
+          signtool sign /fd SHA256 /sha1 $cert.Thumbprint GameAudioCaps.msix
+          if ($LASTEXITCODE) {exit $LASTEXITCODE}
       - uses: actions/upload-artifact@v7
         with:
           name: game-audio-test
-          path: audio-probe/GameAudioTest.msix
+          path: audio-probe/GameAudio*.msix
