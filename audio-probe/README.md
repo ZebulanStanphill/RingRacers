@@ -22,3 +22,9 @@ capabilities separately from the three network capabilities. Narrow a
 failing group with the smaller groups and singletons. Confirm a suspect
 by removing only that capability from the original seven. Check the
 memory budget on every launch and keep App and Game results separate.
+
+Version 1.1 compares the GameMedia, Media, and GameEffects levels with
+the playback status and media type of system media sessions. The test
+requests globalMediaControl, reads no content metadata, and never sends
+media commands. Use xa-effects with the separate Audio Probe playing,
+then close Audio Probe and check for a transition in the foreground log.

@@ -2,7 +2,8 @@
 <Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
  xmlns:uap3="http://schemas.microsoft.com/appx/manifest/uap/windows10/3"
- IgnorableNamespaces="uap uap3">
+ xmlns:uap7="http://schemas.microsoft.com/appx/manifest/uap/windows10/7"
+ IgnorableNamespaces="uap uap3 uap7">
  <Identity Name="ZebulanStanphill.GameAudioTest" Publisher="CN=ZebulanStanphill" Version="1.0.0.0" ProcessorArchitecture="x64"/>
  <Properties>
   <DisplayName>Game Audio Test</DisplayName>
@@ -21,4 +22,5 @@
    </uap:VisualElements>
   </Application>
  </Applications>
+ <Capabilities><uap7:Capability Name="globalMediaControl" /></Capabilities>
 </Package>

@@ -5,6 +5,7 @@
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Media.h>
+#include <winrt/Windows.Media.Control.h>
 #include <winrt/Windows.Media.Core.h>
 #include <winrt/Windows.Media.Playback.h>
 #include <winrt/Windows.Media.Render.h>
@@ -80,6 +81,41 @@ struct App : ApplicationT<App> {
     bool xa = false;
     int delay = 5;
     com_ptr<ID3D12Device> device;
+
+    Windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager sessions{nullptr};
+    AudioStateMonitor mediaLevel{nullptr}, effectsLevel{nullptr};
+
+    fire_and_forget observe() {
+        auto lifetime = get_strong();
+        try {
+            sessions = co_await Windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager::RequestAsync();
+            record(sessions ? "session manager ready" : "no manager");
+        } catch (hresult_error const& e) {
+            record("manager error " + std::to_string(e.code().value) + " " + to_string(e.message()));
+        }
+    }
+
+    std::string levels() {
+        std::string result;
+        try {
+            if (mediaLevel) result += " media " + std::to_string((int)mediaLevel.SoundLevel());
+            if (effectsLevel) result += " effects " + std::to_string((int)effectsLevel.SoundLevel());
+            if (sessions) {
+                auto list = sessions.GetSessions();
+                result += " sessions " + std::to_string(list.Size());
+                for (auto const& item : list) {
+                    auto info = item.GetPlaybackInfo();
+                    if (!info) continue;
+                    auto type = info.PlaybackType();
+                    result += " status " + std::to_string((int)info.PlaybackStatus()) +
+                        " type " + (type ? std::to_string((int)type.Value()) : "unknown");
+                }
+            }
+        } catch (hresult_error const& e) {
+            result += " read error " + std::to_string(e.code().value);
+        }
+        return result;
+    }
 
     void prepare() {
         if (mode.find("gpu") != std::string::npos) {
@@ -190,6 +226,11 @@ struct App : ApplicationT<App> {
         try {
             monitor = AudioStateMonitor::CreateForRenderMonitoring(AudioRenderCategory::GameMedia);
         } catch (...) { record("monitor unavailable"); }
+        observe();
+        try {
+            mediaLevel = AudioStateMonitor::CreateForRenderMonitoring(AudioRenderCategory::Media);
+            effectsLevel = AudioStateMonitor::CreateForRenderMonitoring(AudioRenderCategory::GameEffects);
+        } catch (...) { record("other levels unavailable"); }
         timer = DispatcherTimer();
         timer.Interval(1s);
         timer.Tick([this](auto&&, auto&&) {
@@ -198,6 +239,7 @@ struct App : ApplicationT<App> {
             if (ticks == delay) begin();
             std::string s = std::to_string(ticks) + " s";
             if (monitor) s += "  level " + std::to_string((int)monitor.SoundLevel());
+            s += levels();
             if (player) s += "  " + status(player.PlaybackSession());
             if (input) s += "  position " + std::to_string(input.Position().count()/10000);
             if (xa) s += "  frames " + std::to_string(I_XAPlayed()) + " error " + std::to_string(I_XAError());
