@@ -71,6 +71,7 @@ configure_file(Package.appxmanifest.in "${CMAKE_CURRENT_BINARY_DIR}/Package.appx
 add_executable(${PROJECT_NAME} WIN32
 	main.cpp
 	background_music.cpp
+	music_sessions.cpp
 	"${CMAKE_CURRENT_BINARY_DIR}/Package.appxmanifest"
 )
 

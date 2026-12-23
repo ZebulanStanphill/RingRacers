@@ -2,6 +2,7 @@
 #include "audio/background_music_fade.hpp"
 #include "audio/gain.hpp"
 #include "audio/mixer.hpp"
+#include "uwp_music_sessions.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -112,6 +113,32 @@ void duck_and_reverse()
 	ramp(fade, static_cast<Level>(99), 1.f, 96);
 }
 
+void sessions()
+{
+	MusicSessionState state;
+	BackgroundMusicFade fade(0.5f, 0.75f, 128);
+	assert(state.level(UWP_BGM_FULL, 0) == UWP_BGM_FULL);
+	assert(state.level(UWP_BGM_LOW, 50) == UWP_BGM_LOW);
+	state.publish(true, 100);
+	assert(state.level(UWP_BGM_FULL, 120) == UWP_BGM_MUTED);
+	assert(state.level(UWP_BGM_LOW, 120) == UWP_BGM_MUTED);
+	ramp(fade, static_cast<Level>(state.level(UWP_BGM_FULL, 120)), 0.f, 64);
+	state.publish(true, 350);
+	assert(state.level(UWP_BGM_FULL, 1600) == UWP_BGM_MUTED);
+	state.publish(false, 1601);
+	assert(state.level(UWP_BGM_MUTED, 1601) == UWP_BGM_MUTED);
+	assert(state.level(UWP_BGM_LOW, 1601) == UWP_BGM_LOW);
+	ramp(fade, static_cast<Level>(state.level(UWP_BGM_FULL, 1601)), 1.f, 96);
+
+	// A stalled worker must not hold the music silent. A late result
+	// carries its original sampling time, not the time the query finished.
+	state.publish(true, 2000);
+	assert(state.level(UWP_BGM_FULL, 3499) == UWP_BGM_MUTED);
+	assert(state.level(UWP_BGM_FULL, 3500) == UWP_BGM_FULL);
+	state.publish(true, 2500);
+	assert(state.level(UWP_BGM_LOW, 14000) == UWP_BGM_LOW);
+}
+
 void instant(BackgroundMusicFade& fade)
 {
 	fade.set_level(Level::kMuted);
@@ -171,6 +198,7 @@ void isolation()
 int main()
 {
 	defaults();
+	sessions();
 	duck_and_reverse();
 	BackgroundMusicFade zero_duration(0.f, 0.f);
 	BackgroundMusicFade negative_duration(-1.f, -1.f);

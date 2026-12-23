@@ -82,7 +82,9 @@ Use the CTest filter under Running to select the cases below by name.
   of direction, zero rates and durations, and unknown levels. An abrupt mute
   must fail the per-sample smoothness check. The production mixer keeps sound
   effects at full volume and advances the music source while muted. Changing
-  the music volume still scales the result independently. Xbox testing must
+  the music volume still scales the result independently. The session tests
+  cover renewed playback, immediate restoration on pause, system volume
+  overrides, and expiry after a stalled query. Xbox testing must
   cover GameMedia notifications, startup with music playing, and shutdown.
 
 - **Zone tag ranges.** `zone_tags`, `zone_tags_paranoia`, and

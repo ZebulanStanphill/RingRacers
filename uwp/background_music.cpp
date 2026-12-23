@@ -13,6 +13,10 @@
 
 #include "../src/uwp_background_music.h"
 
+void StartMusicSessions() noexcept;
+void StopMusicSessions() noexcept;
+int MusicSessionLevel(int system_level) noexcept;
+
 namespace
 {
 namespace Media = ABI::Windows::Media;
@@ -125,6 +129,7 @@ extern "C" int I_UWPStartBackgroundMusicMonitor(int* initial_level)
 {
 	std::lock_guard<std::mutex> lock(g_mutex);
 	// Capture the sequence before subscribing so any callback delivered during setup or query wins.
+	StartMusicSessions();
 	std::uint64_t expected = g_state.load(std::memory_order_acquire);
 	HRESULT hr = g_monitor ? S_OK : Subscribe();
 	if (SUCCEEDED(hr))
@@ -150,10 +155,11 @@ extern "C" int I_UWPStartBackgroundMusicMonitor(int* initial_level)
 extern "C" void I_UWPStopBackgroundMusicMonitor(void)
 {
 	std::lock_guard<std::mutex> lock(g_mutex);
+	StopMusicSessions();
 	StopMonitor();
 }
 
 extern "C" int I_UWPGetBackgroundMusicLevel(void)
 {
-	return UnpackLevel(g_state.load(std::memory_order_acquire));
+	return MusicSessionLevel(UnpackLevel(g_state.load(std::memory_order_acquire)));
 }

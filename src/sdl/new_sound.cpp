@@ -219,6 +219,8 @@ using srb2::audio::BackgroundMusicFade;
 using srb2::audio::BackgroundMusicLevel;
 shared_ptr<BackgroundMusicFade> background_music_fade;
 int g_last_logged_bgm_level = UWP_BGM_FULL;
+int g_last_logged_gain = -1;
+std::atomic<int> g_music_endpoint {-1};
 
 BackgroundMusicLevel to_bgm_level(int level)
 {
@@ -451,6 +453,15 @@ void audio_callback(void* userdata, Uint8* buffer, int len)
 			background_music_fade->set_level(to_bgm_level(I_UWPGetBackgroundMusicLevel()));
 #endif
 		master_gain->generate(tcb::span {float_buffer, float_len});
+#ifdef _UWP
+		// [UWP]: Report the actual gain only when a ramp has finished.
+		if (background_music_fade)
+		{
+			const float gain = background_music_fade->current_gain();
+			if (gain == target_gain(background_music_fade->target_level()))
+				g_music_endpoint.store(static_cast<int>(100 * gain), std::memory_order_relaxed);
+		}
+#endif
 
 		for (size_t i = 0; i < float_len; i++)
 		{
@@ -515,7 +526,7 @@ void initialize_sound()
 	// [UWP]: Use the current level if opening output changed audio priority.
 	const char* category_result = SDL_GetHint("ZE_WASAPI_GAME_EFFECTS_RESULT");
 	initial_level = I_UWPGetBackgroundMusicLevel();
-	I_OutputMsg("UWP: WASAPI GameEffects result %s, GameMedia after opening output: %s\n",
+	I_OutputMsg("UWP: WASAPI GameEffects result %s, music target after opening output: %s\n",
 		category_result ? category_result : "unknown", bgm_level_name(initial_level));
 #endif
 
@@ -598,6 +609,8 @@ void I_ShutdownSound(void)
 	I_UWPStopBackgroundMusicMonitor();
 	background_music_fade = nullptr;
 	g_last_logged_bgm_level = UWP_BGM_FULL;
+	g_last_logged_gain = -1;
+	g_music_endpoint.store(-1, std::memory_order_relaxed);
 #endif
 
 	master_gain = nullptr;
@@ -629,6 +642,13 @@ void I_UpdateSound(void)
 		I_OutputMsg("UWP: background music monitor: sound level changed from %s to %s\n",
 			bgm_level_name(g_last_logged_bgm_level), bgm_level_name(level));
 		g_last_logged_bgm_level = level;
+	}
+	// [UWP]: The audio thread never writes the log.
+	const int gain = g_music_endpoint.load(std::memory_order_relaxed);
+	if (gain >= 0 && gain != g_last_logged_gain)
+	{
+		I_OutputMsg("UWP: background music fade reached %d%%\n", gain);
+		g_last_logged_gain = gain;
 	}
 #endif
 
