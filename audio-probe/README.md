@@ -14,3 +14,11 @@ The crossover uses the #467 executable. Version 1.0.2 tests target
 GameAudioCaps 1.0.4 removes only the microphone capability from
 1.0.3.468. Compare xa-music and xa-late-gpu-sdl-music in Game mode
 against the original runs with Audio Probe #457 in the background.
+
+For the capability search, variants.py uses the payload from 1.0.4.469.
+Packages are numbered in increasing install order. The first two controls
+repeat all seven declarations and none. Test the four non-network
+capabilities separately from the three network capabilities. Narrow a
+failing group with the smaller groups and singletons. Confirm a suspect
+by removing only that capability from the original seven. Check the
+memory budget on every launch and keep App and Game results separate.

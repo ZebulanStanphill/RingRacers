@@ -8,7 +8,7 @@ Game logic results are unchanged. Optimizations do the same work in less time, p
 
 ## Platform and build
 
-- **Game Audio Test**. Diagnostic version 1.0.4 omits the microphone capability to check whether Xbox suspends background playback when the test opens XAudio2. Ring Racers retains its existing permissions.
+- **Game Audio Test**. Diagnostic version 1.0.4 omits the microphone capability to check whether Xbox suspends background playback when the test opens XAudio2. Later test packages isolate the remaining seven capabilities while keeping the executable fixed. Ring Racers retains its existing permissions.
 
 - **Checking server add-ons** *(untested on Xbox; verified on Linux)*. On every platform, joining a server now searches each distinct folder tree once, skips files of the wrong size before hashing, and checks multiple add-ons per update. The game yields between files after about 15 ms. A single directory scan or file read can take longer. Verified end-to-end on Linux against an 80-addon (1.1 GB) dedicated server with 1,500 decoy files in `replay/` (cold check `2.11 s -> 1.96 s`, warm check `2.11 s -> 0.13 s`, 16x faster; live invalidation caught a mutated add-on immediately); `Tests` CI passed 8/8 across Linux, macOS, and Windows.
 - **Searching add-on folders** *(untested on Xbox; verified on Linux)*. On every platform, the game uses file types from directory listings to skip redundant file information requests. It still follows symbolic links and checks entries whose type is unknown. Verified on Linux (`filesearch` and `netfil_index` native ASan/UBSan tests plus the 80-addon server-join run) and in `Tests` CI (8/8).
